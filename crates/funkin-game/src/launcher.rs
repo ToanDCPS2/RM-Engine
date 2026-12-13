@@ -172,6 +172,8 @@ fn inside(r: [f32; 4], (x, y): (f32, f32)) -> bool {
 }
 
 pub struct Launcher {
+    /// Ctrl is held (Ctrl+V pastes, Ctrl+Backspace erases a word).
+    pub ctrl: bool,
     logo: TexId,
     backdrop: TexId,
     font: Option<TtfFont>,
@@ -246,6 +248,7 @@ impl Launcher {
             set_scroll: 0.0,
             described: None,
             confirm_erase: false,
+            ctrl: false,
             notice: None,
             convert: None,
         }
@@ -612,6 +615,14 @@ impl Launcher {
             }
             return LauncherAction::None;
         }
+        // Windows sends no control character for Ctrl+V or Ctrl+Backspace, so
+        // give the text boxes the ones they handle.
+        let text = match code {
+            KeyCode::KeyV if self.ctrl => Some("\u{16}"),
+            KeyCode::Backspace if self.ctrl => Some("\u{7f}"),
+            _ if self.ctrl => None,
+            _ => text,
+        };
         #[cfg(feature = "importer")]
         if self.view == 1 {
             if self.browser.key(code, text) {

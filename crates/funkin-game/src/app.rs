@@ -555,9 +555,13 @@ impl App {
                     let code = match v {
                         "enter" => winit::keyboard::KeyCode::Enter,
                         "backspace" => winit::keyboard::KeyCode::Backspace,
+                        // Ctrl+V as Windows sends it: no text.
+                        "ctrl+v" => winit::keyboard::KeyCode::KeyV,
                         _ => winit::keyboard::KeyCode::Escape,
                     };
+                    let ctrl = std::mem::replace(&mut l.ctrl, v == "ctrl+v");
                     let action = l.key(code, None, false);
+                    l.ctrl = ctrl;
                     self.launcher_action(action, event_loop);
                     return;
                 } else if let Some(v) = c.strip_prefix("shot=") {
@@ -2941,6 +2945,10 @@ impl ApplicationHandler for App {
                     LauncherAction::None
                 }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => screen.click(),
+                WindowEvent::ModifiersChanged(m) => {
+                    screen.ctrl = m.state().control_key();
+                    LauncherAction::None
+                }
                 WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, repeat, text, .. }, .. } => screen.key(code, text.as_deref(), repeat),
                 WindowEvent::RedrawRequested => {
                     self.launcher_dev(event_loop);
