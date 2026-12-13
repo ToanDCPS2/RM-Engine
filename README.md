@@ -117,7 +117,8 @@ way (see *Mods*).
 
 A pre-release. Everything below is new since 0.4.0. The biggest changes are
 **Psych Engine scripts running** (Lua and HScript, translated to Mixtape), a
-**GameBanana mod browser** in the launcher, a **stage editor**, the
+**GameBanana mod browser** in the launcher, **character and stage
+editors**, the
 **Mixtape** scripting language replacing HScript everywhere, one-download
 setup, and the Note Highway and Drum Mode play styles.
 
@@ -157,7 +158,46 @@ setup, and the Note Highway and Drum Mode play styles.
   nothing from a download is run), finds the mod folders, converts them into
   RM Engine mods and moves them into the mods folder.
 
-### Editors
+### Character editor
+
+A character editor of our own, in the spirit of Psych Engine's but aimed at
+beginners. Open it from the **debug menu** (`` ` `` on the main menu, then
+CHARACTER EDITOR). It reads and writes V-Slice character JSON
+(`data/characters/<id>.json`).
+
+- **Start screen:** recent characters (newest first), New Character, open
+  any character from the game or a mod (with a search box), or import a
+  Psych Engine character JSON (it goes through the Psych converter, and its
+  sprite sheet comes along). Character JSON files can be dropped on the
+  window.
+- **Live preview:** the character on the main stage, in the opponent's,
+  player's or girlfriend's spot. A faded ghost of the idle pose, the camera
+  focus point (drag it to move it), zoom and pan, and a playbar that steps
+  through an animation frame by frame.
+- **Animations:** add, copy, rename, delete and reorder them. The prefix
+  comes from a list read from the sprite sheet (Sparrow XML, packer TXT or
+  an Animate atlas); frame indices, speed, loop, flips and offsets (drag the
+  character, use the arrow keys or type them in). "Add the usual animations
+  that are missing" fills in idle and the four sing poses with a guessed
+  prefix.
+- **Character fields** with a hint on each: name, image (Sparrow,
+  multi-Sparrow, packer or Animate atlas, with a Browse button), scale, flip,
+  antialiasing, position, sing time, dance every, the starting animation,
+  camera offsets, the health icon (with a preview) and the game over
+  fields. Fields the editor doesn't know are kept as they are.
+- **Friendly behaviour:** undo / redo, a prompt before losing unsaved
+  changes, an autosave every 20 seconds with recovery on the next start,
+  plain-language problem messages, keyboard shortcuts with a cheat sheet
+  (F1), and mouse support throughout. Save into a mod (or a new mod it
+  makes for you, sprite sheet included) or into a chosen folder.
+- **Test in a song:** plays a song of your choice with the character in the
+  slot you picked, optionally with botplay. Pausing gives "Return to
+  Character Editor".
+- Opening and saving a base-game character without changes writes the same
+  data back (a test checks every base-game character). The editor plays the
+  chart editor's theme music, and follows its theme music setting.
+
+### Stage editor
 
 - A **stage editor** (debug menu → STAGE EDITOR): open any stage, then
   select, drag, add colour boxes and images, change layers, delete and
@@ -298,45 +338,6 @@ song.
   when its health icon bops.
 - A new **Change Character** event (`ChangeCharacter`: a slot and a
   character id) swaps a character mid-song. The Psych converter uses it.
-
-### Character editor
-
-A character editor of our own, in the spirit of Psych Engine's but aimed at
-beginners. Open it from the **debug menu** (`` ` `` on the main menu, then
-CHARACTER EDITOR). It reads and writes V-Slice character JSON
-(`data/characters/<id>.json`).
-
-- **Start screen:** recent characters (newest first), New Character, open
-  any character from the game or a mod (with a search box), or import a
-  Psych Engine character JSON (it goes through the Psych converter, and its
-  sprite sheet comes along). Character JSON files can be dropped on the
-  window.
-- **Live preview:** the character on the main stage, in the opponent's,
-  player's or girlfriend's spot. A faded ghost of the idle pose, the camera
-  focus point (drag it to move it), zoom and pan, and a playbar that steps
-  through an animation frame by frame.
-- **Animations:** add, copy, rename, delete and reorder them. The prefix
-  comes from a list read from the sprite sheet (Sparrow XML, packer TXT or
-  an Animate atlas); frame indices, speed, loop, flips and offsets (drag the
-  character, use the arrow keys or type them in). "Add the usual animations
-  that are missing" fills in idle and the four sing poses with a guessed
-  prefix.
-- **Character fields** with a hint on each: name, image (Sparrow,
-  multi-Sparrow, packer or Animate atlas, with a Browse button), scale, flip,
-  antialiasing, position, sing time, dance every, the starting animation,
-  camera offsets, the health icon (with a preview) and the game over
-  fields. Fields the editor doesn't know are kept as they are.
-- **Friendly behaviour:** undo / redo, a prompt before losing unsaved
-  changes, an autosave every 20 seconds with recovery on the next start,
-  plain-language problem messages, keyboard shortcuts with a cheat sheet
-  (F1), and mouse support throughout. Save into a mod (or a new mod it
-  makes for you, sprite sheet included) or into a chosen folder.
-- **Test in a song:** plays a song of your choice with the character in the
-  slot you picked, optionally with botplay. Pausing gives "Return to
-  Character Editor".
-- Opening and saving a base-game character without changes writes the same
-  data back (a test checks every base-game character). The editor plays the
-  chart editor's theme music, and follows its theme music setting.
 
 ### Launcher
 
