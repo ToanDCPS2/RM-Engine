@@ -23,7 +23,7 @@ charts with the original judgement, scoring, menus and options.
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.5.0, a pre-release. See *What's new in 0.5.0* below.
+- **Version:** 0.5.1, a pre-release. See *What's new in 0.5.1* below.
 - **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
@@ -115,7 +115,10 @@ way (see *Mods*).
   physical controller).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
 
-## Since 0.5.0 (not released yet)
+## What's new in 0.5.1
+
+A pre-release of fixes and small additions on top of 0.5.0, including
+everything reported in [issue #2](https://github.com/ToanDCPS2/Rusted-Mic/issues/2).
 
 - **Options > Strumline Position** (first on the options list): move the
   strum lines, and the notes that travel to them, for each HUD separately
@@ -752,8 +755,8 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RMEngine-0.5.0-windows-x64.zip` (`RMEngine.exe`).
-   - Linux: `RMEngine-0.5.0-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
+   - Windows: `RMEngine-0.5.1-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.5.1-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).
