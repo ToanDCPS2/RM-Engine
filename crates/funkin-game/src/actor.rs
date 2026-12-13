@@ -537,11 +537,43 @@ impl Actor {
         self.hitbox = o.hitbox;
     }
 
+    /// `loadGraphic(image, true, fw, fh)`: a plain image becomes a grid of
+    /// frames for `animation.add`. `size` is the texture's.
+    pub fn to_grid(&mut self, size: (f32, f32), fw: f32, fh: f32) -> bool {
+        let Body::Image(tex) = self.body else { return false };
+        if fw <= 0.0 || fh <= 0.0 {
+            return false;
+        }
+        self.body = Body::Animated;
+        self.sparrows = vec![Atlas::grid(tex, size.0, size.1, fw, fh)];
+        self.animates.clear();
+        self.anims.clear();
+        self.by_name.clear();
+        self.cur = None;
+        self.time = 0.0;
+        self.hitbox = [fw, fh];
+        true
+    }
+
     /// Per-animation offsets (`addOffset` / `setAnimationOffsets`).
     pub fn set_anim_offsets(&mut self, name: &str, x: f32, y: f32) {
         if let Some(&i) = self.by_name.get(name) {
             self.anims[i].offsets = [x, y];
         }
+    }
+
+    /// Show the current animation's offsets as they are now (after
+    /// [`Self::set_anim_offsets`]; the character editor).
+    pub fn refresh_offsets(&mut self) {
+        if let Some(i) = self.cur {
+            self.anim_offsets = self.anims[i].offsets;
+        }
+    }
+
+    /// A still of animation `name`'s first frame (the character editor's ghost).
+    pub fn pose_of(&self, name: &str) -> Option<Pose> {
+        let i = *self.by_name.get(name)?;
+        Some(Pose { cur: Some(i), time: 0.0, anim_offsets: self.anims[i].offsets, frame_override: None })
     }
 
     pub fn has_anim(&self, name: &str) -> bool {
@@ -555,6 +587,13 @@ impl Actor {
     /// The current animation's frame rate (`curAnim.frameRate`).
     pub fn frame_rate(&self) -> f32 {
         self.cur.map(|i| self.anims[i].fps).unwrap_or(0.0)
+    }
+
+    /// `curAnim.frameRate = fps`.
+    pub fn set_frame_rate(&mut self, fps: f32) {
+        if let Some(i) = self.cur {
+            self.anims[i].fps = fps;
+        }
     }
 
     /// The current animation's frame number (`curAnim.curFrame`).
@@ -897,6 +936,14 @@ impl Actor {
         }
     }
 
+    /// `updateHitbox` on a sprite that never played an animation: the sheet's first frame.
+    pub fn sheet_hitbox(&mut self) {
+        if let Some(f) = self.sparrows.first().and_then(|a| a.frames.first()) {
+            self.hitbox = [f.frame_w, f.frame_h];
+            self.offset = None;
+        }
+    }
+
     /// Scaled size (`width`/`height` after `updateHitbox`).
     /// The texture of a plain image sprite (`sprite.pixels`).
     pub fn image_texture(&self) -> Option<TexId> {
@@ -972,6 +1019,18 @@ impl Actor {
             }
         }
         self.hitbox
+    }
+
+    /// Where the current frame is drawn in world space (before the camera's
+    /// scroll and zoom): top-left and size, ignoring rotation (the stage
+    /// editor's picking and outlines).
+    pub fn drawn_box(&self) -> [f32; 4] {
+        let [sx, sy] = self.scale;
+        let [fw, fh] = self.frame_size();
+        let x = self.x - (self.anim_offsets[0] - self.global_offsets[0]) * sx;
+        let y = self.y - (self.anim_offsets[1] - self.global_offsets[1]) * sy;
+        let (w, h) = (fw * sx, fh * sy);
+        [x.min(x + w), y.min(y + h), w.abs(), h.abs()]
     }
 
     /// The animation state that decides what is drawn (for trails).

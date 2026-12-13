@@ -145,6 +145,9 @@ impl SongRegistry {
     /// Load a song and every variation listed in its default metadata.
     /// Variations that fail to load are skipped with a warning (as in Funkin').
     pub fn load_song(&self, id: &str) -> Result<Song, SongError> {
+        if super::DROPPED_SONGS.contains(&id.to_ascii_lowercase().as_str()) {
+            return Err(SongError::Dropped(id.to_owned()));
+        }
         let default_meta = self.load_metadata(id, DEFAULT_VARIATION)?;
         let default_chart = self.load_chart(id, DEFAULT_VARIATION)?;
         let mut variations = BTreeMap::new();
@@ -189,6 +192,11 @@ impl SongRegistry {
             .filter_map(|p| match read_json::<LevelData>(&p) {
                 Ok(mut l) => {
                     l.id = p.file_stem()?.to_string_lossy().into_owned();
+                    if super::DROPPED_LEVELS.contains(&l.id.as_str()) {
+                        return None;
+                    }
+                    // Dropped songs leave the levels that list them.
+                    l.songs.retain(|s| !super::DROPPED_SONGS.contains(&s.to_ascii_lowercase().as_str()));
                     Some(l)
                 }
                 Err(e) => {

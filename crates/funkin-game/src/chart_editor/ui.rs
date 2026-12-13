@@ -648,7 +648,7 @@ impl<'a> Ui<'a> {
     }
 
     /// Content rows past the window's bottom are clipped by skipping them.
-    fn visible(&self, y: f32, h: f32) -> bool {
+    pub(crate) fn visible(&self, y: f32, h: f32) -> bool {
         match &self.win {
             Some((_, r, true)) => y >= r[1] + TITLE_H - 1.0 && y + h <= r[1] + r[3] + 1.0,
             _ => true,

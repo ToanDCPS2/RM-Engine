@@ -1,13 +1,13 @@
 [package]
-name = "rusted-mic"
-description = "Rusted Mic: the game window and command-line frontend."
+name = "rm-engine"
+description = "RM Engine: the game window and command-line frontend."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "RustedMic"
+name = "RMEngine"
 path = "src/main.rs"
 
 [features]
@@ -22,6 +22,8 @@ dialog = ["importer", "dep:rfd"]
 [dependencies]
 funkin-core = { path = "../funkin-core" }
 funkin-script = { path = "../funkin-script" }
+hx2tape = { path = "../hx2tape" }
+lua2tape = { path = "../lua2tape" }
 funkin-assets = { path = "../funkin-assets", optional = true }
 rfd = { version = "0.14", optional = true }
 log.workspace = true

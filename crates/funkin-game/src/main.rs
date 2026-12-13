@@ -1,17 +1,18 @@
-//! Rusted Mic: the game window and command-line frontend.
+//! RM Engine: the game window and command-line frontend.
 //!
 //! Until the renderer lands this binary handles first-boot setup and can run
 //! charts headlessly through the real gameplay logic, which is useful for
 //! checking that every song in your installation loads and scores correctly.
 //!
 //! ```text
-//! RustedMic                         boot: run setup if needed, then open the game window
-//! RustedMic play <song> [difficulty] [variation]
-//! RustedMic setup [--path DIR] [--reference]
-//! RustedMic status
-//! RustedMic songs
-//! RustedMic simulate <song> [difficulty] [variation]
-//! RustedMic reset                   forget the import (forces setup next launch)
+//! RMEngine                         boot: run setup if needed, then open the game window
+//! RMEngine play <song> [difficulty] [variation]
+//! RMEngine setup [--path DIR] [--reference]
+//! RMEngine setup --download [--accept-license]   get the files from The Funkin' Crew's repository
+//! RMEngine status
+//! RMEngine songs
+//! RMEngine simulate <song> [difficulty] [variation]
+//! RMEngine reset                   forget the import (forces setup next launch)
 //! ```
 
 mod actor;
@@ -20,12 +21,18 @@ mod assets;
 mod hud_scan;
 mod audio;
 mod chart_editor;
+mod char_editor;
+mod stage_editor;
 mod game_over;
 mod gfx;
 mod health_icon;
+#[cfg(feature = "importer")]
+mod install;
 mod logo;
 mod marquee;
 mod menus;
+mod mod_options;
+mod rm_mod;
 mod notestyle;
 #[cfg(feature = "importer")]
 mod setup_screen;
@@ -40,6 +47,7 @@ mod pause;
 mod results;
 mod play;
 mod psych;
+mod psych_dialogue;
 mod save;
 mod scripting;
 mod shaders;
@@ -50,7 +58,7 @@ mod stickers;
 mod video;
 mod world;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use funkin_core::constants::{DEFAULT_DIFFICULTY, DEFAULT_VARIATION, HIT_WINDOW_MS};
@@ -101,6 +109,10 @@ fn run(args: &[String]) -> Result<(), String> {
     match pos.first().copied() {
         None => boot(args),
         #[cfg(feature = "importer")]
+        Some("setup") if args.iter().any(|a| a == "--download") => {
+            setup::run_download(args.iter().any(|a| a == "--accept-license")).map(|_| ())
+        }
+        #[cfg(feature = "importer")]
         Some("setup") => setup::run_setup(
             flag_value(args, "--path").map(PathBuf::from),
             args.iter().any(|a| a == "--reference"),
@@ -119,11 +131,12 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("logo") => {
             // Writes the procedurally painted logo to a PNG (for previewing).
-            // `--square` gives a 1024×1024 icon on its backdrop (Discord's Rich Presence art).
-            let out = positional(args).into_iter().filter(|a| *a != "--square").nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rusted-mic-logo.png"));
+            // `--square` gives a 1024×1024 icon (Discord's Rich Presence art);
+            // both have a transparent background.
+            let out = positional(args).into_iter().filter(|a| *a != "--square").nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rm-engine-logo.png"));
             if args.iter().any(|a| a == "--square") {
                 const S: u32 = 1024;
-                let mut img = image::RgbaImage::from_raw(S, S, logo::render_backdrop(S, S)).ok_or("backdrop")?;
+                let mut img = image::RgbaImage::new(S, S);
                 let logo_img = image::RgbaImage::from_raw(logo::LOGO_W, logo::LOGO_H, logo::render_logo()).ok_or("logo")?;
                 let w = 960;
                 let h = w * logo::LOGO_H / logo::LOGO_W;
@@ -137,10 +150,58 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("songs") => list_songs(&asset_root(args)?),
+        // `RMEngine convert <mod folder>...`: convert V-Slice and Psych Engine mods
+        // into RM Engine mods (a new folder next to each; the original is kept).
+        Some("convert") => {
+            let dirs: Vec<&str> = pos.iter().skip(1).copied().collect();
+            if dirs.is_empty() {
+                return Err("usage: RMEngine convert <mod folder>...".into());
+            }
+            let mut failed = 0;
+            let mut base: Option<PathBuf> = None;
+            for d in dirs {
+                let src = PathBuf::from(d);
+                let kind = crate::menus::mods::read_mod(&src).kind;
+                if kind == crate::menus::mods::ModKind::Psych && base.is_none() {
+                    base = Some(base_asset_root(args)?);
+                }
+                let result = match kind {
+                    crate::menus::mods::ModKind::VSlice => crate::rm_mod::convert_vslice(&src, &crate::psych::Progress::default()),
+                    // A Psych mod's conversion reads the base game's files (its characters and stages).
+                    crate::menus::mods::ModKind::Psych => crate::psych::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
+                    _ => {
+                        eprintln!("{d}: not a V-Slice or Psych Engine mod ({})", kind.label());
+                        failed += 1;
+                        continue;
+                    }
+                };
+                match result {
+                    Ok(o) if o.from == "Psych Engine" => println!(
+                        "{d} -> {} ({} songs, {} characters, {} stages, {} weeks, {} Lua scripts translated; see conversion-report.txt)",
+                        o.dir.display(),
+                        o.songs,
+                        o.characters,
+                        o.stages,
+                        o.weeks,
+                        o.scripts
+                    ),
+                    Ok(o) => println!("{d} -> {} ({} scripts, {} left as .hxc)", o.dir.display(), o.scripts, o.notes.len()),
+                    Err(e) => {
+                        eprintln!("{d}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                Err(format!("{failed} not converted"))
+            } else {
+                Ok(())
+            }
+        }
         Some("play") => {
             let song = pos
                 .get(1)
-                .ok_or("usage: RustedMic play <song> [difficulty] [variation]")?;
+                .ok_or("usage: RMEngine play <song> [difficulty] [variation]")?;
             let req = funkin_core::state::PlayRequest {
                 song_id: song.to_string(),
                 difficulty: pos.get(2).copied().unwrap_or(DEFAULT_DIFFICULTY).to_owned(),
@@ -161,7 +222,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("simulate") => {
             let song = pos
                 .get(1)
-                .ok_or("usage: RustedMic simulate <song> [difficulty] [variation]")?;
+                .ok_or("usage: RMEngine simulate <song> [difficulty] [variation]")?;
             let diff = pos.get(2).copied().unwrap_or(DEFAULT_DIFFICULTY);
             let var = pos.get(3).copied();
             simulate(&asset_root(args)?, song, diff, var)
@@ -209,12 +270,15 @@ fn base_asset_root(args: &[String]) -> Result<PathBuf, String> {
                         }
                     }
                 }
-                // Songs the official build keeps inside its executable (Spaghetti).
-                funkin_assets::embedded::prepare(&m.source_install_dir, &m.asset_root);
+                // Credits (and audio) the official build keeps inside its
+                // executable. A download has no executable: its pack holds them.
+                if !m.source_install_dir.as_os_str().is_empty() {
+                    funkin_assets::embedded::prepare(&m.source_install_dir, &m.asset_root);
+                }
                 Ok(m.asset_root)
             }
             funkin_assets::AssetStatus::SetupRequired(why) => {
-                Err(format!("{why}\nRun `RustedMic setup` to import your installation. Gameplay is unavailable until then."))
+                Err(format!("{why}\nRun `RMEngine setup` to import your installation. Gameplay is unavailable until then."))
             }
         }
     }
@@ -485,9 +549,58 @@ mod setup {
         Ok(marker)
     }
 
+    /// Show the licence, and on the player's agreement download the files.
+    pub fn run_download(accepted: bool) -> Result<InstallMarker, String> {
+        use funkin_assets::download::{self, Stage};
+        println!(
+            "RM Engine doesn't include Friday Night Funkin's art, music or sounds. It can download them\n\
+             from The Funkin' Crew's public repository ({}, the {} release, about {} MB).\n\
+             They belong to The Funkin' Crew and come with this licence:\n",
+            download::REPO_URL,
+            download::ASSETS_VERSION,
+            download::APPROX_MB
+        );
+        let license = download::fetch_license().map_err(|e| e.to_string())?;
+        println!("{}\n", license.trim());
+        if accepted {
+            println!("--accept-license given: you agree to the licence above.");
+        } else if !prompt("Type 'agree' to accept the licence and download, or press Enter to cancel: ").eq_ignore_ascii_case("agree") {
+            return Err("Download cancelled. Nothing was downloaded.".into());
+        }
+        let mut shown = (Stage::Listing, u64::MAX);
+        let marker = download::download_assets(|p| {
+            let pct = match p.stage {
+                Stage::Listing => 0,
+                Stage::Downloading => p.bytes_done * 100 / p.bytes_total.max(1),
+                Stage::Packing => p.files_done * 100 / p.files_total.max(1),
+            };
+            if (p.stage, pct) != shown {
+                if p.stage != shown.0 && shown.1 != u64::MAX {
+                    println!();
+                }
+                shown = (p.stage, pct);
+                match p.stage {
+                    Stage::Listing => print!("\rGetting the file list..."),
+                    Stage::Downloading => print!(
+                        "\rDownloading... {pct:>3}% ({}/{} files, {} / {} MB)",
+                        p.files_done,
+                        p.files_total,
+                        p.bytes_done / 1_048_576,
+                        p.bytes_total / 1_048_576
+                    ),
+                    Stage::Packing => print!("\rPacking... {pct:>3}% ({}/{} files)", p.files_done, p.files_total),
+                }
+                let _ = std::io::stdout().flush();
+            }
+        })
+        .map_err(|e| format!("\n{e}\nRun the same command again to pick up where it stopped."))?;
+        println!("\nDone. {} songs ready in {}", marker.song_count, marker.asset_root.display());
+        Ok(marker)
+    }
+
     fn refusal() -> String {
         "Setup did not complete. This port contains no game assets and cannot be played without \
-         a legally obtained official copy of Friday Night Funkin'. Run `RustedMic setup` once you have one."
+         a legally obtained official copy of Friday Night Funkin'. Run `RMEngine setup` once you have one."
             .into()
     }
 }

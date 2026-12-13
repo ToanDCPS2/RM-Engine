@@ -4,7 +4,7 @@
 use funkin_core::camera::GameCamera;
 use funkin_core::play::NoteDirection;
 use funkin_core::song::SongEventData;
-use funkin_core::stage::{load_character, load_stage, StageCharacter, StageData};
+use funkin_core::stage::{load_character, load_stage, StageCharacter, StageData, StageProp};
 
 use crate::actor::Actor;
 use crate::assets::Assets;
@@ -32,6 +32,9 @@ pub struct Character {
     /// `Bopper.originalPosition`: where the stage put the character
     /// (`resetPosition` returns it there).
     pub original: [f32; 2],
+    /// The character file's scale and camera offsets (for [`Character::place`]).
+    data_scale: f64,
+    data_cam: [f64; 2],
 }
 
 fn dir_upper(d: NoteDirection) -> &'static str {
@@ -95,6 +98,10 @@ impl Character {
         // resetCharacter: dance into the idle, then updateHitbox against it.
         actor.bop(true);
         actor.update_hitbox();
+        // No idle to dance into (a death-only character): the sheet's first frame.
+        if actor.current().is_empty() {
+            actor.sheet_hitbox();
+        }
         // MultiSparrowCharacter: the combined sheet's hitbox stays on its first
         // frame for placement (Indie Cross's bf offsets rely on it), as does a
         // fresh character's.
@@ -102,30 +109,47 @@ impl Character {
             actor.first_frame_hitbox();
         }
 
-        // Stage.addCharacter + BaseCharacter.setScale: feet on the stage position.
-        let s = (data.scale * slot.scale) as f32;
+        let death = data.death.clone().unwrap_or_default();
+        let mut c = Self {
+            actor,
+            kind,
+            sing_time_steps: data.sing_time,
+            hold_timer: 0.0,
+            focus: [0.0, 0.0],
+            id: id.to_owned(),
+            death,
+            death_focus: [0.0, 0.0],
+            original: [0.0, 0.0],
+            data_scale: data.scale,
+            data_cam: data.camera_offsets,
+        };
+        c.place(slot);
+        if let Some(a) = &data.starting_animation {
+            c.actor.play(a, true, false);
+        }
+        log::debug!("character {id}: size {:?} pos ({}, {}) focus {:?}", c.actor.size(), c.actor.x, c.actor.y, c.focus);
+        Ok(c)
+    }
+
+    /// `Stage.addCharacter` + `BaseCharacter.setScale`: feet on the slot's
+    /// position, scale, scroll, zIndex, and the camera points from the slot.
+    /// (The stage editor calls it again when a slot moves.)
+    pub fn place(&mut self, slot: &StageCharacter) {
+        let actor = &mut self.actor;
+        let s = (self.data_scale * slot.scale) as f32;
         actor.scale = [s, s];
         let [w, h] = actor.size();
         actor.x = slot.position[0] as f32 - w / 2.0 + actor.global_offsets[0];
         actor.y = slot.position[1] as f32 - h + actor.global_offsets[1];
         actor.scroll = [slot.scroll[0] as f32, slot.scroll[1] as f32];
         actor.z_index = slot.z_index;
-        if let Some(a) = &data.starting_animation {
-            actor.play(a, true, false);
-        }
-
-        let focus = [
-            (actor.x + w / 2.0) as f64 + data.camera_offsets[0] + slot.camera_offsets[0],
-            (actor.y + h / 2.0) as f64 + data.camera_offsets[1] + slot.camera_offsets[1],
+        let dc = self.data_cam;
+        self.focus = [(actor.x + w / 2.0) as f64 + dc[0] + slot.camera_offsets[0], (actor.y + h / 2.0) as f64 + dc[1] + slot.camera_offsets[1]];
+        self.death_focus = [
+            self.focus[0] - dc[0].trunc() - slot.camera_offsets[0].trunc() + self.death.camera_offsets[0],
+            self.focus[1] - dc[1].trunc() - slot.camera_offsets[1].trunc() + self.death.camera_offsets[1],
         ];
-        log::debug!("character {id}: size {:?} pos ({}, {}) focus {:?}", actor.size(), actor.x, actor.y, focus);
-        let death = data.death.clone().unwrap_or_default();
-        let death_focus = [
-            focus[0] - data.camera_offsets[0].trunc() - slot.camera_offsets[0].trunc() + death.camera_offsets[0],
-            focus[1] - data.camera_offsets[1].trunc() - slot.camera_offsets[1].trunc() + death.camera_offsets[1],
-        ];
-        let original = [actor.x, actor.y];
-        Ok(Self { actor, kind, sing_time_steps: data.sing_time, hold_timer: 0.0, focus, id: id.to_owned(), death, death_focus, original })
+        self.original = [actor.x, actor.y];
     }
 
     fn is_singing(&self) -> bool {
@@ -327,6 +351,43 @@ pub struct World {
     pub focus_char: i64,
 }
 
+/// `Stage.buildStage` for one prop: the sprite, with [`apply_prop`]'s fields.
+pub fn prop_actor(gfx: &mut Gfx, assets: &Assets, p: &StageProp, level: Option<&str>) -> Result<Actor, String> {
+    let smooth = !p.is_pixel;
+    let mut a = if p.asset_path.starts_with('#') {
+        let c = parse_color(&p.asset_path).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        Actor::solid(&p.name, c, p.scale[0].trunc() as f32, p.scale[1].trunc() as f32)
+    } else if !p.animations.is_empty() {
+        Actor::animated(gfx, assets, &p.name, &p.anim_type, &p.asset_path, level, &p.animations, smooth)?
+    } else {
+        Actor::image(gfx, assets, &p.name, &p.asset_path, level, smooth)?
+    };
+    apply_prop(&mut a, p);
+    if let Some(s) = &p.starting_animation {
+        a.play(s, false, false);
+    }
+    Ok(a)
+}
+
+/// A prop's placement and look from its data (everything a rebuild isn't needed for).
+pub fn apply_prop(a: &mut Actor, p: &StageProp) {
+    if !p.asset_path.starts_with('#') {
+        a.scale = [p.scale[0] as f32, p.scale[1] as f32];
+        if let Some(c) = p.color.as_deref().and_then(parse_color) {
+            a.color = c;
+        }
+    }
+    a.x = p.position[0] as f32;
+    a.y = p.position[1] as f32;
+    a.alpha = p.alpha as f32;
+    a.scroll = [p.scroll[0] as f32, p.scroll[1] as f32];
+    a.angle = p.angle as f32;
+    a.z_index = p.z_index;
+    a.flip_x = p.flip_x;
+    a.apply_stage_matrix = p.atlas_settings.apply_stage_matrix;
+    a.dance_every = p.dance_every;
+}
+
 fn parse_color(s: &str) -> Option<[f32; 4]> {
     let h = s.trim().trim_start_matches('#').trim_start_matches("0x");
     let v = u32::from_str_radix(h, 16).ok()?;
@@ -337,45 +398,32 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 impl World {
     pub fn load(gfx: &mut Gfx, assets: &Assets, stage_id: &str, bf: &str, dad: &str, gf: &str) -> Result<Self, String> {
         let stage = load_stage(&assets.root, stage_id).map_err(|e| e.to_string())?;
+        Ok(Self::from_data(gfx, assets, None, stage, bf, dad, gf).0)
+    }
+
+    /// The world for stage data already read (the stage editor's preview),
+    /// with which prop of the data each built prop is (`None`: it failed;
+    /// the error, as the game logs it).
+    /// `images`: a folder whose images props use before the game's (a mod
+    /// that isn't turned on).
+    pub fn from_data(gfx: &mut Gfx, assets: &Assets, images: Option<&Assets>, stage: StageData, bf: &str, dad: &str, gf: &str) -> (Self, Vec<Result<usize, String>>) {
+        let stage_id = stage.id.clone();
         let level = stage.directory.clone();
         let level = level.as_deref();
         let mut props = Vec::new();
+        let mut built = Vec::new();
         for p in &stage.props {
-            let smooth = !p.is_pixel;
-            let actor = if p.asset_path.starts_with('#') {
-                let c = parse_color(&p.asset_path).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                Ok(Actor::solid(&p.name, c, p.scale[0].trunc() as f32, p.scale[1].trunc() as f32))
-            } else if !p.animations.is_empty() {
-                Actor::animated(gfx, assets, &p.name, &p.anim_type, &p.asset_path, level, &p.animations, smooth)
-            } else {
-                Actor::image(gfx, assets, &p.name, &p.asset_path, level, smooth)
-            };
-            let mut a = match actor {
-                Ok(a) => a,
+            let local = images.and_then(|a| prop_actor(gfx, a, p, level).ok());
+            match local.map(Ok).unwrap_or_else(|| prop_actor(gfx, assets, p, level)) {
+                Ok(a) => {
+                    built.push(Ok(props.len()));
+                    props.push(a);
+                }
                 Err(e) => {
                     log::warn!("stage {stage_id}: prop {}: {e}", p.name);
-                    continue;
-                }
-            };
-            if !p.asset_path.starts_with('#') {
-                a.scale = [p.scale[0] as f32, p.scale[1] as f32];
-                if let Some(c) = p.color.as_deref().and_then(parse_color) {
-                    a.color = c;
+                    built.push(Err(e));
                 }
             }
-            a.x = p.position[0] as f32;
-            a.y = p.position[1] as f32;
-            a.alpha = p.alpha as f32;
-            a.scroll = [p.scroll[0] as f32, p.scroll[1] as f32];
-            a.angle = p.angle as f32;
-            a.z_index = p.z_index;
-            a.flip_x = p.flip_x;
-            a.apply_stage_matrix = p.atlas_settings.apply_stage_matrix;
-            a.dance_every = p.dance_every;
-            if let Some(s) = &p.starting_animation {
-                a.play(s, false, false);
-            }
-            props.push(a);
         }
 
         let mut chars: [Option<Character>; 3] = [None, None, None];
@@ -392,13 +440,7 @@ impl World {
             }
         }
 
-        let mut order: Vec<(i32, Slot)> = props.iter().enumerate().map(|(i, p)| (p.z_index, Slot::Prop(i))).collect();
-        for (i, c) in chars.iter().enumerate() {
-            if let Some(c) = c {
-                order.push((c.actor.z_index, Slot::Char(i)));
-            }
-        }
-        order.sort_by_key(|(z, _)| *z);
+        let order = Self::stage_order(&props, &chars);
 
         let mut camera = GameCamera::new(stage.camera_zoom, 1280.0, 720.0);
         // PlayState starts on the opponent, then snaps.
@@ -407,10 +449,41 @@ impl World {
         }
         camera.snap();
 
-        let order: Vec<Slot> = order.into_iter().map(|(_, s)| s).collect();
         let added: std::collections::HashMap<Slot, u64> = order.iter().enumerate().map(|(n, s)| (*s, n as u64)).collect();
         let next_added = order.len() as u64;
-        Ok(Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0 })
+        (Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0 }, built)
+    }
+
+    /// The draw order a stage loads in: props in file order, then the
+    /// characters, sorted (stably) by zIndex.
+    fn stage_order(props: &[Actor], chars: &[Option<Character>; 3]) -> Vec<Slot> {
+        let mut order: Vec<(i32, Slot)> = props.iter().enumerate().map(|(i, p)| (p.z_index, Slot::Prop(i))).collect();
+        for (i, c) in chars.iter().enumerate() {
+            if let Some(c) = c {
+                order.push((c.actor.z_index, Slot::Char(i)));
+            }
+        }
+        order.sort_by_key(|(z, _)| *z);
+        order.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// What draws, back to front: `(true, slot)` a character, `(false, i)` a prop.
+    pub fn draw_items(&self) -> Vec<(bool, usize)> {
+        self.order
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Prop(i) => Some((false, *i)),
+                Slot::Char(i) => Some((true, *i)),
+                Slot::Trail(_) => None,
+            })
+            .collect()
+    }
+
+    /// After zIndexes changed (the stage editor): the order the stage would load in.
+    pub fn reorder_as_loaded(&mut self) {
+        self.order = Self::stage_order(&self.props, &self.chars);
+        self.added = self.order.iter().enumerate().map(|(n, s)| (*s, n as u64)).collect();
+        self.next_added = self.order.len() as u64;
     }
 
     /// No stage: a container for sprites outside a song (the results screen).
@@ -629,11 +702,14 @@ impl World {
                 }
             }
         }
-        for c in self.chars.iter_mut().flatten() {
-            let h = match c.kind {
-                CharType::Bf => holding[0],
-                CharType::Dad => holding[1],
-                CharType::Gf => false,
+        // PlayState keeps `getBoyfriend()` / `getDad()` singing through a
+        // sustain by slot, whatever their `characterType` (multikey sets OTHER).
+        for (slot, c) in self.chars.iter_mut().enumerate() {
+            let Some(c) = c else { continue };
+            let h = match slot {
+                0 => holding[0],
+                1 => holding[1],
+                _ => false,
             };
             c.update(elapsed, step_ms, h, keys_held && c.kind == CharType::Bf);
         }
@@ -724,6 +800,30 @@ impl World {
                             p.play(&anim, force, false);
                         }
                     }
+                }
+            }
+            // Psych Engine's `Add Camera Zoom` (from converted Psych charts): a
+            // bump of the game camera's zoom (`game`, 0.015) and the HUD's (`hud`, 0.03).
+            "AddCameraZoom" => {
+                let m = ev.value_as_struct("game");
+                if self.zoom_camera && self.camera.zoom() < 1.35 {
+                    let zoom = self.camera.zoom().max(0.01);
+                    self.camera.bop_multiplier += num(&m, "game").unwrap_or(0.015) / zoom;
+                    self.camera.hud_zoom += num(&m, "hud").unwrap_or(0.03);
+                }
+            }
+            // Psych Engine's `Screen Shake`: `game` / `hud` are [duration s, intensity].
+            "ScreenShake" => {
+                let m = ev.value_as_struct("game");
+                let pair = |k: &str| -> Option<(f64, f64)> {
+                    let a = m.get(k)?.as_array()?;
+                    Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                };
+                if let Some((d, i)) = pair("game").filter(|(d, i)| *d > 0.0 && *i != 0.0) {
+                    self.camera.shake(i, d);
+                }
+                if let Some((d, i)) = pair("hud").filter(|(d, i)| *d > 0.0 && *i != 0.0) {
+                    self.camera.shake_hud(i, d);
                 }
             }
             "SetTargetBopSpeed" => {

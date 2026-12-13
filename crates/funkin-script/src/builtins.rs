@@ -5,8 +5,21 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::BinOp;
 use crate::interp::Interp;
+
+/// The operators Haxe applies to engine values (arithmetic with one in Mixtape).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
 use crate::value::Value;
 use crate::Host;
 
@@ -40,8 +53,6 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Result<Value, String> {
             (Value::Int(x), Value::Int(y)) if *y != 0 => Value::Int(x % y),
             _ => Value::Float(num(a)? % num(b)?),
         },
-        Eq => Value::Bool(a.equals(b)),
-        Ne => Value::Bool(!a.equals(b)),
         Lt | Le | Gt | Ge => {
             let ord = match (a, b) {
                 (Value::Str(x), Value::Str(y)) => x.partial_cmp(y),
@@ -54,21 +65,6 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Result<Value, String> {
                 Gt => o.is_gt(),
                 _ => o.is_ge(),
             })
-        }
-        BitAnd => Value::Int(a.i() & b.i()),
-        BitOr => Value::Int(a.i() | b.i()),
-        BitXor => Value::Int(a.i() ^ b.i()),
-        Shl => Value::Int(((a.i() as i32).wrapping_shl(b.i() as u32)) as i64),
-        Shr => Value::Int(((a.i() as i32) >> (b.i() & 31)) as i64),
-        UShr => Value::Int(((a.i() as u32) >> (b.i() & 31)) as i64),
-        And => Value::Bool(a.truthy() && b.truthy()),
-        Or => Value::Bool(a.truthy() || b.truthy()),
-        NullCoal => {
-            if a.is_null() {
-                b.clone()
-            } else {
-                a.clone()
-            }
         }
     })
 }
@@ -352,7 +348,7 @@ fn to_array(v: &Value) -> Value {
 
 fn is_of_type(i: &mut Interp, h: &mut dyn Host, _: Option<&Value>, a: Vec<Value>) -> Result<Value, String> {
     let ty = match arg(&a, 1) {
-        Value::Class(c) => c.decl.name.to_string(),
+        Value::Class(c) => c.name.to_string(),
         Value::Str(s) => s.to_string(),
         v @ Value::Host(_) => h.type_name(i, &v).unwrap_or_default(),
         Value::Object(_) => {

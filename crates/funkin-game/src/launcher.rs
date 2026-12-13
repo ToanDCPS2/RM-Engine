@@ -1,9 +1,13 @@
 //! The launcher: shown before the game (after first-run setup, and on every
-//! start until it's skipped). Switch mods on or off and reorder them, change
-//! settings, open the mods and data folders, erase saved data, then play.
+//! start until it's skipped). Switch mods on or off and reorder them, convert
+//! V-Slice and Psych Engine mods into RM Engine mods, change settings, open
+//! the mods and data folders, erase saved data, then play. The "Mod browser"
+//! tab finds mods on GameBanana and installs them.
 //! "Skip the launcher" turns it off; the in-game Mods menu turns it back on.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use winit::keyboard::KeyCode;
 
@@ -13,7 +17,13 @@ use crate::gfx::{Color, Gfx, MaskOp, TexId, VIEW_H, VIEW_W};
 use crate::logo;
 use crate::menus::mods::{self, ModInfo, ModKind};
 use crate::menus::options::{pref_blocked, prefs, Pref, PrefKind};
+use crate::psych::{Outcome, Progress};
 use crate::settings::Settings;
+
+/// The "Mod browser" tab (GameBanana).
+#[cfg(feature = "importer")]
+#[path = "launcher_browser.rs"]
+mod browser;
 
 const RUST: Color = [0.78, 0.36, 0.12, 1.0];
 const RUST_HI: Color = [0.93, 0.50, 0.20, 1.0];
@@ -33,7 +43,7 @@ const DANGER_HI: Color = [0.80, 0.24, 0.20, 1.0];
 /// favourites, settings and controls, the mod list and mod options, and the
 /// chart editor's preferences and backups. The game files (`install.json`,
 /// the packed and extracted assets, fonts) are kept, so setup isn't redone.
-const SAVED_DATA: [&str; 7] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "chart_editor.json", "backups"];
+const SAVED_DATA: [&str; 8] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "chart_editor.json", "character_editor.json", "backups"];
 
 /// Erase [`SAVED_DATA`]; the names that couldn't be removed.
 fn erase_saved_data() -> Vec<String> {
@@ -69,7 +79,7 @@ const SET_ROW: f32 = 40.0;
 /// Room under the settings list for the hovered setting's description.
 const DESC_H: f32 = 64.0;
 /// Room under the mod list for a note.
-const NOTE_H: f32 = 34.0;
+const NOTE_H: f32 = 54.0;
 
 /// What the app should do after an event.
 pub enum LauncherAction {
@@ -82,10 +92,16 @@ pub enum LauncherAction {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
+    /// The tabs at the top: 0 = mods and settings, 1 = mod browser.
+    View(usize),
+    #[cfg(feature = "importer")]
+    Browser(browser::BHit),
     ModToggle(usize),
     ModUp(usize),
     ModDown(usize),
     ModRow(usize),
+    ModConvert(usize),
+    ConvertAll,
     PrefRow(usize),
     PrefLess(usize),
     PrefMore(usize),
@@ -161,7 +177,11 @@ pub struct Launcher {
     font: Option<TtfFont>,
     bold: Option<TtfFont>,
     /// The texture scopes to free when it closes.
-    pub tex_marks: [usize; 2],
+    pub tex_marks: [usize; 3],
+    /// The tab shown: 0 = mods and settings, 1 = mod browser.
+    view: usize,
+    #[cfg(feature = "importer")]
+    browser: browser::Browser,
     mods: Vec<ModInfo>,
     on: Vec<bool>,
     icons: Vec<Option<mods::Icon>>,
@@ -179,6 +199,16 @@ pub struct Launcher {
     confirm_erase: bool,
     /// A note in the footer, and when it was shown.
     notice: Option<(String, f32)>,
+    /// Mods being converted into RM Engine mods, one after another.
+    convert: Option<Convert>,
+}
+
+/// Converting mods on another thread: (folder, kind) left to do, the one running.
+struct Convert {
+    queue: Vec<(String, ModKind)>,
+    running: Option<(String, Arc<Progress>, JoinHandle<Result<Outcome, String>>)>,
+    done: usize,
+    failed: Vec<String>,
 }
 
 impl Launcher {
@@ -189,14 +219,21 @@ impl Launcher {
         gfx.end_scope();
         let mods = mods::list_in_order();
         let disabled = mods::disabled_mods();
-        let on = mods.iter().map(|m| m.kind == ModKind::VSlice && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
+        let on = mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
         let (icons, icon_mark) = mods::load_icons(gfx, &mods);
+        #[cfg(feature = "importer")]
+        let (browser, browser_mark) = browser::Browser::new(gfx, assets.root.clone());
+        #[cfg(not(feature = "importer"))]
+        let browser_mark = 0;
         Self {
             logo,
             backdrop,
             font: system_font(assets, false),
             bold: system_font(assets, true),
-            tex_marks: [tex_mark, icon_mark],
+            tex_marks: [tex_mark, icon_mark, browser_mark],
+            view: 0,
+            #[cfg(feature = "importer")]
+            browser,
             mods,
             on,
             icons,
@@ -210,6 +247,7 @@ impl Launcher {
             described: None,
             confirm_erase: false,
             notice: None,
+            convert: None,
         }
     }
 
@@ -224,14 +262,55 @@ impl Launcher {
         let failed = erase_saved_data();
         self.settings = Settings::default();
         let disabled = mods::disabled_mods();
-        self.on = self.mods.iter().map(|m| m.kind == ModKind::VSlice && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
+        self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
         let text = if failed.is_empty() { "Saved data erased".to_owned() } else { format!("Couldn't erase {}", failed.join(", ")) };
         self.notice = Some((text, self.time));
     }
 
-    /// How many mods can load (V-Slice ones, listed first).
+    /// How many mods can load (RM Engine ones, listed first).
     fn loadable(&self) -> usize {
-        self.mods.iter().take_while(|m| m.kind == ModKind::VSlice).count()
+        self.mods.iter().take_while(|m| m.kind == ModKind::Rm).count()
+    }
+
+    /// Has the mod at `i` been converted already (an `<folder> (RM Engine…)` mod is here)?
+    fn converted(&self, i: usize) -> bool {
+        let prefix = format!("{} (RM Engine", self.mods[i].folder.trim_end_matches(" (V-Slice)"));
+        self.mods.iter().any(|m| m.kind == ModKind::Rm && m.folder.starts_with(&prefix))
+    }
+
+    /// Queue mods to convert into RM Engine mods (the originals are kept).
+    fn start_convert(&mut self, which: Vec<usize>) {
+        let items: Vec<(String, ModKind)> = which.into_iter().filter_map(|i| self.mods.get(i)).filter(|m| m.kind.convertible()).map(|m| (m.folder.clone(), m.kind)).collect();
+        if items.is_empty() || self.convert.is_some() {
+            return;
+        }
+        self.convert = Some(Convert { queue: items, running: None, done: 0, failed: Vec::new() });
+        self.next_convert();
+    }
+
+    /// Start the next queued conversion.
+    fn next_convert(&mut self) {
+        let Some(c) = self.convert.as_mut() else { return };
+        let Some((folder, kind)) = (!c.queue.is_empty()).then(|| c.queue.remove(0)) else { return };
+        let progress = Arc::new(Progress::default());
+        let (p, src, base) = (progress.clone(), mods::mods_dir().join(&folder), self.assets_root.clone());
+        match std::thread::Builder::new().name("mod-convert".into()).spawn(move || mods::convert(kind, &src, &base, &p)) {
+            Ok(h) => c.running = Some((folder, progress, h)),
+            Err(e) => c.failed.push(format!("{folder}: {e}")),
+        }
+    }
+
+    /// The mod list again (after converting), keeping the scroll.
+    fn rescan(&mut self, gfx: &mut Gfx) {
+        gfx.release_textures(self.tex_marks[1]);
+        self.mods = mods::list_in_order();
+        let disabled = mods::disabled_mods();
+        self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
+        let (icons, mark) = mods::load_icons(gfx, &self.mods);
+        self.icons = icons;
+        self.tex_marks[1] = mark;
+        let max = (self.mods.len() as f32 * MOD_ROW - Self::mod_list_rect()[3]).max(0.0);
+        self.mod_scroll = self.mod_scroll.min(max);
     }
 
     fn mod_list_rect() -> [f32; 4] {
@@ -254,6 +333,11 @@ impl Launcher {
         [MODS_X + 14.0, self.mod_row_y(i) + (MOD_ROW - 26.0) / 2.0, 26.0, 26.0]
     }
 
+    /// A V-Slice or Psych mod's "Convert" button.
+    fn convert_rect(&self, i: usize) -> [f32; 4] {
+        [MODS_X + MODS_W - 112.0, self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0, 98.0, 30.0]
+    }
+
     fn mod_arrow_rects(&self, i: usize) -> [[f32; 4]; 2] {
         let y = self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0;
         [[MODS_X + MODS_W - 84.0, y, 32.0, 30.0], [MODS_X + MODS_W - 46.0, y, 32.0, 30.0]]
@@ -269,13 +353,20 @@ impl Launcher {
         [SET_X + SET_W - 82.0, self.set_row_y(i) + (SET_ROW - 26.0) / 2.0, 58.0, 26.0]
     }
 
-    fn header_buttons() -> [(Hit, [f32; 4], &'static str); 3] {
+    fn header_buttons() -> [(Hit, [f32; 4], &'static str); 4] {
         let y = TOP + 12.0;
         [
+            (Hit::ConvertAll, [MODS_X + MODS_W - 448.0, y, 110.0, 30.0], "Convert all"),
             (Hit::AllOn, [MODS_X + MODS_W - 330.0, y, 82.0, 30.0], "All on"),
             (Hit::AllOff, [MODS_X + MODS_W - 240.0, y, 82.0, 30.0], "All off"),
             (Hit::OpenMods, [MODS_X + MODS_W - 150.0, y, 136.0, 30.0], "Open folder"),
         ]
+    }
+
+    /// The tabs at the top right.
+    fn view_tabs() -> [(Hit, [f32; 4], &'static str); 2] {
+        let y = 90.0;
+        [(Hit::View(0), [VIEW_W - 32.0 - 158.0 - 178.0, y, 170.0, 30.0], "Mods & settings"), (Hit::View(1), [VIEW_W - 32.0 - 158.0, y, 158.0, 30.0], "Mod browser")]
     }
 
     fn bottom_buttons() -> [(Hit, [f32; 4], &'static str); 4] {
@@ -304,7 +395,12 @@ impl Launcher {
                 None
             };
         }
-        for (h, r, _) in Self::header_buttons().into_iter().chain(Self::bottom_buttons()) {
+        #[cfg(feature = "importer")]
+        if self.view == 1 && self.browser.modal() {
+            return self.browser.hit(m).map(Hit::Browser);
+        }
+        let header = if self.view == 0 { Self::header_buttons().to_vec() } else { Vec::new() };
+        for (h, r, _) in Self::view_tabs().into_iter().chain(header).chain(Self::bottom_buttons()) {
             if inside(r, m) {
                 return Some(h);
             }
@@ -314,13 +410,23 @@ impl Launcher {
         if inside([s[0], s[1], 420.0, s[3]], m) {
             return Some(Hit::Skip);
         }
+        #[cfg(feature = "importer")]
+        if self.view == 1 {
+            return self.browser.hit(m).map(Hit::Browser);
+        }
         if inside(Self::mod_list_rect(), m) {
             for i in 0..self.mods.len() {
                 let y = self.mod_row_y(i);
                 if m.1 < y || m.1 >= y + MOD_ROW {
                     continue;
                 }
-                if self.mods[i].kind == ModKind::VSlice {
+                if self.mods[i].kind.convertible() {
+                    if inside(self.convert_rect(i), m) && self.convert.is_none() {
+                        return Some(Hit::ModConvert(i));
+                    }
+                    return Some(Hit::ModRow(i));
+                }
+                if self.mods[i].kind == ModKind::Rm {
                     let [up, down] = self.mod_arrow_rects(i);
                     if inside(up, m) {
                         return Some(Hit::ModUp(i));
@@ -367,6 +473,11 @@ impl Launcher {
         if self.confirm_erase {
             return;
         }
+        #[cfg(feature = "importer")]
+        if self.view == 1 {
+            self.browser.wheel(self.mouse, notches);
+            return;
+        }
         if inside([MODS_X, TOP, MODS_W, PANEL_H], self.mouse) {
             let max = (self.mods.len() as f32 * MOD_ROW - Self::mod_list_rect()[3]).max(0.0);
             self.mod_scroll = (self.mod_scroll - notches * MOD_ROW).clamp(0.0, max);
@@ -379,7 +490,7 @@ impl Launcher {
     }
 
     fn toggle_mod(&mut self, i: usize) {
-        if self.mods[i].kind != ModKind::VSlice {
+        if self.mods[i].kind != ModKind::Rm {
             return;
         }
         self.on[i] = !self.on[i];
@@ -436,7 +547,18 @@ impl Launcher {
     pub fn click(&mut self) -> LauncherAction {
         let Some(h) = self.hit() else { return LauncherAction::None };
         match h {
+            Hit::View(v) => self.view = v,
+            #[cfg(feature = "importer")]
+            Hit::Browser(b) => self.browser.click(b),
             Hit::ModToggle(i) | Hit::ModRow(i) => self.toggle_mod(i),
+            Hit::ModConvert(i) => self.start_convert(vec![i]),
+            Hit::ConvertAll => {
+                let all: Vec<usize> = (0..self.mods.len()).filter(|&i| self.mods[i].kind.convertible() && !self.converted(i)).collect();
+                if all.is_empty() {
+                    self.notice = Some(("Every mod is converted already".into(), self.time));
+                }
+                self.start_convert(all);
+            }
             Hit::ModUp(i) => self.shift_mod(i, -1),
             Hit::ModDown(i) => self.shift_mod(i, 1),
             Hit::PrefRow(i) => {
@@ -454,8 +576,14 @@ impl Launcher {
                 self.settings.show_launcher = !self.settings.show_launcher;
                 self.settings.save();
             }
+            Hit::Play if self.convert.is_some() => self.notice = Some(("Wait for the conversion to finish".into(), self.time)),
+            Hit::Play if self.installing() => self.notice = Some(("Wait for the install to finish".into(), self.time)),
             Hit::Play => return LauncherAction::Play,
-            Hit::Quit => return LauncherAction::Quit,
+            Hit::Quit => {
+                #[cfg(feature = "importer")]
+                self.browser.cancel();
+                return LauncherAction::Quit;
+            }
             Hit::Erase => self.confirm_erase = true,
             Hit::EraseNo => self.confirm_erase = false,
             Hit::EraseYes => {
@@ -467,7 +595,16 @@ impl Launcher {
         LauncherAction::None
     }
 
-    pub fn key(&mut self, code: KeyCode) -> LauncherAction {
+    /// A mod is being installed from the mod browser.
+    fn installing(&self) -> bool {
+        #[cfg(feature = "importer")]
+        return self.browser.installing();
+        #[cfg(not(feature = "importer"))]
+        false
+    }
+
+    /// A key press: `text` is what it types, `repeat` a held key.
+    pub fn key(&mut self, code: KeyCode, text: Option<&str>, repeat: bool) -> LauncherAction {
         // The dialog only closes from the keyboard; erasing takes a click.
         if self.confirm_erase {
             if code == KeyCode::Escape {
@@ -475,15 +612,71 @@ impl Launcher {
             }
             return LauncherAction::None;
         }
+        #[cfg(feature = "importer")]
+        if self.view == 1 {
+            if self.browser.key(code, text) {
+                return LauncherAction::None;
+            }
+            if code == KeyCode::Escape && !repeat {
+                self.view = 0;
+                return LauncherAction::None;
+            }
+        }
+        let _ = text;
+        if repeat {
+            return LauncherAction::None;
+        }
         match code {
+            KeyCode::Enter | KeyCode::NumpadEnter if self.convert.is_some() => LauncherAction::None,
             KeyCode::Enter | KeyCode::NumpadEnter => LauncherAction::Play,
             KeyCode::Escape => LauncherAction::Quit,
             _ => LauncherAction::None,
         }
     }
 
-    pub fn update(&mut self, dt: f32) {
+    /// `gfx` (the launcher's own) reloads the mod icons after a conversion.
+    pub fn update(&mut self, dt: f32, mut gfx: Option<&mut Gfx>) {
         self.time += dt;
+        #[cfg(feature = "importer")]
+        {
+            self.browser.update(self.time, self.view == 1, gfx.as_deref_mut());
+            if let Some(n) = self.browser.notice.take() {
+                self.notice = Some((n, self.time));
+            }
+            if self.browser.changed {
+                if let Some(g) = gfx.as_deref_mut() {
+                    self.browser.changed = false;
+                    self.rescan(g);
+                }
+            }
+        }
+        let finished = self.convert.as_ref().and_then(|c| c.running.as_ref()).is_some_and(|(_, _, h)| h.is_finished());
+        if finished {
+            let c = self.convert.as_mut().unwrap();
+            let (folder, _, h) = c.running.take().unwrap();
+            match h.join().unwrap_or_else(|_| Err("the converter crashed".into())) {
+                Ok(o) => {
+                    log::info!("launcher: converted {folder} into {}", o.dir.display());
+                    c.done += 1;
+                }
+                Err(e) => {
+                    log::warn!("launcher: converting {folder}: {e}");
+                    c.failed.push(format!("{folder}: {e}"));
+                }
+            }
+            self.next_convert();
+        }
+        if self.convert.as_ref().is_some_and(|c| c.running.is_none() && c.queue.is_empty()) {
+            let c = self.convert.take().unwrap();
+            let text = match (c.done, c.failed.first()) {
+                (n, None) => format!("Converted {n} mod{} into RM Engine mods (the originals are kept)", if n == 1 { "" } else { "s" }),
+                (n, Some(f)) => format!("Converted {n}; {} failed ({f})", c.failed.len()),
+            };
+            self.notice = Some((text, self.time));
+            if let Some(g) = gfx {
+                self.rescan(g);
+            }
+        }
     }
 
     pub fn time(&self) -> f32 {
@@ -577,7 +770,7 @@ impl Launcher {
         let bob = (self.time * 1.6).sin() * 2.0;
         gfx.image(self.logo, [0.0, 0.0, logo::LOGO_W as f32, logo::LOGO_H as f32], 22.0, 8.0 + bob, lw, lh, [1.0; 4]);
         self.text(gfx, true, "Launcher", 22.0 + lw + 16.0, 26.0, 36.0, STEEL);
-        let version = format!("Rusted Mic {}  ·  based on Funkin' v{}", env!("CARGO_PKG_VERSION"), crate::BASED_ON);
+        let version = format!("RM Engine {}  ·  based on Funkin' v{}", env!("CARGO_PKG_VERSION"), crate::BASED_ON);
         self.text(gfx, false, &version, 22.0 + lw + 18.0, 76.0, 17.0, DIM);
         let assets = format!("Game files: {}", self.assets_root.display());
         let assets = self.fit(gfx, false, &assets, 15.0, 520.0);
@@ -588,8 +781,21 @@ impl Launcher {
         let w = self.width(gfx, false, &summary, 17.0);
         self.text(gfx, false, &summary, VIEW_W - 32.0 - w, 60.0, 17.0, DIM);
 
-        self.draw_mods(gfx, hot);
-        self.draw_settings(gfx, hot);
+        for (h, r, t) in Self::view_tabs() {
+            self.button(gfx, r, t, 15.0, hot == Some(h), h == Hit::View(self.view));
+        }
+        #[cfg(feature = "importer")]
+        let browser_hot = match hot {
+            Some(Hit::Browser(b)) => Some(b),
+            _ => None,
+        };
+        if self.view == 0 {
+            self.draw_mods(gfx, hot);
+            self.draw_settings(gfx, hot);
+        } else {
+            #[cfg(feature = "importer")]
+            self.browser.draw(self, gfx, browser_hot);
+        }
 
         // Footer.
         let r = Self::skip_rect();
@@ -601,7 +807,7 @@ impl Launcher {
             let primary = h == Hit::Play;
             self.button(gfx, r, t, if primary { 28.0 } else { 18.0 }, hot == Some(h), primary);
         }
-        let keys = "Enter: play    Esc: quit";
+        let keys = if self.view == 1 { "Type to search    Esc: back" } else { "Enter: play    Esc: quit" };
         let w = self.width(gfx, false, keys, 14.0);
         self.text(gfx, false, keys, VIEW_W - 32.0 - w, VIEW_H - 26.0, 14.0, FAINT);
         if let Some((n, at)) = &self.notice {
@@ -610,6 +816,10 @@ impl Launcher {
                 let w = self.width(gfx, false, n, 15.0);
                 self.text(gfx, false, n, VIEW_W - 599.0 - w / 2.0, VIEW_H - 26.0, 15.0, [0.95, 0.62, 0.55, a]);
             }
+        }
+        #[cfg(feature = "importer")]
+        if self.view == 1 {
+            self.browser.draw_popup(self, gfx, browser_hot);
         }
         if self.confirm_erase {
             self.draw_erase_dialog(gfx, hot);
@@ -666,7 +876,7 @@ impl Launcher {
                     continue;
                 }
                 let m = &self.mods[i];
-                let vslice = m.kind == ModKind::VSlice;
+                let vslice = m.kind == ModKind::Rm;
                 let row_hot = matches!(hot, Some(Hit::ModRow(j) | Hit::ModToggle(j) | Hit::ModUp(j) | Hit::ModDown(j)) if j == i);
                 if row_hot && vslice {
                     gfx.rect(MODS_X + 4.0, y + 2.0, MODS_W - 8.0, MOD_ROW - 4.0, ROW_HOT);
@@ -690,7 +900,7 @@ impl Launcher {
                     }
                 }
                 let tx = ix + isz + 14.0;
-                let room = if vslice { MODS_X + MODS_W - 96.0 - tx } else { MODS_X + MODS_W - 16.0 - tx };
+                let room = if vslice { MODS_X + MODS_W - 96.0 - tx } else if m.kind.convertible() { MODS_X + MODS_W - 124.0 - tx } else { MODS_X + MODS_W - 16.0 - tx };
                 let title = self.fit(gfx, true, &m.title, 19.0, room);
                 let tc = if vslice && self.on[i] { STEEL } else { DIM };
                 self.text(gfx, true, &title, tx, y + 7.0, 19.0, tc);
@@ -703,8 +913,13 @@ impl Launcher {
                         parts.push(format!("by {a}"));
                     }
                     parts.join("  ·  ")
-                } else if m.kind == ModKind::Psych {
-                    "Psych Engine mod: convert it in the in-game Mods menu".to_owned()
+                } else if m.kind.convertible() {
+                    match self.convert.as_ref().and_then(|c| c.running.as_ref()).filter(|(f, _, _)| *f == m.folder) {
+                        Some((_, p, _)) => format!("Converting… {}%  {}", (p.fraction() * 100.0).round() as u32, p.label()),
+                        None if self.convert.as_ref().is_some_and(|c| c.queue.iter().any(|(f, _)| *f == m.folder)) => "Waiting to convert…".to_owned(),
+                        None if self.converted(i) => format!("{} mod, converted already (this original can go)", m.kind.label()),
+                        None => format!("{} mod: convert it to an RM Engine mod to play it", m.kind.label()),
+                    }
                 } else {
                     "Not a mod this game can load".to_owned()
                 };
@@ -714,12 +929,16 @@ impl Launcher {
                     let [up, down] = self.mod_arrow_rects(i);
                     self.button(gfx, up, "▲", 13.0, hot == Some(Hit::ModUp(i)) && i > 0, false);
                     self.button(gfx, down, "▼", 13.0, hot == Some(Hit::ModDown(i)) && i + 1 < n, false);
+                } else if m.kind.convertible() && self.convert.is_none() {
+                    self.button(gfx, self.convert_rect(i), "Convert", 15.0, hot == Some(Hit::ModConvert(i)), true);
                 }
                 gfx.rect(MODS_X + 12.0, y + MOD_ROW - 1.0, MODS_W - 24.0, 1.0, [1.0, 1.0, 1.0, 0.05]);
             }
         });
+        let wip = "Mod support is still in active development: some mods may not work right yet.";
+        self.text(gfx, false, wip, MODS_X + 16.0, TOP + PANEL_H - NOTE_H + 8.0, 14.0, [1.0, 0.82, 0.35, 0.9]);
         let note = "Later mods in the load order win when two change the same file.";
-        self.text(gfx, false, note, MODS_X + 16.0, TOP + PANEL_H - NOTE_H + 8.0, 14.0, FAINT);
+        self.text(gfx, false, note, MODS_X + 16.0, TOP + PANEL_H - NOTE_H + 28.0, 14.0, FAINT);
     }
 
     fn draw_settings(&self, gfx: &mut Gfx, hot: Option<Hit>) {

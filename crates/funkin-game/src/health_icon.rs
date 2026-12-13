@@ -133,6 +133,11 @@ fn icon_data(assets: &Assets, character: &str) -> IconData {
 }
 
 impl IconData {
+    /// A character file's `healthIcon` (the character editor's preview).
+    pub fn new(id: &str, scale: f32, flip_x: bool, is_pixel: bool, offsets: [f32; 2]) -> Self {
+        Self { id: id.to_owned(), scale, flip_x, is_pixel, offsets, should_bop: true }
+    }
+
     /// `toggleOldIcon`'s `bf-old`.
     pub fn old_bf() -> Self {
         Self { id: "bf-old".into(), scale: 1.0, flip_x: false, is_pixel: false, offsets: [0.0, 0.0], should_bop: true }

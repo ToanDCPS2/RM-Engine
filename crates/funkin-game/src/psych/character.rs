@@ -161,6 +161,19 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
 
     let cx = pos[0] + fw0 * s / 2.0 + if role == Role::Player { -cam[0] } else { cam[0] } - k[0];
     let cy = pos[1] + fh0 * s / 2.0 + hh * s / 2.0 + cam[1] - k[1];
+    // Psych's game over follows the death sprite's graphic midpoint plus `camera_position`
+    // (`firstDeath`'s offsets and frame in it); ours follows the hitbox's middle plus
+    // the death camera offsets.
+    let death = anims.iter().find(|a| anim_name(a) == "firstDeath").map(|a| {
+        let prefix = a.get("name").map(text).unwrap_or_default();
+        let (dw, dh) = atlas_of(&prefix)
+            .and_then(|(_, sh)| first_frame(&sh.frames, &prefix, &indices(a.get("indices"))))
+            .map_or((fw0, fh0), |f| (f.frame_w as f64, f.frame_h as f64));
+        let ap = pair(a.get("offsets"), [0.0, 0.0]);
+        let dx = -ap[0] + pos[0] - k[0] + fw0 * (1.0 - s) / 2.0 + dw * s / 2.0 + cam[0];
+        let dy = -ap[1] + pos[1] - k[1] + fh0 * (1.0 - s) / 2.0 + dh * s / 2.0 + hh * s / 2.0 + cam[1];
+        json!({ "cameraOffsets": [round(dx), round(dy)] })
+    });
     let icon = j.get("healthicon").map(text).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "face".into());
     let pixel = j.get("no_antialiasing").and_then(Value::as_bool).unwrap_or(false);
     let data = json!({
@@ -170,6 +183,10 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
         "assetPath": main,
         "scale": s,
         "offsets": [0, 0],
+        // Psych's `position`, for Lua scripts' character x/y (PsychLua's luaCharDelta).
+        "psychPosition": [pos[0], pos[1]],
+        "psychCameraPosition": [cam[0], cam[1]],
+        "psychSize": [fw0 * s, fh0 * s],
         "cameraOffsets": [round(cx), round(cy)],
         "isPixel": pixel,
         "danceEvery": if has("danceLeft") && has("danceRight") { 1 } else { 2 },
@@ -178,6 +195,10 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
         "healthIcon": { "id": icon, "isPixel": icon.ends_with("-pixel") },
         "animations": out_anims,
     });
+    let mut data = data;
+    if let Some(d) = death {
+        data["death"] = d;
+    }
     super::write_json(&ctx.out.join("data/characters").join(format!("{id}.json")), &data)?;
     // Psych also finds `icons/<name>.png`; ours wants `icons/icon-<name>.png`.
     let dashed = ctx.out.join(format!("images/icons/icon-{icon}.png"));
@@ -188,6 +209,36 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
     let vocals_file = j.get("vocals_file").map(text).filter(|v| !v.trim().is_empty());
     ctx.characters.insert(id.to_owned(), Converted { vocals_file, health_icon: icon });
     Ok(())
+}
+
+/// Convert one Psych `characters/<id>.json` for the character editor.
+/// Returns the V-Slice character and the Psych mod folder its images are in
+/// (the folder above `characters/`), which the editor searches for them.
+pub fn import_file(path: &std::path::Path, base: &std::path::Path) -> Result<(Value, std::path::PathBuf), String> {
+    let j = super::read_json(path).ok_or("that file isn't readable JSON")?;
+    if j.get("animations").and_then(Value::as_array).is_none_or(|a| a.iter().all(|x| x.get("anim").is_none())) && j.get("image").is_none() {
+        return Err("that isn't a Psych Engine character (no \"image\" or \"anim\" entries)".into());
+    }
+    let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).ok_or("bad file name")?;
+    // `<mod>/characters/<id>.json`; a loose file is read next to its own folder.
+    let dir = path.parent().ok_or("bad path")?;
+    let src = if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("characters")) { dir.parent().unwrap_or(dir) } else { dir }.to_path_buf();
+    let out = std::env::temp_dir().join(format!("rm-engine-psych-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let mut ctx = Ctx {
+        src: &src,
+        out: out.clone(),
+        base,
+        title: String::new(),
+        mod_images: Default::default(),
+        characters: Default::default(),
+        report: Default::default(),
+        lua_events: false,
+    };
+    convert(&mut ctx, &id, &j, None)?;
+    let written = super::read_json(&out.join("data/characters").join(format!("{id}.json"))).ok_or("the conversion wrote nothing")?;
+    let _ = std::fs::remove_dir_all(&out);
+    Ok((written, src))
 }
 
 pub fn round(v: f64) -> f64 {

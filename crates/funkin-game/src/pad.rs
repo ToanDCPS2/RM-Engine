@@ -38,6 +38,32 @@ pub const PAD_KEYS: [(KeyCode, &str, &str); 24] = [
     (KeyCode::Katakana, "RIGHT_STICK_DIGITAL_RIGHT", "R Right"),
 ];
 
+/// `FlxGamepadInputID` values (flixel's numbering), by save id.
+pub const FLX_PAD_IDS: [(&str, i64); 30] = [
+    ("A", 0), ("B", 1), ("X", 2), ("Y", 3), ("LEFT_SHOULDER", 4), ("RIGHT_SHOULDER", 5), ("BACK", 6), ("START", 7),
+    ("LEFT_STICK_CLICK", 8), ("RIGHT_STICK_CLICK", 9), ("GUIDE", 10), ("DPAD_UP", 11), ("DPAD_DOWN", 12), ("DPAD_LEFT", 13),
+    ("DPAD_RIGHT", 14), ("LEFT_TRIGGER_BUTTON", 15), ("RIGHT_TRIGGER_BUTTON", 16), ("LEFT_TRIGGER", 17), ("RIGHT_TRIGGER", 18),
+    ("LEFT_STICK_DIGITAL_UP", 34), ("LEFT_STICK_DIGITAL_RIGHT", 35), ("LEFT_STICK_DIGITAL_DOWN", 36), ("LEFT_STICK_DIGITAL_LEFT", 37),
+    ("RIGHT_STICK_DIGITAL_UP", 38), ("RIGHT_STICK_DIGITAL_RIGHT", 39), ("RIGHT_STICK_DIGITAL_DOWN", 40), ("RIGHT_STICK_DIGITAL_LEFT", 41),
+    ("ACCEPT", 42), ("CANCEL", 43), ("NONE", -1),
+];
+
+/// A gamepad key code as a `FlxGamepadInputID`.
+pub fn flx_pad_id(k: KeyCode) -> Option<i64> {
+    let id = pad_id(k)?;
+    FLX_PAD_IDS.iter().find(|(n, _)| *n == id).map(|(_, v)| *v)
+}
+
+/// A `FlxGamepadInputID`'s name.
+pub fn flx_pad_name(v: i64) -> Option<&'static str> {
+    FLX_PAD_IDS.iter().find(|(_, x)| *x == v).map(|(n, _)| *n)
+}
+
+/// A `FlxGamepadInputID`'s label, as the controls page shows buttons.
+pub fn flx_pad_label(v: i64) -> Option<&'static str> {
+    pad_from_id(flx_pad_name(v)?).and_then(pad_label)
+}
+
 fn code(id: &str) -> KeyCode {
     PAD_KEYS.iter().find(|(_, i, _)| *i == id).map(|(k, _, _)| *k).expect("pad id")
 }
@@ -230,6 +256,13 @@ mod tests {
             assert_eq!(pad_id(k), Some(id));
         }
         assert!(!is_pad(KeyCode::KeyA));
+        // Flixel's FlxGamepadInputID numbering, for scripts.
+        for (k, id, _) in PAD_KEYS {
+            let v = flx_pad_id(k).expect(id);
+            assert_eq!(flx_pad_name(v), Some(id));
+        }
+        assert_eq!(flx_pad_id(KeyCode::F23), Some(4));
+        assert_eq!(flx_pad_label(5), Some("Rb"));
         assert_eq!(defaults(crate::settings::Control::Accept), vec![KeyCode::F19]);
     }
 }

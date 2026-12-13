@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/funkin-core", "crates/funkin-assets", "crates/funkin-script", "crates/funkin-game", "crates/de265-sys"]
+members = ["crates/funkin-core", "crates/funkin-assets", "crates/funkin-script", "crates/mixtape",
+    "crates/hx2tape", "crates/lua2tape", "crates/funkin-game", "crates/de265-sys"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false

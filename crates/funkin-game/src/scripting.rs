@@ -1,4 +1,4 @@
-//! Runs the game's `.hxc` scripts (and mods') through `funkin-script`:
+//! Runs the game's scripts (and mods'), all Mixtape (`.tape`), through `funkin-script`:
 //! loads `assets/scripts`, binds the song's stage, song and character script
 //! classes like Polymod does, forwards PlayState's script events to them, and
 //! exposes the engine (props, characters, sounds, tweens, timers) as Haxe objects.
@@ -70,6 +70,9 @@ const K_STEXT: u32 = 34;
 const K_BEATSIG: u32 = 35;
 /// `FlxG.keys` (0), `.pressed` (1), `.justPressed` (2), `.justReleased` (3).
 const K_KEYS: u32 = 36;
+/// `FlxG.gamepads.firstActive` (id 0; all pads act as one), and its
+/// `pressed` / `justPressed` / `justReleased` (ids 1, 2, 3).
+const K_GAMEPAD: u32 = 68;
 /// A camera's `scroll` (id = camera) or `targetOffset` (id = camera | 1 << 8).
 const K_CAMPT: u32 = 37;
 /// `FlxG.cameras`.
@@ -144,6 +147,9 @@ pub struct StrumState {
     pub part_alpha: [f32; 6],
     /// Receptors moved by scripts, and their own alpha / visibility.
     pub lane_off: [[f32; 2]; funkin_core::constants::MAX_KEY_COUNT],
+    /// Psych Engine's `copyX` / `copyY`: notes, trails, covers and splashes go
+    /// where their receptor went (V-Slice leaves them on the lane).
+    pub notes_follow: bool,
     pub lane_alpha: [f32; funkin_core::constants::MAX_KEY_COUNT],
     pub lane_visible: [bool; funkin_core::constants::MAX_KEY_COUNT],
     /// `setNoteSpacing(scale)`.
@@ -198,6 +204,7 @@ impl Default for StrumState {
             part_visible: [true; 6],
             part_alpha: [1.0; 6],
             lane_off: [[0.0; 2]; funkin_core::constants::MAX_KEY_COUNT],
+            notes_follow: false,
             lane_alpha: [1.0; funkin_core::constants::MAX_KEY_COUNT],
             lane_visible: [true; funkin_core::constants::MAX_KEY_COUNT],
             spacing: 1.0,
@@ -471,7 +478,9 @@ const CLASSES: &[&str] = &[
     "FlxG", "Paths", "PlayState", "FunkinSound", "FlxTween", "FlxEase", "FlxColor", "FlxTimer", "Conductor", "CharacterType", "PlayStatePlaylist", "Std", "FlxMath", "FlxPoint", "FunkinSprite", "FunkinMemory", "HapticUtil", "VideoCutscene", "Constants", "Preferences", "ConversationState", "Countdown", "RetroCameraFade", "CutsceneType", "FlxAngle", "Assets", "MathUtil", "CharacterDataParser", "WiggleEffectType", "FullScreenScaleMode", "FlxTextBorderStyle", "Save", "SongRegistry", "ModuleHandler", "Scoring", "FlxAnimationUtil", "InputUtil", "DateUtil", "HealthIcon", "FlxBarFillDirection", "Objects", "FreeplayState", "PlayerRegistry", "FreeplayDJState", "FlxSort", "FlxFlicker", "FlxTweenUtil", "GameOverSubState", "PauseSubState", "TouchUtil", "FlxGraphic", "ScriptEventDispatcher", "ReflectUtil",
     "Json", "DataAssets", "ModStore", "VersionUtil", "Strumline", "SustainTrail", "PreciseInputManager", "Highscore", "WindowUtil", "AnimationDataUtil",
     "NoteStyleRegistry", "ScriptedStrumline", "BitmapUtil", "FlxSpriteUtil", "SongEventFieldType", "SongEventSchema",
-    "PolymodHandler", "ScriptedMusicBeatSubState", "ScriptedMusicBeatState", "ScriptedFlxSubState", "ScriptedFlxState", "TitleState", "MainMenuState", "ResultState", "StoryMenuState", "OptionsState", "FlxTransitionableState",
+    "PolymodHandler", "ScriptedMusicBeatSubState", "ScriptedMusicBeatState", "ScriptedFlxSubState", "ScriptedFlxState", "TitleState", "MainMenuState", "ResultState", "StoryMenuState", "OptionsState", "ControlsMenu", "Device", "FlxGamepadInputID", "InputItem", "FlxTransitionableState",
+    // Psych mods' `runHaxeCode` (psych/PsychLua.tape).
+    "PsychRuntime",
 ];
 
 /// Engine screens a script class can extend: made as a sprite group the
@@ -788,6 +797,11 @@ pub struct HostState {
     /// Character id -> the script class for it (bound when `fetchCharacter` makes one).
     pub(crate) char_classes: HashMap<String, String>,
     pub(crate) texts: Vec<ScriptText>,
+    /// `healthBar.createFilledBar(empty, fill)`: the health bar's colours.
+    pub hud_bar_colors: Option<([f32; 3], [f32; 3])>,
+    /// Psych's `exitSong` / `restartSong`, done after this update.
+    pub psych_exit: bool,
+    pub psych_restart: bool,
     /// `BGScrollingText`s.
     pub(crate) marquees: Vec<crate::marquee::Marquee>,
     /// `5by7` and `5by7_Bold` for them, loaded once.
@@ -798,6 +812,11 @@ pub struct HostState {
     pub advance_key: String,
     /// Keys held, pressed and released since the last update (Flixel codes).
     pub keys_down: HashSet<i64>,
+    /// Gamepad buttons (`FlxGamepadInputID`s): held, pressed and released this frame.
+    pub pad_down: HashSet<i64>,
+    pub pad_pressed: HashSet<i64>,
+    pub pad_released: HashSet<i64>,
+    pub pad_connected: bool,
     pub keys_pressed: HashSet<i64>,
     pub keys_released: HashSet<i64>,
     /// `PlayState.instance.isBotPlayMode`.
@@ -810,6 +829,10 @@ pub struct HostState {
     pub tallies: funkin_core::scoring::Tallies,
     /// The screen these scripts run in (`FlxG.state`'s class; empty: PlayState).
     pub state_class: String,
+    /// The options screen's state object, while mods add options to it.
+    pub(crate) options_state: Option<Value>,
+    /// Where `new PreferencesMenu()` pages put their items.
+    pub(crate) opt_reg: Option<crate::mod_options::Reg>,
     /// `FlxG.state.openSubState(sub)` with a script screen: the game shows it.
     pub open_sub: Option<Value>,
     /// `close()` / `FlxG.state.closeSubState()`.
@@ -904,8 +927,6 @@ pub struct HostState {
     pub(crate) bars: HashMap<u64, BarBind>,
     /// Static fields scripts set on engine classes.
     pub(crate) class_statics: HashMap<(String, String), Value>,
-    /// `HealthIcon.BOP_SCALE` set by a script.
-    pub icon_bop_scale: Option<f32>,
     /// `playerStrumline` / `opponentStrumline`.
     pub strum: [StrumState; 2],
     /// `Countdown.skipCountdown()` was called.
@@ -918,10 +939,17 @@ pub struct HostState {
     pub stop_countdown: bool,
     /// A note's chart data (`noteData`, `kind`, `getParam`), by K_NOTE id.
     pub note_info: HashMap<u64, Value>,
+    /// Psych's per-note gameplay fields scripts set (`ignoreNote`,
+    /// `hitCausesMiss`, `missHealth`, `noAnimation`, ...), by K_NOTE id:
+    /// the play session applies `note_flag_sets` and keeps the values.
+    pub note_flag_sets: Vec<(u64, String, Value)>,
+    pub note_flag_vals: HashMap<(u64, String), Value>,
     /// Plain data fields scripts keep on engine sprites (`ignoreExclusionPref`, ...).
     pub(crate) sprite_extra: HashMap<(u64, String), Value>,
     /// The conversation on screen (`PlayState.startConversation`).
     pub(crate) dialogue: Option<crate::dialogue::Conversation>,
+    /// A converted Psych mod's `startDialogue` (Psych's `DialogueBoxPsych`).
+    pub(crate) psych_dialogue: Option<crate::psych_dialogue::PsychDialogue>,
     /// (base, id) -> script class extending a dialogue class.
     pub(crate) dialogue_classes: HashMap<(String, String), String>,
     pub song_id: String,
@@ -941,6 +969,8 @@ pub struct HostState {
     pub step: i64,
     pub bpm: f64,
     pub is_story: bool,
+    /// A restart of the song (retry, pause menu): Psych's `seenCutscene`.
+    pub restart: bool,
     /// `Preferences.naughtyness`.
     pub naughty: bool,
     pub difficulty: String,
@@ -1084,13 +1114,13 @@ fn parse_color(s: &str) -> Option<i64> {
     Some(if h.len() <= 6 { (0xFF00_0000 | v) as i64 } else { v as i64 })
 }
 
-/// Load every `.hxc` under `scripts/`.
+/// Load every `.tape` under `scripts/`.
 fn load_all(interp: &mut Interp, assets: &Assets) {
     load_matching(interp, assets, |_| true);
 }
 
-/// The `.hxc` files mods keep outside `scripts/` (Polymod registers every
-/// script in a mod, wherever it is), walked once per mod set.
+/// The `.tape` files mods keep outside `scripts/` (Polymod registered every
+/// script in a mod, wherever it was), walked once per mod set.
 fn mod_loose_scripts() -> Vec<std::path::PathBuf> {
     static CACHE: std::sync::Mutex<Option<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>> = std::sync::Mutex::new(None);
     let mods = funkin_core::vfs::mods();
@@ -1114,7 +1144,7 @@ fn mod_loose_scripts() -> Vec<std::path::PathBuf> {
                     if !(dir == *m && (name == "scripts" || name.starts_with('_'))) {
                         stack.push(p);
                     }
-                } else if p.extension().is_some_and(|e| e == "hxc") {
+                } else if p.extension().is_some_and(|e| e == "tape") {
                     files.push(p);
                 }
             }
@@ -1124,47 +1154,129 @@ fn mod_loose_scripts() -> Vec<std::path::PathBuf> {
     files
 }
 
+/// A `.tape` script's source as the `keep` filters (written for `.hxc`) see
+/// it: `class A: B` also reads as `class A extends B`.
+fn tape_probe(src: &str) -> String {
+    let mut out = src.to_owned();
+    for line in src.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("class ") else { continue };
+        if let Some((name, base)) = rest.split_once(':') {
+            let base = base.trim().trim_end_matches('{').trim();
+            out.push_str(&format!("\nclass {} extends {base}", name.trim()));
+        }
+    }
+    out
+}
+
+/// Script note kinds: `extends NoteKind` or V-Slice's `extends ScriptedNoteKind`.
+fn note_kind_classes(interp: &Interp) -> Vec<Rc<funkin_script::ScriptClass>> {
+    let mut v = interp.classes_extending("NoteKind");
+    v.extend(interp.classes_extending("ScriptedNoteKind"));
+    v
+}
+
+thread_local! {
+    /// Module fields set on the options screen, by class (see `carry_module_fields`).
+    static MODULE_CARRY: std::cell::RefCell<HashMap<String, Vec<(Rc<str>, Value)>>> = Default::default();
+}
+
+/// The title of the mod a script file came from (its `_polymod_meta.json`
+/// title, else its folder name).
+fn mod_title_of(file: &str) -> Option<String> {
+    let dir = funkin_core::vfs::from_mod(std::path::Path::new(file))?;
+    let title = std::fs::read_to_string(dir.join("_polymod_meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+        .and_then(|j| j.get("title").and_then(|t| t.as_str()).map(|t| t.trim().to_owned()))
+        .filter(|t| !t.is_empty());
+    title.or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// One of the game's own `.hxc` scripts from game files packed before setup
+/// translated them, in Mixtape (translated once per run).
+fn translated_game_script(path: &std::path::Path) -> std::io::Result<String> {
+    static CACHE: std::sync::Mutex<Option<HashMap<std::path::PathBuf, String>>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(t) = cache.get(path) {
+        return Ok(t.clone());
+    }
+    let src = funkin_core::vfs::read_to_string(path)?;
+    let tape = hx2tape::translate(src.trim_start_matches('\u{feff}'), &path.display().to_string()).map_err(std::io::Error::other)?;
+    cache.insert(path.to_owned(), tape.clone());
+    Ok(tape)
+}
+
 /// Load the scripts whose source passes `keep`.
 fn load_matching(interp: &mut Interp, assets: &Assets, keep: impl Fn(&str) -> bool) {
     let mut stack = vec![assets.root().join("scripts")];
     let mut n = 0;
-    let mut load = |interp: &mut Interp, path: &std::path::Path| match funkin_core::vfs::read_to_string(path) {
-        Ok(src) if !keep(&src) => {}
-        Ok(src) => match interp.load(&src, &path.display().to_string()) {
-            Ok(()) => n += 1,
-            Err(err) => log::warn!("script: {err}"),
-        },
+    let mut load = |interp: &mut Interp, path: &std::path::Path, src: std::io::Result<String>| match src {
+        Ok(src) => {
+            if !keep(&tape_probe(&src)) {
+                return;
+            }
+            match interp.load_tape(&src, &path.display().to_string()) {
+                Ok(()) => n += 1,
+                Err(err) => log::warn!("script: {err}"),
+            }
+        }
         Err(err) => log::warn!("script {}: {err}", path.display()),
     };
     while let Some(dir) = stack.pop() {
         let Ok(entries) = funkin_core::vfs::read_dir(&dir) else { continue };
+        let tapes: std::collections::HashSet<String> = entries.iter().filter_map(|e| e.name.strip_suffix(".tape").map(str::to_owned)).collect();
         for e in entries {
             if e.is_dir {
                 stack.push(e.path);
-            } else if e.name.ends_with(".hxc") {
-                load(interp, &e.path);
+            } else if e.name.ends_with(".tape") {
+                let src = funkin_core::vfs::read_to_string(&e.path);
+                load(interp, &e.path, src);
+            } else if let Some(stem) = e.name.strip_suffix(".hxc") {
+                // Scripts are Mixtape only. Game files packed before setup
+                // translated them still hold the game's own `.hxc`: translate
+                // those here (a mod's `.hxc` means it wasn't converted).
+                if tapes.contains(stem) {
+                    continue;
+                }
+                if funkin_core::vfs::from_mod(&e.path).is_some() {
+                    log::warn!("{}: a V-Slice script; convert the mod into an RM Engine mod to run it", e.path.display());
+                    continue;
+                }
+                let src = translated_game_script(&e.path);
+                load(interp, &e.path.with_extension("tape"), src);
             }
         }
     }
     for p in mod_loose_scripts() {
-        load(interp, &p);
+        let src = funkin_core::vfs::read_to_string(&p);
+        load(interp, &p, src);
     }
     log::info!("loaded {n} scripts");
 }
 
-/// The compiled `Level` class level scripts extend.
-const LEVEL_CLASS: &str = include_str!("menus/level.hxc");
+/// The `Level` class level scripts extend.
+const LEVEL_CLASS: &str = include_str!("menus/level.tape");
 
-/// The compiled classes behind the freeplay backing-card scripts.
-const CARD_CLASSES: &str = include_str!("menus/backing_card.hxc");
+/// The classes behind the freeplay backing-card scripts.
+const CARD_CLASSES: &str = include_str!("menus/backing_card.tape");
+
+/// The base of Psych Engine Lua scripts translated by `lua2tape`.
+const PSYCH_LUA_CLASS: &str = include_str!("psych/PsychLua.tape");
+/// Its class names (with translated HScript's base): modules only through
+/// the scripts extending them.
+const PSYCH_LUA: &str = "PsychLua";
+const PSYCH_HSCRIPT: &str = "PsychHScript";
 
 const CHAR_BASES: [&str; 7] = ["SparrowCharacter", "MultiSparrowCharacter", "AnimateAtlasCharacter", "MultiAnimateAtlasCharacter", "PackerCharacter", "BaseCharacter", "MultiAtlasCharacter"];
 
 impl Scripts {
     /// Load the scripts and bind those for this song's stage, song and characters.
     pub fn load(gfx: &mut Gfx, assets: &Assets, audio: &Audio, world: Option<&mut World>, mut state: HostState, tex_scope: usize) -> Self {
-        let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-        let mut interp = Interp::new(defines);
+        let mut interp = Interp::new();
+        if let Err(e) = interp.load_tape(PSYCH_LUA_CLASS, "engine/PsychLua.tape") {
+            log::warn!("script: {e}");
+        }
         load_all(&mut interp, assets);
         let mut world = world;
         let char_ids: Vec<Option<String>> = match &world {
@@ -1223,10 +1335,10 @@ impl Scripts {
             let args = if is_char { vec![Value::str(&id)] } else { vec![] };
             match s.interp.instantiate(&mut ctx, &cls, args) {
                 Ok(inst) => {
-                    log::info!("script {} bound to {id}", cls.decl.name);
+                    log::info!("script {} bound to {id}", cls.name);
                     s.state.bound.push(Value::Instance(inst));
                 }
-                Err(e) => log::warn!("script {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("script {}: {e}", cls.name),
             }
         }
         // Characters a script fetches get their script class when they're made.
@@ -1240,7 +1352,7 @@ impl Scripts {
             let probe = s.interp.instantiate(&mut ctx, &cls, vec![Value::str("UNKNOWN")]);
             s.interp.quiet = false;
             if let (Ok(_), Some(id)) = (probe, s.state.scanned.get(&scan_id).cloned()) {
-                s.state.char_classes.entry(id).or_insert_with(|| cls.decl.name.to_string());
+                s.state.char_classes.entry(id).or_insert_with(|| cls.name.to_string());
             }
         }
         // Dialogue classes are made later; learn which id each one is for now.
@@ -1254,7 +1366,7 @@ impl Scripts {
                 let probe = s.interp.instantiate(&mut ctx, &cls, vec![]);
                 s.interp.quiet = false;
                 if let (Ok(_), Some(id)) = (probe, s.state.scanned.get(&scan_id).cloned()) {
-                    s.state.dialogue_classes.insert((base.to_owned(), id), cls.decl.name.to_string());
+                    s.state.dialogue_classes.insert((base.to_owned(), id), cls.name.to_string());
                 }
             }
         }
@@ -1266,24 +1378,24 @@ impl Scripts {
             match s.interp.instantiate(&mut ctx, &cls, vec![]) {
                 Ok(inst) => {
                     if let Some(HostRef { kind: K_NOTESTYLE, id }) = inst.base_ref() {
-                        log::info!("note style script {} for {}", cls.decl.name, s.state.note_styles[id as usize].id);
+                        log::info!("note style script {} for {}", cls.name, s.state.note_styles[id as usize].id);
                         s.state.note_styles[id as usize].inst = Some(Value::Instance(inst));
                     }
                 }
-                Err(e) => log::warn!("note style {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("note style {}: {e}", cls.name),
             }
         }
-        for cls in s.interp.classes_extending("NoteKind") {
+        for cls in note_kind_classes(&s.interp) {
             let mut ctx = Ctx { gfx: Some(&mut *gfx), tex_scope, world: world.as_deref_mut(), audio, assets, state: &mut s.state };
             match s.interp.instantiate(&mut ctx, &cls, vec![]) {
                 Ok(inst) => {
                     let (id, no_anim) = {
                         let f = inst.fields.borrow();
-                        (f.get("noteKind").map(|v| v.to_string()).unwrap_or_default(), f.get("noAnim").is_some_and(|v| v.truthy()))
+                        (f.get("noteKind").map(|v| v.to_string()).unwrap_or_default(), f.get("noanim").or_else(|| f.get("noAnim")).is_some_and(|v| v.truthy()))
                     };
                     s.state.note_kinds.insert(id, (Value::Instance(inst), no_anim));
                 }
-                Err(e) => log::warn!("note kind {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("note kind {}: {e}", cls.name),
             }
         }
         for cls in s.interp.classes_extending("SongEvent") {
@@ -1293,7 +1405,7 @@ impl Scripts {
                     let id = inst.fields.borrow().get("id").map(|v| v.to_string()).unwrap_or_default();
                     s.state.event_scripts.insert(id, Value::Instance(inst));
                 }
-                Err(e) => log::warn!("song event {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("song event {}: {e}", cls.name),
             }
         }
         s
@@ -1306,9 +1418,23 @@ impl Scripts {
         let mut mods: Vec<(i64, String, Value, bool)> = Vec::new();
         let assets = self.assets.clone();
         for cls in self.interp.classes_extending("Module") {
+            if &*cls.name == PSYCH_LUA || &*cls.name == PSYCH_HSCRIPT {
+                continue;
+            }
             let mut ctx = Ctx { gfx: gfx.as_deref_mut(), tex_scope: self.tex_scope, world: world.as_deref_mut(), audio, assets: &assets, state: &mut self.state };
             match self.interp.instantiate(&mut ctx, &cls, vec![]) {
                 Ok(inst) => {
+                    // A module lives all game in the original: what the options
+                    // screen's copy was set to carries over.
+                    MODULE_CARRY.with(|c| {
+                        if let Some(fields) = c.borrow().get(&*cls.name) {
+                            log::debug!("module {}: {} fields from the options screen", cls.name, fields.len());
+                            let mut f = inst.fields.borrow_mut();
+                            for (k, v) in fields {
+                                f.insert(k.clone(), v.clone());
+                            }
+                        }
+                    });
                     let f = |n: &str| inst.fields.borrow().get(n).cloned().unwrap_or(Value::Null);
                     let id = f("moduleId").to_string();
                     let state = f("state").field("state").unwrap_or(Value::Null);
@@ -1319,7 +1445,7 @@ impl Scripts {
                     };
                     mods.push((f("priority").i(), id, Value::Instance(inst), here));
                 }
-                Err(e) => log::warn!("module {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("module {}: {e}", cls.name),
             }
         }
         mods.sort_by_key(|m| m.0);
@@ -1333,9 +1459,8 @@ impl Scripts {
     /// (`freeplayDJ.scriptClass`), made with `dj`'s position and character.
     /// Returns the DJ instance if the class exists.
     pub fn load_freeplay(assets: &Assets, audio: &Audio, dj: FreeplayDjHost, dj_class: &str) -> (Self, Option<Value>) {
-        let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-        let mut interp = Interp::new(defines);
-        load_matching(&mut interp, assets, |src| src.contains("FreeplayDJ") || src.contains("extends Module"));
+        let mut interp = Interp::new();
+        load_matching(&mut interp, assets, |src| src.contains("FreeplayDJ") || src.contains("extends Module") || src.contains("extends ScriptedModule"));
         let (x, y, ch) = (dj.x, dj.y, dj.character_id.clone());
         let mut s = Self { interp, state: HostState { fdj: dj, ..Default::default() }, assets: assets.clone(), tex_scope: 0, failed: HashSet::new() };
         {
@@ -1373,9 +1498,8 @@ impl Scripts {
     /// `BackingCard` made for `character`, else the plain `BackingCard`. Its
     /// sprites live in `world`. Returns the card instance.
     pub fn load_card(gfx: &mut Gfx, assets: &Assets, audio: &Audio, world: &mut World, character: &str) -> (Self, Option<Value>) {
-        let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-        let mut interp = Interp::new(defines);
-        if let Err(e) = interp.load(CARD_CLASSES, "engine/BackingCard.hxc") {
+        let mut interp = Interp::new();
+        if let Err(e) = interp.load_tape(CARD_CLASSES, "engine/BackingCard.tape") {
             log::warn!("script: {e}");
         }
         load_matching(&mut interp, assets, |src| src.contains("BackingCard"));
@@ -1393,12 +1517,12 @@ impl Scripts {
                 Ok(inst) => {
                     let id = inst.fields.borrow().get("currentCharacter").map(|v| v.to_string()).unwrap_or_default();
                     if id == character {
-                        log::info!("backing card script {} for {character}", cls.decl.name);
+                        log::info!("backing card script {} for {character}", cls.name);
                         card = Some(Value::Instance(inst));
                         break;
                     }
                 }
-                Err(e) => log::warn!("backing card {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("backing card {}: {e}", cls.name),
             }
         }
         if card.is_none() {
@@ -1419,13 +1543,114 @@ impl Scripts {
     /// The story menu's levels (`LevelRegistry`): a `Level` for each id, made
     /// from the script class extending `Level` whose `super(id)` names it,
     /// else the plain `Level`.
+    /// The options screen's modules, given the screen (`onStateChangeEnd`) so
+    /// they add their options. `None` when no mod adds any.
+    /// `rows_y`: the controls page's built-in rows (where mods add theirs below).
+    pub fn load_options(assets: &Assets, audio: &Audio, rows_y: &[f32], prompt_text: &str, pad: bool) -> Option<(Self, crate::mod_options::Reg)> {
+        let mut interp = Interp::new();
+        load_matching(&mut interp, assets, |src| (src.contains("extends Module") || src.contains("extends ScriptedModule")) && (src.contains("optionsCodex") || src.contains("OptionsState")));
+        let reg: crate::mod_options::Reg = Default::default();
+        let state_obj = crate::mod_options::options_state(&reg, rows_y, prompt_text, pad);
+        let mut s = Self {
+            interp,
+            state: HostState { state_class: "OptionsState".into(), options_state: Some(state_obj.clone()), opt_reg: Some(reg.clone()), pad_connected: pad, ..Default::default() },
+            assets: assets.clone(),
+            tex_scope: 0,
+            failed: HashSet::new(),
+        };
+        {
+            let (interp, mut ctx, _) = s.ctx_opt(None, None, audio);
+            interp.link(&mut ctx);
+        }
+        if s.interp.classes_extending("Module").is_empty() {
+            return None;
+        }
+        s.bind_modules(None, None, audio, "OptionsState");
+        let event = Value::object(vec![("targetState", state_obj), ("eventCanceled", Value::Bool(false))]);
+        for m in s.state.bound.clone() {
+            let Value::Instance(inst) = &m else { continue };
+            if !inst.class.has_method("onStateChangeEnd") {
+                continue;
+            }
+            reg.borrow_mut().current = mod_title_of(&inst.class.file).unwrap_or_else(|| inst.class.name.to_string());
+            let (interp, mut ctx, _) = s.ctx_opt(None, None, audio);
+            if let Err(e) = interp.call_method(&mut ctx, &m, "onStateChangeEnd", vec![event.clone()]) {
+                log::warn!("{} (options): {e}", inst.class.name);
+            }
+        }
+        reg.borrow_mut().current.clear();
+        reg.borrow_mut().categories.sort_by_key(|c| c.title.to_lowercase());
+        let n: usize = reg.borrow().categories.iter().map(|c| c.items.len()).sum();
+        let rows = reg.borrow().ctl_rows.iter().filter(|r| matches!(r, crate::mod_options::CtlRow::Label(_))).count();
+        log::info!("mod options: {n} in {} categories, {rows} controls", reg.borrow().categories.len());
+        (n > 0 || rows > 0).then_some((s, reg))
+    }
+
+    /// Remember the modules' plain fields (bools, numbers, strings) for the
+    /// modules made later, as if they were the same objects.
+    pub fn carry_module_fields(&self) {
+        for (_, m) in &self.state.modules {
+            let Value::Instance(inst) = m else { continue };
+            let fields: Vec<(String, Value)> = inst
+                .fields
+                .borrow()
+                .iter()
+                .filter(|(k, v)| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)) && !matches!(k.as_ref(), "moduleId" | "priority" | "active"))
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+            MODULE_CARRY.with(|c| c.borrow_mut().insert(inst.class.name.to_string(), fields.into_iter().map(|(k, v)| (k.into(), v)).collect()));
+        }
+    }
+
+    /// A key for `FlxG.keys`, or a gamepad button for `FlxG.gamepads`, outside PlayState.
+    pub fn key_event(&mut self, raw: winit::keyboard::KeyCode, pressed: bool) {
+        let st = &mut self.state;
+        let (down, just, released, code) = if let Some(b) = crate::pad::flx_pad_id(raw) {
+            (&mut st.pad_down, &mut st.pad_pressed, &mut st.pad_released, b)
+        } else if let Some(k) = flx_key_code(raw) {
+            (&mut st.keys_down, &mut st.keys_pressed, &mut st.keys_released, k)
+        } else {
+            return;
+        };
+        if pressed {
+            if down.insert(code) {
+                just.insert(code);
+            }
+        } else if down.remove(&code) {
+            released.insert(code);
+        }
+    }
+
+    /// The modules' `onUpdate`, then this frame's just-pressed keys are done.
+    pub fn update_modules(&mut self, audio: &Audio, dt: f32) {
+        self.dispatch_opt(None, None, audio, "onUpdate", Value::object(vec![("elapsed", Value::Float(dt as f64))]));
+        self.state.keys_pressed.clear();
+        self.state.keys_released.clear();
+        self.state.pad_pressed.clear();
+        self.state.pad_released.clear();
+    }
+
+    /// Call a script function (a mod option's `onChange`).
+    pub fn call_value(&mut self, audio: &Audio, f: &Value, args: Vec<Value>) -> Option<Value> {
+        if matches!(f, Value::Null) {
+            return None;
+        }
+        let (interp, mut ctx, _) = self.ctx_opt(None, None, audio);
+        match interp.call(&mut ctx, f, args) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("mod option: {e}");
+                None
+            }
+        }
+    }
+
     pub fn load_levels(assets: &Assets, audio: &Audio, ids: &[String]) -> (Self, HashMap<String, Value>) {
-        let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-        let mut interp = Interp::new(defines);
-        if let Err(e) = interp.load(LEVEL_CLASS, "engine/Level.hxc") {
+        let mut interp = Interp::new();
+        if let Err(e) = interp.load_tape(LEVEL_CLASS, "engine/Level.tape") {
             log::warn!("script: {e}");
         }
-        load_matching(&mut interp, assets, |src| src.contains("extends Level"));
+        load_matching(&mut interp, assets, |src| src.contains("extends Level") || src.contains("extends ScriptedLevel"));
         let mut s = Self { interp, state: HostState::default(), assets: assets.clone(), tex_scope: 0, failed: HashSet::new() };
         {
             let (interp, mut ctx, _) = s.ctx_opt(None, None, audio);
@@ -1437,10 +1662,10 @@ impl Scripts {
             match interp.instantiate(&mut ctx, &cls, vec![]) {
                 Ok(inst) => {
                     let id = inst.fields.borrow().get("id").map(|v| v.to_string()).unwrap_or_default();
-                    log::info!("level script {} for {id}", cls.decl.name);
+                    log::info!("level script {} for {id}", cls.name);
                     out.entry(id).or_insert(Value::Instance(inst));
                 }
-                Err(e) => log::warn!("level script {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("level script {}: {e}", cls.name),
             }
         }
         for id in ids {
@@ -1458,9 +1683,8 @@ impl Scripts {
     /// id, `getTitle()` and `getEventSchema()` (as JSON), and each scripted
     /// `NoteKind`'s id and description.
     pub fn load_editor_info(assets: &Assets, audio: &Audio) -> EditorScriptInfo {
-        let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-        let mut interp = Interp::new(defines);
-        load_matching(&mut interp, assets, |src| src.contains("extends SongEvent") || src.contains("extends NoteKind"));
+        let mut interp = Interp::new();
+        load_matching(&mut interp, assets, |src| src.contains("extends SongEvent") || src.contains("extends ScriptedSongEvent") || src.contains("extends NoteKind") || src.contains("extends ScriptedNoteKind"));
         let mut s = Self { interp, state: HostState::default(), assets: assets.clone(), tex_scope: 0, failed: HashSet::new() };
         {
             let (interp, mut ctx, _) = s.ctx_opt(None, None, audio);
@@ -1473,7 +1697,7 @@ impl Scripts {
                 match interp.instantiate(&mut ctx, &cls, vec![]) {
                     Ok(i) => Value::Instance(i),
                     Err(e) => {
-                        log::warn!("song event {}: {e}", cls.decl.name);
+                        log::warn!("song event {}: {e}", cls.name);
                         continue;
                     }
                 }
@@ -1487,7 +1711,7 @@ impl Scripts {
             let schema = if has("getEventSchema") { value_to_json(&s.call_in(None, None, audio, &inst, "getEventSchema", vec![])) } else { serde_json::Value::Null };
             info.events.push((id, title, schema));
         }
-        for cls in s.interp.classes_extending("NoteKind") {
+        for cls in note_kind_classes(&s.interp) {
             let (interp, mut ctx, _) = s.ctx_opt(None, None, audio);
             match interp.instantiate(&mut ctx, &cls, vec![]) {
                 Ok(inst) => {
@@ -1499,7 +1723,7 @@ impl Scripts {
                         info.note_kinds.push((id, desc, params));
                     }
                 }
-                Err(e) => log::warn!("note kind {}: {e}", cls.decl.name),
+                Err(e) => log::warn!("note kind {}: {e}", cls.name),
             }
         }
         info
@@ -1689,7 +1913,7 @@ impl Scripts {
     }
 
     pub fn in_dialogue(&self) -> bool {
-        self.state.dialogue.is_some()
+        self.state.dialogue.is_some() || self.state.psych_dialogue.is_some()
     }
 
     /// The game over screen opens (`GameOverSubState.instance` exists from now on).
@@ -1805,12 +2029,24 @@ impl Scripts {
 
     /// Pause or resume the conversation (its music and outro).
     pub fn pause_dialogue(&mut self, world: Option<&mut World>, audio: &Audio, paused: bool) {
+        if let Some(d) = self.state.psych_dialogue.as_mut() {
+            d.pause(audio, paused);
+            return;
+        }
         let (interp, mut ctx, _) = self.ctx_opt(None, world, audio);
         crate::dialogue::vcall(interp, &mut ctx, crate::dialogue::Who::Conv, if paused { "pause" } else { "resume" }, vec![]);
     }
 
     /// `skipConversation()` or `resetConversation()`.
     pub fn dialogue_command(&mut self, gfx: &mut Gfx, world: Option<&mut World>, audio: &Audio, restart: bool) {
+        if let Some(d) = self.state.psych_dialogue.as_mut() {
+            if restart {
+                d.restart(&self.assets);
+            } else {
+                d.skip(audio);
+            }
+            return;
+        }
         let (interp, mut ctx, _) = self.ctx(gfx, world, audio);
         let name = if restart { "resetConversation" } else { "skipConversation" };
         crate::dialogue::vcall(interp, &mut ctx, crate::dialogue::Who::Conv, name, vec![]);
@@ -1818,6 +2054,10 @@ impl Scripts {
 
     /// The accept key during a conversation.
     pub fn advance_dialogue(&mut self, gfx: &mut Gfx, world: Option<&mut World>, audio: &Audio) {
+        if let Some(d) = self.state.psych_dialogue.as_mut() {
+            d.accept(audio, &self.assets);
+            return;
+        }
         let (interp, mut ctx, _) = self.ctx(gfx, world, audio);
         crate::dialogue::advance(interp, &mut ctx);
     }
@@ -1896,6 +2136,9 @@ impl Scripts {
         if let Some(c) = &self.state.dialogue {
             c.draw(gfx);
         }
+        if let Some(d) = &self.state.psych_dialogue {
+            d.draw(gfx);
+        }
     }
 
     fn ctx<'a>(&'a mut self, gfx: &'a mut Gfx, world: Option<&'a mut World>, audio: &'a Audio) -> (&'a mut Interp, Ctx<'a>, &'a mut HashSet<String>) {
@@ -1932,13 +2175,16 @@ impl Scripts {
         let mut kinds: Vec<&String> = ctx.state.song_event_kinds.iter().collect();
         kinds.sort();
         bound.extend(kinds.into_iter().filter_map(|k| ctx.state.event_scripts.get(k).cloned()));
+        let mut note_kinds: Vec<(&String, &(Value, bool))> = ctx.state.note_kinds.iter().collect();
+        note_kinds.sort_by(|a, b| a.0.cmp(b.0));
+        bound.extend(note_kinds.into_iter().map(|(_, (v, _))| v.clone()));
         for b in &bound {
             let Value::Instance(inst) = b else { continue };
             if !inst.class.has_method(name) {
                 continue;
             }
             if let Err(e) = interp.call_method(&mut ctx, b, name, vec![event.clone()]) {
-                let key = format!("{}.{name}", inst.class.decl.name);
+                let key = format!("{}.{name}", inst.class.name);
                 if failed.insert(key.clone()) {
                     log::warn!("script {key}: {e}");
                 }
@@ -1991,7 +2237,7 @@ impl Scripts {
                 handled[s] = true;
             }
             if let Err(e) = interp.call_method(&mut ctx, b, name, vec![event.clone()]) {
-                let key = format!("{}.{name}", inst.class.decl.name);
+                let key = format!("{}.{name}", inst.class.name);
                 if failed.insert(key.clone()) {
                     log::warn!("script {key}: {e}");
                 }
@@ -2012,12 +2258,12 @@ impl Scripts {
             // The class and its scripted ancestors.
             let mut cls = Some(inst.class.clone());
             while let Some(c) = cls {
-                let file = c.decl.file.clone();
+                let file = c.file.clone();
                 if seen.insert(file.clone()) {
                     if let Ok(src) = funkin_core::vfs::read_to_string(std::path::Path::new(&*file)) {
                         let t = crate::hud_scan::scan(&src, module, &self.state.song_id);
                         if t.any() {
-                            log::info!("{} takes over the HUD: {t:?}", c.decl.name);
+                            log::info!("{} takes over the HUD: {t:?}", c.name);
                         }
                         out.health_bar |= t.health_bar;
                         out.strumlines |= t.strumlines;
@@ -2046,7 +2292,7 @@ impl Scripts {
                 }
                 for (i, name) in &json_props {
                     if let Err(e) = interp.call_method(&mut ctx, b, "addProp", vec![Ctx::sprite_ref(*i as u64), Value::str(name)]) {
-                        let key = format!("{}.addProp", inst.class.decl.name);
+                        let key = format!("{}.addProp", inst.class.name);
                         if failed.insert(key.clone()) {
                             log::warn!("script {key}: {e}");
                         }
@@ -2134,7 +2380,7 @@ impl Scripts {
                     continue;
                 }
                 if let Err(e) = interp.call_method(&mut ctx, b, "addCharacter", vec![Ctx::sprite_ref(CHAR | slot), Value::str(ty)]) {
-                    let key = format!("{}.addCharacter", inst.class.decl.name);
+                    let key = format!("{}.addCharacter", inst.class.name);
                     if failed.insert(key.clone()) {
                         log::warn!("script {key}: {e}");
                     }
@@ -2230,7 +2476,7 @@ impl Scripts {
             for (name, restart, ignore) in log {
                 if let Err(e) = interp.call_method(ctx, &inst, "playAnimation", vec![Value::from(name), Value::Bool(restart), Value::Bool(ignore), Value::Bool(false)]) {
                     if failed.insert(format!("playAnimation:{e}")) {
-                        log::warn!("script {}.playAnimation: {e}", i.class.decl.name);
+                        log::warn!("script {}.playAnimation: {e}", i.class.name);
                     }
                 }
             }
@@ -2344,6 +2590,19 @@ impl Scripts {
                                 log::warn!("script camera fade callback: {e}");
                             }
                         }
+                    }
+                }
+            }
+            if let Some(d) = ctx.state.psych_dialogue.as_mut() {
+                d.update(dt, ctx.audio);
+                if d.finished {
+                    // Psych's `finishThing`: start the countdown, or end the song.
+                    let ending = d.ending;
+                    ctx.state.psych_dialogue = None;
+                    if ending {
+                        ctx.state.end_song = true;
+                    } else {
+                        ctx.state.start_countdown = true;
                     }
                 }
             }
@@ -2586,6 +2845,45 @@ pub fn set_prefs(s: &crate::settings::Settings) {
         .filter(|(on, _)| *on)
         .fold(0, |a, (_, b)| a | b);
     PREFS.store(bits, std::sync::atomic::Ordering::Relaxed);
+    let binds = [
+        ("NOTE_LEFT", crate::settings::Control::NoteLeft),
+        ("NOTE_DOWN", crate::settings::Control::NoteDown),
+        ("NOTE_UP", crate::settings::Control::NoteUp),
+        ("NOTE_RIGHT", crate::settings::Control::NoteRight),
+        ("UI_LEFT", crate::settings::Control::UiLeft),
+        ("UI_DOWN", crate::settings::Control::UiDown),
+        ("UI_UP", crate::settings::Control::UiUp),
+        ("UI_RIGHT", crate::settings::Control::UiRight),
+        ("ACCEPT", crate::settings::Control::Accept),
+        ("BACK", crate::settings::Control::Back),
+        ("PAUSE", crate::settings::Control::Pause),
+        ("RESET", crate::settings::Control::Reset),
+    ]
+    .iter()
+    .map(|(n, c)| (*n, s.controls.keys(*c).iter().filter_map(|&k| flx_key_code(k)).collect()))
+    .collect();
+    CONTROL_KEYS.with(|b| *b.borrow_mut() = binds);
+}
+
+thread_local! {
+    /// `Controls` names (`NOTE_LEFT`, `ACCEPT`, ...) and the Flixel codes of their keys.
+    static CONTROL_KEYS: RefCell<Vec<(&'static str, Vec<i64>)>> = RefCell::new(vec![]);
+}
+
+/// A `controls` field such as `NOTE_LEFT_P` (just pressed), `UI_UP_R`
+/// (just released) or `ACCEPT` (held; `ACCEPT` / `BACK` / `PAUSE` / `RESET`
+/// mean just pressed, as in Flixel's Controls).
+fn control_state(st: &HostState, field: &str) -> Option<bool> {
+    let (name, set) = if let Some(n) = field.strip_suffix("_P") {
+        (n, &st.keys_pressed)
+    } else if let Some(n) = field.strip_suffix("_R") {
+        (n, &st.keys_released)
+    } else if matches!(field, "ACCEPT" | "BACK" | "PAUSE" | "RESET") {
+        (field, &st.keys_pressed)
+    } else {
+        (field, &st.keys_down)
+    };
+    CONTROL_KEYS.with(|b| b.borrow().iter().find(|(n, _)| *n == name).map(|(_, keys)| keys.iter().any(|k| set.contains(k))))
 }
 
 /// `onCountdownStart` -> `COUNTDOWN_START`.
@@ -2732,15 +3030,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
 
 /// The same function or object (signal `remove`).
 fn same_value(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y) || (Rc::ptr_eq(&x.def, &y.def) && match (&x.this, &y.this) {
-            (Some(p), Some(q)) => Rc::ptr_eq(p, q),
-            (None, None) => true,
-            _ => false,
-        }),
-        (Value::Native(x), Value::Native(y)) => Rc::ptr_eq(x, y),
-        _ => false,
-    }
+    a.same_function(b)
 }
 
 thread_local! {
@@ -2863,8 +3153,7 @@ pub fn set_level_scores(scores: HashMap<String, i64>) {
 /// it (Pico: Weekend 1 beaten), by character id.
 pub fn scripted_unlocks(assets: &Assets, audio: &Audio) -> HashMap<String, bool> {
     let mut out = HashMap::new();
-    let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-    let mut interp = Interp::new(defines);
+    let mut interp = Interp::new();
     load_matching(&mut interp, assets, |src| src.contains("PlayableCharacter") && src.contains("isUnlocked"));
     // `link` resolves each class's engine base.
     let mut state = HostState::default();
@@ -2888,7 +3177,7 @@ pub fn scripted_unlocks(assets: &Assets, audio: &Audio) -> HashMap<String, bool>
             (Ok(v), Some(id)) => {
                 out.insert(id, v.truthy());
             }
-            (Err(e), _) => log::warn!("script {}.isUnlocked: {e}", cls.decl.name),
+            (Err(e), _) => log::warn!("script {}.isUnlocked: {e}", cls.name),
             _ => {}
         }
     }
@@ -2900,8 +3189,7 @@ pub fn scripted_unlocks(assets: &Assets, audio: &Audio) -> HashMap<String, bool>
 /// difficulty); only scripts that define `isSongNew` are loaded.
 pub fn scripted_new_songs(assets: &Assets, audio: &Audio, queries: &[(String, String, String)]) -> Vec<bool> {
     let mut out = vec![false; queries.len()];
-    let defines: HashSet<String> = ["desktop", "sys", "cpp", if cfg!(windows) { "windows" } else { "linux" }].iter().map(|s| s.to_string()).collect();
-    let mut interp = Interp::new(defines);
+    let mut interp = Interp::new();
     load_matching(&mut interp, assets, |src| src.contains("isSongNew"));
     // `link` resolves each class's engine base.
     let mut state = HostState::default();
@@ -2937,7 +3225,7 @@ pub fn scripted_new_songs(assets: &Assets, audio: &Audio, queries: &[(String, St
         let r = interp.instantiate(&mut ctx, &cls, vec![]).and_then(|inst| interp.call_method(&mut ctx, &Value::Instance(inst), "isSongNew", vec![Value::str(diff), Value::str(var)]));
         match r {
             Ok(v) => out[i] = matches!(v, Value::Bool(true)),
-            Err(e) => log::warn!("script {}.isSongNew: {e}", cls.decl.name),
+            Err(e) => log::warn!("script {}.isSongNew: {e}", cls.name),
         }
     }
     out
@@ -3616,8 +3904,21 @@ impl Ctx<'_> {
     }
 
     fn text_set(&mut self, id: u64, field: &str, v: &Value) {
+        let font = if field == "font" {
+            let f = v.to_string();
+            self.load_font(f.rsplit(['/', '\\']).next().unwrap_or(&f))
+        } else {
+            None
+        };
         let Some(t) = self.state.texts.get_mut(id as usize) else { return };
         match field {
+            "font" => {
+                if font.is_some() {
+                    t.font = font;
+                }
+            }
+            "borderColor" => t.border_color = int_to_color(v.i()),
+            "borderStyle" => t.outline = v.to_string().contains("OUTLINE"),
             "x" => t.x = v.f() as f32,
             "y" => t.y = v.f() as f32,
             "text" => t.text = v.to_string(),
@@ -3773,6 +4074,16 @@ impl Ctx<'_> {
         let rel = rel.strip_prefix("assets/").unwrap_or(rel);
         let path = self.assets.root().join(rel);
         String::from_utf8(funkin_core::vfs::read(&path).ok()?).ok()
+    }
+
+    /// `Assets.exists(key)`: any file by asset key, or `Paths.image(key)` (a
+    /// bare image key, as this engine's `Paths.image` gives it).
+    fn asset_exists(&self, key: &str) -> bool {
+        let rel = key.strip_prefix("@").unwrap_or(key);
+        let rel = rel.split_once(':').map_or(rel, |(_, k)| k);
+        let rel = rel.strip_prefix("assets/").unwrap_or(rel);
+        funkin_core::vfs::is_file(&self.assets.root().join(rel))
+            || (std::path::Path::new(rel).extension().is_none() && funkin_core::vfs::is_file(&self.image_file(key)))
     }
 
     /// `Paths.image(key)` as a file, looked up in the stage's level library first.
@@ -4155,16 +4466,30 @@ impl Ctx<'_> {
                     ]),
                 )]),
             )]),
-            // No gamepad reaches scripts: `firstActive` is null (the game reads pads itself).
-            ("FlxG", "gamepads") => Value::object(vec![
-                ("_gamepads", Value::array(vec![])),
-                ("numActiveGamepads", Value::Int(0)),
-                ("firstActive", Value::Null),
-                ("lastActive", Value::Null),
-                ("getByID", Value::native(|_, _, _, _| Ok(Value::Null))),
-                ("anyJustPressed", Value::native(|_, _, _, _| Ok(Value::Bool(false)))),
-                ("anyPressed", Value::native(|_, _, _, _| Ok(Value::Bool(false)))),
-            ]),
+            // All connected pads act as one gamepad, id 0 (as the game reads them).
+            ("FlxG", "gamepads") => {
+                let on = self.state.pad_connected;
+                let pad = if on { Value::Host(HostRef { kind: K_GAMEPAD, id: 0 }) } else { Value::Null };
+                let by_id = pad.clone();
+                Value::object(vec![
+                    ("_gamepads", Value::array(if on { vec![pad.clone()] } else { vec![] })),
+                    ("numActiveGamepads", Value::Int(on as i64)),
+                    ("firstActive", pad.clone()),
+                    ("lastActive", pad.clone()),
+                    ("getByID", Value::native(move |_, _, _, a| Ok(if arg(&a, 0).i() == 0 { by_id.clone() } else { Value::Null }))),
+                    ("getActiveGamepads", Value::native(move |_, _, _, _| Ok(Value::array(if on { vec![pad.clone()] } else { vec![] })))),
+                    ("getFirstActiveGamepadID", Value::native(move |_, _, _, _| Ok(Value::Int(if on { 0 } else { -1 })))),
+                    ("anyJustPressed", Value::native(|i, h, _, a| Ok(h.call(i, HostRef { kind: K_GAMEPAD, id: 0 }, "anyJustPressed", a)?.unwrap_or(Value::Bool(false))))),
+                    ("anyPressed", Value::native(|i, h, _, a| Ok(h.call(i, HostRef { kind: K_GAMEPAD, id: 0 }, "anyPressed", a)?.unwrap_or(Value::Bool(false))))),
+                    ("anyJustReleased", Value::native(|i, h, _, a| Ok(h.call(i, HostRef { kind: K_GAMEPAD, id: 0 }, "anyJustReleased", a)?.unwrap_or(Value::Bool(false))))),
+                ])
+            }
+            ("Device", "Gamepad") => Value::native(|_, _, _, a| Ok(crate::mod_options::device_gamepad(arg(&a, 0).i()))),
+            ("FlxGamepadInputID", name) => match crate::pad::FLX_PAD_IDS.iter().find(|(n, _)| *n == name) {
+                Some((_, v)) => Value::Int(*v),
+                None if name == "ANY" => Value::Int(-2),
+                None => return None,
+            },
             ("FlxG", "touches") => Value::object(vec![("list", Value::array(vec![]))]),
             ("HapticUtil", "hapticsAvailable") => Value::Bool(false),
             // funkin.play.notes.Strumline's statics (`KEY_COUNT` is set by multikey scripts).
@@ -4189,6 +4514,12 @@ impl Ctx<'_> {
                 t
             }
             ("FlxG", "cameras") => Value::Host(HostRef { kind: K_CAMLIST, id: 0 }),
+            // ControlsMenu's layout, and `Device.Keys` (the keyboard).
+            ("ControlsMenu", "CONTROL_BASE_X") => Value::Float(50.0),
+            ("ControlsMenu", "CONTROL_MARGIN_X") => Value::Float(700.0),
+            ("ControlsMenu", "CONTROL_SPACING_X") => Value::Float(300.0),
+            ("Device", "Keys") => Value::Enum("Device".into(), "Keys".into()),
+            ("FlxG", "state") if self.state.options_state.is_some() => self.state.options_state.clone().unwrap_or(Value::Null),
             ("FlxG", "state") => {
                 if self.state.state_class.is_empty() || self.state.state_class == "PlayState" {
                     Value::Host(HostRef { kind: K_PLAYSTATE, id: 0 })
@@ -4262,6 +4593,8 @@ impl Ctx<'_> {
             ("Scoring", "PBOT1_SHIT_THRESHOLD") => Value::Float(160.0),
             ("Scoring", "PBOT1_MISS_THRESHOLD") => Value::Float(160.0),
             ("PlayStatePlaylist", "isStoryMode") => Value::Bool(s.is_story),
+            // Psych's `PlayState.seenCutscene`: the song's been started before (a restart).
+            ("PlayState", "seenCutscene") => Value::Bool(s.restart),
             ("PlayStatePlaylist", "campaignDifficulty") => Value::str(&s.difficulty),
             ("CountdownStep", s @ ("BEFORE" | "THREE" | "TWO" | "ONE" | "GO" | "AFTER")) => Value::str(s),
             ("CharacterType", "BF") => Value::str("bf"),
@@ -4287,6 +4620,25 @@ impl Ctx<'_> {
                 Value::Host(HostRef { kind: K_VSIGNAL, id: VIDEO_SIGNALS.iter().position(|s| *s == sig).unwrap_or(0) as u64 })
             }
             ("Constants", "CENSOR_EXPLETIVES") => Value::Bool(false),
+            // Health, as `Constants.hx` has it (a fraction of HEALTH_MAX = 2).
+            ("Constants", "HEALTH_MAX") => Value::Float(2.0),
+            ("Constants", "HEALTH_STARTING") => Value::Float(1.0),
+            ("Constants", "HEALTH_MIN") => Value::Float(0.0),
+            ("Constants", "HEALTH_KILLER_BONUS") => Value::Float(2.0 / 100.0 * 2.0),
+            ("Constants", "HEALTH_SICK_BONUS") => Value::Float(1.5 / 100.0 * 2.0),
+            ("Constants", "HEALTH_GOOD_BONUS") => Value::Float(0.75 / 100.0 * 2.0),
+            ("Constants", "HEALTH_BAD_BONUS") => Value::Float(0.0),
+            ("Constants", "HEALTH_SHIT_BONUS") => Value::Float(-1.0 / 100.0 * 2.0),
+            ("Constants", "HEALTH_HOLD_BONUS_PER_SECOND") => Value::Float(6.0 / 100.0 * 2.0),
+            ("Constants", "HEALTH_MISS_PENALTY") => Value::Float(-4.0 / 100.0 * 2.0),
+            ("Constants", "HEALTH_GHOST_MISS_PENALTY") => Value::Float(-4.0 / 100.0 * 2.0),
+            ("Constants", "HEALTH_HOLD_DROP_PENALTY_PER_SECOND") => Value::Float(0.0),
+            ("Constants", "HEALTH_HOLD_DROP_PENALTY_MAX") => Value::Float(0.0),
+            ("Constants", "HEALTH_MINE_PENALTY") => Value::Float(-15.0 / 100.0 * 2.0),
+            ("Constants", "COLOR_HEALTH_BAR_RED") => Value::Int(0xFFFF0000u32 as i64),
+            ("Constants", "COLOR_HEALTH_BAR_GREEN") => Value::Int(0xFF66FF33u32 as i64),
+            ("Constants", "DEFAULT_HEALTH_ICON") => Value::str("face"),
+            ("Constants", "HEALTH_ICON_ANGLE_HALF_LIFE") => Value::Float(0.512),
             ("Constants", "PIXEL_ART_SCALE") => Value::Float(6.0),
             ("Constants", "DEFAULT_VARIATION") => Value::str("default"),
             ("Constants", "DEFAULT_DIFFICULTY") => Value::str("normal"),
@@ -4337,6 +4689,22 @@ impl Ctx<'_> {
 
     fn class_call(&mut self, interp: &mut Interp, class: &str, method: &str, a: Vec<Value>) -> Result<Option<Value>, String> {
         Ok(Some(match (class, method) {
+            // Psych Lua's `runHaxeCode(code)`: an object of the code's class
+            // (translated and loaded the first time), or none if it doesn't translate.
+            ("PsychRuntime", "haxeInstance") => {
+                let code = arg(&a, 0).to_string();
+                match crate::psych::hscript::runtime_class(interp, self, &code) {
+                    Ok(name) => match interp.class(&name) {
+                        Some(cls) => Value::Instance(interp.instantiate(self, &cls, vec![]).map_err(|e| e.to_string())?),
+                        None => Value::Null,
+                    },
+                    Err(e) => {
+                        let first = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned();
+                        interp.warn_once(format!("runHaxeCode: couldn't translate `{first}`: {}", e.lines().next().unwrap_or("")));
+                        Value::Null
+                    }
+                }
+            }
             // Phone notch / cutout bars: nothing to do on desktop.
             ("FullScreenScaleMode", "addCutouts" | "removeCutouts") => Value::Null,
             ("NoteStyleRegistry", "fetchEntry") => self.note_style_ref(&arg(&a, 0).to_string()),
@@ -4433,7 +4801,7 @@ impl Ctx<'_> {
                 Value::Null
             }
             ("ReflectUtil", "getClassNameOf" | "getClassName") => match arg(&a, 0) {
-                Value::Instance(i) => Value::str(&i.class.decl.name),
+                Value::Instance(i) => Value::str(&i.class.name),
                 Value::Host(HostRef { kind: K_CLASS, id }) => Value::str(CLASSES[id as usize]),
                 Value::Host(HostRef { kind: K_PLAYSTATE, .. }) => Value::str("funkin.play.PlayState"),
                 Value::Host(HostRef { kind: K_GAMEOVER, .. }) => Value::str("funkin.play.GameOverSubState"),
@@ -4612,7 +4980,7 @@ impl Ctx<'_> {
                     }
                 }
             }
-            ("Assets", "exists") => Value::Bool(self.text_asset(&arg(&a, 0).to_string()).is_some()),
+            ("Assets", "exists") => Value::Bool(self.asset_exists(&arg(&a, 0).to_string())),
             ("Assets", "getBitmapData") => arg(&a, 0),
             ("Paths", "sound" | "soundRandom" | "music" | "image" | "file" | "animateAtlas" | "getSparrowAtlas" | "video" | "videos" | "font" | "json" | "txt" | "xml") => {
                 let key = if method == "soundRandom" {
@@ -4703,6 +5071,17 @@ impl Ctx<'_> {
                 self.state.modules.iter().find(|(m, _)| *m == id).map(|(_, v)| v.clone()).unwrap_or(Value::Null)
             }
             ("ModuleHandler", _) => Value::Null,
+            // A gamepad button: `format(id, Device.Gamepad(n))`, `getButtonName(id)`.
+            ("InputUtil", "format") if arg(&a, 1).field("__ctor").is_some_and(|c| c.to_string() == "Gamepad") => {
+                Value::str(crate::pad::flx_pad_label(arg(&a, 0).i()).unwrap_or("?"))
+            }
+            ("Device", "Gamepad") => crate::mod_options::device_gamepad(arg(&a, 0).i()),
+            ("InputUtil", "getButtonName") => Value::str(crate::pad::flx_pad_label(arg(&a, 0).i()).unwrap_or("?")),
+            ("FlxGamepadInputID", "toString") => Value::str(crate::pad::flx_pad_name(arg(&a, 0).i()).unwrap_or("NONE")),
+            ("FlxGamepadInputID", "fromString") => {
+                let n = arg(&a, 0).to_string().to_uppercase();
+                Value::Int(crate::pad::FLX_PAD_IDS.iter().find(|(x, _)| *x == n).map(|(_, v)| *v).unwrap_or(-1))
+            }
             ("InputUtil", "getKeyName" | "format") => {
                 let k = flx_key(&arg(&a, 0));
                 let name = FLX_KEYS.iter().find(|x| Some(x.1) == k).map(|x| x.0).unwrap_or("?");
@@ -5558,6 +5937,17 @@ impl Ctx<'_> {
                         }
                     }
                     self.load_logged(interp, id, kind, &key);
+                    // `loadGraphic(key, true, frameWidth, frameHeight)`: a grid of frames
+                    // (a 0 size: square frames the image's height, as Flixel does).
+                    if kind == "image" && matches!(arg(a, 1), Value::Bool(true)) {
+                        let tex = self.actor(id).and_then(|o| o.image_texture());
+                        if let (Some(t), Some(g)) = (tex, self.gfx.as_deref()) {
+                            let (w, h) = g.texture_size(t);
+                            let fw = match arg(a, 2).f() as f32 { x if x > 0.0 => x, _ => h };
+                            let fh = match arg(a, 3).f() as f32 { y if y > 0.0 => y, _ => fw };
+                            self.actor(id)?.to_grid((w, h), fw, fh);
+                        }
+                    }
                     if kind == "animateatlas" && arg(a, 2).field("swfMode").is_some_and(|v| v.truthy()) {
                         self.actor(id)?.set_swf_mode(true);
                     }
@@ -5936,6 +6326,19 @@ impl Ctx<'_> {
                 Value::Null
             }
             "finish" | "reset" => Value::Null,
+            // `add(name, frames, frameRate, looped, flipX)` on a grid `loadGraphic`.
+            "add" => {
+                let idx: Vec<i32> = match arg(a, 1) {
+                    Value::Array(v) => v.borrow().iter().map(|v| v.i() as i32).collect(),
+                    _ => vec![],
+                };
+                let fps = if a.len() > 2 { arg(a, 2).f() } else { 30.0 } as f32;
+                let looped = if a.len() > 3 { arg(a, 3).truthy() } else { true };
+                if !idx.is_empty() {
+                    act.add_sparrow_anim(&arg(a, 0).to_string(), "", &idx, fps, looped, arg(a, 4).truthy());
+                }
+                Value::Null
+            }
             "addByPrefix" => {
                 let fps = if a.len() > 2 { arg(a, 2).f() } else { 30.0 } as f32;
                 let looped = if a.len() > 3 { arg(a, 3).truthy() } else { true };
@@ -6118,6 +6521,24 @@ impl Ctx<'_> {
     }
 
     /// `PlayState.instance.currentChart` (a `SongDifficulty`): its data, as fields.
+    /// Psych's `startDialogue`: the song's dialogue file (as the converter put it),
+    /// else straight on (`startAndEnd`).
+    fn start_psych_dialogue(&mut self, file: &str, music: &str, ending: bool) {
+        let go_on = |s: &mut HostState| if ending { s.end_song = true } else { s.start_countdown = true };
+        if self.state.psych_dialogue.is_some() {
+            return;
+        }
+        let path = self.assets.root().join("data").join("psych").join(&self.state.song_id).join(format!("{file}.json"));
+        let Some(gfx) = self.gfx.as_deref_mut() else { return go_on(self.state) };
+        match crate::psych_dialogue::PsychDialogue::new(gfx, self.assets, self.tex_scope, self.audio, &path, music, ending) {
+            Ok(d) => self.state.psych_dialogue = Some(d),
+            Err(e) => {
+                log::warn!("startDialogue: {e}");
+                go_on(self.state);
+            }
+        }
+    }
+
     fn current_chart(&self) -> Value {
         let st = &self.state;
         let m = st.chart_meta.as_ref();
@@ -6359,6 +6780,29 @@ impl Host for Ctx<'_> {
                 }
                 _ => None,
             },
+            K_GAMEPAD => {
+                let set = match obj.id {
+                    1 => &self.state.pad_down,
+                    2 => &self.state.pad_pressed,
+                    3 => &self.state.pad_released,
+                    _ => {
+                        return Ok(match field {
+                            "pressed" => Some(Value::Host(HostRef { kind: K_GAMEPAD, id: 1 })),
+                            "justPressed" => Some(Value::Host(HostRef { kind: K_GAMEPAD, id: 2 })),
+                            "justReleased" => Some(Value::Host(HostRef { kind: K_GAMEPAD, id: 3 })),
+                            "id" => Some(Value::Int(0)),
+                            "connected" | "enabled" => Some(Value::Bool(self.state.pad_connected)),
+                            "deadZone" => Some(Value::Float(0.15)),
+                            "name" => Some(Value::str("Gamepad")),
+                            _ => None,
+                        })
+                    }
+                };
+                match field {
+                    "ANY" => Some(Value::Bool(!set.is_empty())),
+                    _ => crate::pad::FLX_PAD_IDS.iter().find(|k| k.0 == field).map(|k| Value::Bool(set.contains(&k.1))),
+                }
+            }
             K_KEYS => {
                 let set = match obj.id {
                     1 => &self.state.keys_down,
@@ -6518,6 +6962,11 @@ impl Host for Ctx<'_> {
                     "strumTime" if s.view(idx).is_none() => self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("time")),
                     "strumTime" => Some(Value::Float(v.strum_time)),
                     "length" => self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("length")).or(Some(Value::Float(v.full_sustain))),
+                    // `NoteSprite.isHoldNote`: `noteData.length > 0`.
+                    "isHoldNote" => {
+                        let len = self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("length")).map_or(v.full_sustain, |l| l.f());
+                        Some(Value::Bool(len > 0.0))
+                    }
                     "hasBeenHit" | "hitNote" => Some(Value::Bool(v.hit)),
                     "missedNote" | "hasMissed" => Some(Value::Bool(v.missed)),
                     "sustainLength" => Some(Value::Float(v.sustain)),
@@ -6525,6 +6974,9 @@ impl Host for Ctx<'_> {
                     "scale" if !hold => Some(Value::Host(HostRef { kind: K_NSCALE, id: obj.id })),
                     "holdNoteSprite" if !hold => Some(if v.has_hold { Value::Host(HostRef { kind: K_HOLD, id: obj.id }) } else { Value::Null }),
                     "zoom" => Some(Value::Float(1.0)),
+                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" if !hold => {
+                        Some(self.state.note_flag_vals.get(&(obj.id, field.to_owned())).cloned().unwrap_or(Value::Null))
+                    }
                     "graphic" => Some(Value::object(vec![("width", Value::Float(0.0)), ("height", Value::Float(0.0))])),
                     _ => None,
                 };
@@ -6677,6 +7129,8 @@ impl Host for Ctx<'_> {
                         _ => 850,
                     }) as i64),
                     "value" => Value::Float(self.state.hud_health),
+                    // Flixel's FlxBar `percent` of the health bar (health 0-2).
+                    "percent" if obj.id as usize == HUD_BAR => Value::Float((self.state.hud_health * 50.0).clamp(0.0, 100.0)),
                     "text" if obj.id as usize == HUD_SCORE => Value::str(&self.state.score_text),
                     "text" => Value::str(""),
                     "animation" => Value::Host(HostRef { kind: K_HUD, id: obj.id | 1 << 8 }),
@@ -6684,6 +7138,8 @@ impl Host for Ctx<'_> {
                     "offset" => Value::Host(HostRef { kind: K_HUD, id: (obj.id & 0xFF) | 2 << 8 }),
                     "isPixel" => Value::Bool(false),
                     "scale" => Value::object(vec![("x", Value::Float(1.0)), ("y", Value::Float(1.0))]),
+                    // (Not drawn from: scripts may set it.)
+                    "origin" => Value::object(vec![("x", Value::Float(r[2] as f64 / 2.0)), ("y", Value::Float(r[3] as f64 / 2.0))]),
                     _ => Value::Null,
                 })
             }
@@ -6735,7 +7191,18 @@ impl Host for Ctx<'_> {
             }
             K_CAMERA => match field {
                 "targetOffset" => Some(Value::Host(HostRef { kind: K_CAMPT, id: obj.id | 1 << 8 })),
-                "angle" => Some(Value::Float(0.0)),
+                "angle" | "x" | "y" if obj.id < 2 => {
+                    let c = self.world.as_deref().map(|w| &w.camera);
+                    Some(Value::Float(c.map_or(0.0, |c| match (obj.id, field) {
+                        (0, "angle") => c.angle,
+                        (0, "x") => c.offset[0],
+                        (0, _) => c.offset[1],
+                        (_, "angle") => c.hud_angle,
+                        (_, "x") => c.hud_offset[0],
+                        _ => c.hud_offset[1],
+                    })))
+                }
+                "angle" | "x" | "y" => Some(Value::Float(0.0)),
                 "width" => Some(Value::Int(1280)),
                 "height" => Some(Value::Int(720)),
                 "zoom" if obj.id == 1 => Some(Value::Float(self.world.as_deref().map(|w| w.camera.hud_zoom).unwrap_or(1.0))),
@@ -6807,7 +7274,7 @@ impl Host for Ctx<'_> {
                 "ACCEPT_P" | "ACCEPT" => Value::Bool(self.state.keys_pressed.iter().any(|&k| matches!(k, 13 | 32))),
                 "BACK_P" | "BACK" => Value::Bool(self.state.keys_pressed.iter().any(|&k| matches!(k, 27 | 8))),
                 "ACCEPT_R" => Value::Bool(self.state.keys_released.iter().any(|&k| matches!(k, 13 | 32))),
-                _ => Value::Bool(false),
+                f => Value::Bool(control_state(&self.state, f).unwrap_or(false)),
             }),
             K_STEXT => Some(self.text_get(obj.id, field)),
             K_SONGSEQ => {
@@ -6900,9 +7367,8 @@ impl Host for Ctx<'_> {
                 // A static field a script sets (`Constants.STRUMLINE_X_OFFSET = 95`);
                 // the engine reads the ones it knows.
                 let class = CLASSES[obj.id as usize];
-                if (class, field) == ("HealthIcon", "BOP_SCALE") {
-                    self.state.icon_bop_scale = Some(v.f() as f32);
-                }
+                // `HealthIcon.BOP_SCALE` is a `static final` the game inlines: a
+                // script setting it (Silly Billy sets 0) changes nothing.
                 self.state.class_statics.insert((class.to_owned(), field.to_owned()), v);
                 true
             }
@@ -7368,6 +7834,10 @@ impl Host for Ctx<'_> {
                     "alpha" => {
                         s.note_alpha.insert(idx, v.f() as f32);
                     }
+                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" if !hold => {
+                        self.state.note_flag_sets.push((obj.id, field.to_owned(), v.clone()));
+                        self.state.note_flag_vals.insert((obj.id, field.to_owned()), v.clone());
+                    }
                     _ => {}
                 }
                 true
@@ -7498,6 +7968,13 @@ impl Host for Ctx<'_> {
             }
             K_CAMERA => {
                 match (obj.id, field) {
+                    // Psych Engine scripts' `cameraSpeed` (psych/PsychLua.tape):
+                    // the follow lerp is 0.04 times it.
+                    (0, "psychCameraSpeed") => {
+                        if let Some(w) = self.world.as_deref_mut() {
+                            w.camera.follow_rate = funkin_core::camera::DEFAULT_CAMERA_FOLLOW_RATE * v.f();
+                        }
+                    }
                     (0, "targetOffset") => {
                         let p = match &v {
                             Value::Host(h) if h.kind == K_CAMPT => self.cam_point(h.id & 0xFF, h.id >> 8),
@@ -7505,6 +7982,20 @@ impl Host for Ctx<'_> {
                         };
                         if let (Some(p), Some(w)) = (p, self.world.as_deref_mut()) {
                             w.camera.target_offset = p;
+                        }
+                    }
+                    (0 | 1, "angle" | "x" | "y") => {
+                        if let Some(w) = self.world.as_deref_mut() {
+                            let c = &mut w.camera;
+                            let x = v.f();
+                            match (obj.id, field) {
+                                (0, "angle") => c.angle = x,
+                                (0, "x") => c.offset[0] = x,
+                                (0, _) => c.offset[1] = x,
+                                (_, "angle") => c.hud_angle = x,
+                                (_, "x") => c.hud_offset[0] = x,
+                                _ => c.hud_offset[1] = x,
+                            }
                         }
                     }
                     (1, "visible") => self.state.hud_hidden = !v.truthy(),
@@ -7538,6 +8029,45 @@ impl Host for Ctx<'_> {
                 }
             }
             K_STAGE => Ok(self.stage_call(method, &args)),
+            K_GAMEPAD => {
+                let st = &self.state;
+                let first = |set: &HashSet<i64>| Value::Int(set.iter().min().copied().unwrap_or(-1));
+                let ids: Vec<i64> = match arg(&args, 0) {
+                    Value::Array(v) => v.borrow().iter().map(|x| x.i()).collect(),
+                    v => vec![v.i()],
+                };
+                // `ANY` (-2) is any button.
+                let any = |set: &HashSet<i64>| ids.iter().any(|k| if *k == -2 { !set.is_empty() } else { set.contains(k) });
+                Ok(Some(match method {
+                    "firstJustPressedID" => first(&st.pad_pressed),
+                    "firstJustReleasedID" => first(&st.pad_released),
+                    "firstPressedID" => first(&st.pad_down),
+                    "anyJustPressed" => Value::Bool(any(&st.pad_pressed)),
+                    "anyPressed" => Value::Bool(any(&st.pad_down)),
+                    "anyJustReleased" => Value::Bool(any(&st.pad_released)),
+                    "checkStatus" => {
+                        let k = arg(&args, 0).i();
+                        let v = match arg(&args, 1).i() {
+                            2 => st.pad_pressed.contains(&k),
+                            1 => st.pad_down.contains(&k),
+                            -1 => st.pad_released.contains(&k),
+                            _ => !st.pad_down.contains(&k),
+                        };
+                        Value::Bool(v)
+                    }
+                    "getAnalogAxes" | "getXAxis" | "getYAxis" | "getAxis" => Value::Float(0.0),
+                    "reset" => Value::Null,
+                    _ => Value::Bool(false),
+                }))
+            }
+            K_KEYS if matches!(method, "firstJustPressed" | "firstJustReleased" | "firstPressed") => {
+                let set = match method {
+                    "firstJustPressed" => &self.state.keys_pressed,
+                    "firstJustReleased" => &self.state.keys_released,
+                    _ => &self.state.keys_down,
+                };
+                Ok(Some(Value::Int(set.iter().next().copied().unwrap_or(-1))))
+            }
             K_KEYS => {
                 let set = match method {
                     "anyPressed" => &self.state.keys_down,
@@ -8179,6 +8709,15 @@ impl Host for Ctx<'_> {
                 }
                 Ok(Some(Value::Host(obj)))
             }
+            K_HUD if method == "createFilledBar" && obj.id as usize == HUD_BAR => {
+                // createFilledBar(empty, fill): the bar's colours (Psych's `setHealthBarColors`).
+                let c = |v: Value| {
+                    let c = int_to_color(v.i());
+                    [c[0], c[1], c[2]]
+                };
+                self.state.hud_bar_colors = Some((c(arg(&args, 0)), c(arg(&args, 1))));
+                Ok(Some(Value::Null))
+            }
             K_HUD => {
                 let e = &mut self.state.hud[(obj.id & 0xFF) as usize];
                 match method {
@@ -8260,7 +8799,8 @@ impl Host for Ctx<'_> {
                     self.state.flx_fades[(obj.id as usize).min(2)] = None;
                 } else if method == "setFilters" && obj.id == 0 {
                     self.set_filters(&arg(&args, 0));
-                } else if method == "flash" && obj.id == 0 {
+                } else if method == "flash" {
+                    // (One flash over the game, whichever camera asked.)
                     let c = if args.is_empty() { 0xFFFFFFFF } else { arg(&args, 0).i() };
                     let dur = if args.len() > 1 { arg(&args, 1).f() as f32 } else { 1.0 };
                     self.state.flash = Some((int_to_color(c), dur));
@@ -8306,6 +8846,15 @@ impl Host for Ctx<'_> {
                     "startCountdown" => self.state.start_countdown = true,
                     "endSong" => self.state.end_song = true,
                     "startConversation" => crate::dialogue::start(interp, self, &arg(&args, 0).to_string()),
+                    // PsychLua's `startDialogue(file, music)`: `data/psych/<song>/<file>.json`.
+                    "psychExitSong" => self.state.psych_exit = true,
+                    "psychRestartSong" => self.state.psych_restart = true,
+                    "psychNotesFollowStrums" => {
+                        for s in &mut self.state.strum {
+                            s.notes_follow = true;
+                        }
+                    }
+                    "startPsychDialogue" => self.start_psych_dialogue(&arg(&args, 0).to_string(), &arg(&args, 1).to_string(), arg(&args, 2).truthy()),
                     "tweenCameraToPosition" | "tweenCameraZoom" | "resetCamera" | "cancelCameraFollowTween" | "cancelCameraZoomTween" => {
                         if let Some(w) = self.world.as_deref_mut() {
                             let ease = |v: Value| if v.is_null() { "linear".to_owned() } else { v.to_string() };
@@ -8377,7 +8926,7 @@ impl Host for Ctx<'_> {
                             };
                         }
                         "listScriptClasses" => {
-                            let names = interp.classes_extending(base).iter().map(|c| Value::str(&c.decl.name)).collect();
+                            let names = interp.classes_extending(base).iter().map(|c| Value::str(&c.name)).collect();
                             return Ok(Some(Value::array(names)));
                         }
                         _ => {}
@@ -8674,6 +9223,10 @@ impl Host for Ctx<'_> {
 
     fn construct(&mut self, interp: &mut Interp, class: &str, args: Vec<Value>) -> Result<Value, String> {
         match class {
+            "PreferencesMenu" if self.state.opt_reg.is_some() => Ok(crate::mod_options::prefs_page(self.state.opt_reg.as_ref().unwrap())),
+            "Prompt" if self.state.opt_reg.is_some() => Ok(crate::mod_options::prompt(&args)),
+            "AtlasText" if self.state.opt_reg.is_some() => Ok(crate::mod_options::atlas_text(&args)),
+            "TextMenuItem" if self.state.opt_reg.is_some() => Ok(crate::mod_options::text_menu_item(&args)),
             "FlxTimer" => {
                 let id = self.state.next_id;
                 self.state.next_id += 1;
@@ -8949,6 +9502,11 @@ impl Host for Ctx<'_> {
     }
 
     fn construct_base(&mut self, interp: &mut Interp, base: &str, _this: &Rc<Instance>, args: Vec<Value>) -> Result<Value, String> {
+        if base == "PsychWrap" {
+            // Psych HScript's stand-ins (`psych/PsychLua.tape`): over an engine
+            // object made already, the first argument.
+            return Ok(arg(&args, 0));
+        }
         if DJ_BASES.contains(&base) {
             // `super(x, y, characterId)`: the freeplay DJ (freeplay keeps its state).
             let d = &mut self.state.fdj;
@@ -8968,10 +9526,10 @@ impl Host for Ctx<'_> {
             // Bound to a side when PlayState takes it (`playerStrumline = ...`).
             return Ok(Value::Host(HostRef { kind: K_STRUM, id: 0 }));
         }
-        if base == "NoteKind" {
-            // super(noteKind, description, noteStyleId, params, noAnim)
+        if base == "NoteKind" || base == "ScriptedNoteKind" {
+            // super(noteKind, description, noteStyleId, params, noanim, suffix)
             let mut f = _this.fields.borrow_mut();
-            for (i, n) in ["noteKind", "description", "noteStyleId", "params", "noAnim"].iter().enumerate() {
+            for (i, n) in ["noteKind", "description", "noteStyleId", "params", "noanim", "suffix"].iter().enumerate() {
                 f.insert((*n).into(), arg(&args, i));
             }
             return Ok(Value::Null);

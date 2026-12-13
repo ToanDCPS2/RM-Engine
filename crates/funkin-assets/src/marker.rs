@@ -101,8 +101,8 @@ pub fn resolve_asset_root() -> AssetStatus {
     }
     let Some(marker) = load_marker() else {
         return AssetStatus::SetupRequired(
-            "No game assets have been imported yet. This port does not include any of the game's art, \
-             music or sounds: point it at your own copy of Friday Night Funkin' to continue."
+            "No game assets have been set up yet. RM Engine does not include any of the game's art, \
+             music or sounds: download them, or point it at your own copy of Friday Night Funkin'."
                 .into(),
         );
     };
@@ -110,7 +110,7 @@ pub fn resolve_asset_root() -> AssetStatus {
     // deleted) are not used: the game only runs from assets.pak or a reference.
     if matches!(marker.mode, ImportMode::Copy | ImportMode::Pack) {
         return AssetStatus::SetupRequired(format!(
-            "{} was not found next to Rusted Mic. Set up again to rebuild it.",
+            "{} was not found next to RM Engine. Set up again to rebuild it.",
             paths::PACK_FILE_NAME
         ));
     }

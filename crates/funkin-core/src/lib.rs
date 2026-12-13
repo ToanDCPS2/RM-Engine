@@ -21,6 +21,7 @@
 //! at runtime from a user-supplied directory.
 
 pub mod camera;
+pub mod chardoc;
 pub mod conductor;
 pub mod constants;
 pub mod editor;
@@ -28,6 +29,7 @@ pub mod play;
 pub mod scoring;
 pub mod song;
 pub mod stage;
+pub mod stagedoc;
 pub mod state;
 pub mod vfs;
 

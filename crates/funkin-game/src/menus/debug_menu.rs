@@ -1,5 +1,5 @@
 //! `DebugMenuSubState`: the debug menu over the main menu (DEBUG_MENU, `` ` ``).
-//! The chart editor is its only working entry; the other editors aren't ported.
+//! The chart editor, the character editor and the stage editor are its entries.
 
 use std::sync::Arc;
 
@@ -14,6 +14,8 @@ pub enum DebugAction {
     None,
     Close,
     ChartEditor,
+    CharacterEditor,
+    StageEditor,
 }
 
 pub struct DebugMenu {
@@ -31,7 +33,7 @@ impl DebugMenu {
     pub fn new(gfx: &mut Gfx, assets: &Assets) -> Self {
         Self {
             // (name, available)
-            items: vec![("CHART EDITOR", true)],
+            items: vec![("CHART EDITOR", true), ("CHARACTER EDITOR", true), ("STAGE EDITOR", true)],
             selected: 0,
             bg: assets.texture(gfx, "menuDesat").ok(),
             scroll: assets.sound("scrollMenu"),
@@ -62,6 +64,8 @@ impl DebugMenu {
                 play(&self.confirm);
                 match self.items[self.selected] {
                     ("CHART EDITOR", true) => DebugAction::ChartEditor,
+                    ("CHARACTER EDITOR", true) => DebugAction::CharacterEditor,
+                    ("STAGE EDITOR", true) => DebugAction::StageEditor,
                     _ => DebugAction::None,
                 }
             }

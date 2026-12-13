@@ -1,0 +1,10 @@
+[package]
+name = "lua2tape"
+description = "Translates Psych Engine Lua scripts into Mixtape (.tape) classes, when a Psych mod is converted into an RM Engine mod."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mixtape = { path = "../mixtape" }

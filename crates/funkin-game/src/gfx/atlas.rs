@@ -70,6 +70,30 @@ impl Atlas {
         Self { texture, frames: vec![frame] }
     }
 
+    /// `loadGraphic(image, true, fw, fh)`: the image cut into `fw`x`fh` frames,
+    /// left to right then top to bottom, named by index (`animation.add` picks
+    /// them by number).
+    pub fn grid(texture: TexId, w: f32, h: f32, fw: f32, fh: f32) -> Self {
+        let (cols, rows) = ((w / fw).floor().max(1.0) as usize, (h / fh).floor().max(1.0) as usize);
+        let frames = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (r, c)))
+            .enumerate()
+            .map(|(i, (r, c))| Frame {
+                name: i.to_string(),
+                x: c as f32 * fw,
+                y: r as f32 * fh,
+                w: fw,
+                h: fh,
+                frame_x: 0.0,
+                frame_y: 0.0,
+                frame_w: fw,
+                frame_h: fh,
+                rotated: false,
+            })
+            .collect();
+        Self { texture, frames }
+    }
+
     /// Frames whose name starts with `prefix`, in order (Flixel's `addByPrefix`,
     /// which sorts by the number after the prefix: packer names aren't zero-padded).
     pub fn prefix(&self, prefix: &str) -> Anim {

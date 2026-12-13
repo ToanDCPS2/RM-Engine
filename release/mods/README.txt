@@ -1,8 +1,15 @@
-Rusted Mic - mods folder
+RM Engine - mods folder
 ========================
 
-Put Friday Night Funkin' mods here. Rusted Mic loads V-Slice (Polymod) mods:
-the kind made for the official game, version 0.5 and later.
+Put Friday Night Funkin' mods here. RM Engine plays RM Engine mods, and
+converts the other kinds into RM Engine mods:
+
+  - V-Slice (Polymod) mods, the kind made for the official game (version 0.5
+    and later). Converting translates their scripts (.hxc) into RM Engine's
+    own scripting language, Mixtape (.tape).
+  - Psych Engine mods (songs, characters, stages, weeks, menu art, and their
+    Lua and HScript scripts translated to Mixtape). Mod support is still in
+    active development, so some mods may not work right yet.
 
 Installing a mod
 ----------------
@@ -21,7 +28,11 @@ Installing a mod
 
    Not mods/My Cool Mod/My Cool Mod/_polymod_meta.json (one level too deep),
    and not the zip file itself.
-4. Start the game. New mods are turned on when they are first found.
+4. Start the game. A V-Slice or Psych Engine mod has to be converted before
+   it plays: in the launcher click Convert on its row (or Convert all), or
+   select it in the mods menu and press C. That makes a new folder next to
+   it, "<Mod> (RM Engine)". The original is kept; delete it once you're happy
+   with the new one. New RM Engine mods are turned on when first found.
 
 Turning mods on and off, and load order
 ---------------------------------------
@@ -48,21 +59,43 @@ in mods.json in the game's data folder.
 What works
 ----------
 Mods' songs, charts, characters, stages, note styles, images, sounds and
-scripts (.hxc). Scripts run unchanged through Rusted Mic's own interpreter.
+scripts. Scripts run as Mixtape (.tape); a V-Slice mod's .hxc scripts are
+translated when it's converted. A script that doesn't translate is listed in
+the new mod's conversion-report.txt (it stays a .hxc and doesn't run).
 
-Rusted Mic is a young port: when a mod uses an engine feature that isn't
-there yet, that one thing does nothing and the rest of the mod carries on.
+RM Engine is a young custom engine: when a mod uses a V-Slice feature that
+isn't there yet, that one thing does nothing and the rest of the mod carries on.
 To see what was missed, run the game from a terminal with the environment
 variable RUST_LOG=warn and read the warnings.
+
+Making a character
+------------------
+The game has a character editor. On the main menu press ` (the key left of 1)
+to open the debug menu, then pick CHARACTER EDITOR.
+
+  - Start a new character, open one from the game or a mod, or import a
+    Psych Engine character (.json): its sprite sheet is copied over.
+  - Pick the sprite sheet with Browse. Each animation gets a prefix from the
+    sheet (the Pick button lists them), optional frame indices, a speed and
+    an offset. Drag the character, or use the arrow keys, to set offsets; the
+    faded idle pose behind it helps line poses up.
+  - The blue cross is where the camera looks. Drag it to move it.
+  - The box under the preview lists anything that would stop the character
+    working, in plain words.
+  - Save writes data/characters/<id>.json into a mod (or makes a new mod for
+    you). "Test in a song" plays it in a song right away; pause and pick
+    "Return to Character Editor" to come back.
+  - F1 lists every shortcut. Ctrl+Z / Ctrl+Y undo and redo. Your work is
+    autosaved, and offered back if the game closes before you save.
 
 What doesn't
 ------------
   - Psych Engine mods (they have a pack.json instead of _polymod_meta.json)
-    can't run as they are. Convert one instead: in the mods menu, select it
-    and press C. That makes a new V-Slice mod next to it, "<Mod> (V-Slice)",
-    with its songs, characters, stages, story weeks and menu art. Scripts,
-    custom events and custom note types aren't converted; the new mod's
-    conversion-report.txt lists what was left out.
+    can't run as they are. Convert one instead (see "Installing a mod").
+    That makes a new RM Engine mod next to it, "<Mod> (RM Engine)",
+    with its songs, characters, stages, story weeks and menu art, and its
+    Lua and HScript scripts translated to Mixtape. Many Psych functions
+    aren't supported yet; the new mod's conversion-report.txt lists them.
   - Mods that need a newer or older game than V-Slice may misbehave.
   - Mods that replace the game's code (.hx source mods compiled into a
     custom Funkin.exe) can't work; only scripted mods can.

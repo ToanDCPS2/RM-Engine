@@ -30,12 +30,24 @@ impl NoteDirection {
 }
 
 /// Behaviour overrides that note kinds (scripted in the original) can set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoteKindFlags {
     /// Whether hitting/missing this note affects score, health and tallies.
     pub scoreable: bool,
     /// Low-priority notes are only targeted if no normal note is in range.
     pub low_priority: bool,
+    /// Psych Engine's `ignoreNote`: botplay leaves it and letting it pass
+    /// costs nothing.
+    pub ignore: bool,
+    /// Psych's `hitCausesMiss`: hitting it counts as a miss.
+    pub hit_causes_miss: bool,
+    /// Psych's `missHealth`: health lost missing it (or hitting it, with
+    /// `hit_causes_miss`), instead of the usual penalty.
+    pub miss_health: Option<f64>,
+    /// Psych's `noAnimation` / `noMissAnimation`: the characters don't sing
+    /// (or miss) for it.
+    pub no_animation: bool,
+    pub no_miss_animation: bool,
 }
 
 impl Default for NoteKindFlags {
@@ -43,6 +55,11 @@ impl Default for NoteKindFlags {
         Self {
             scoreable: true,
             low_priority: false,
+            ignore: false,
+            hit_causes_miss: false,
+            miss_health: None,
+            no_animation: false,
+            no_miss_animation: false,
         }
     }
 }

@@ -7,7 +7,9 @@
 //! 2. [`validate`]: checks that a folder really looks like an official
 //!    distribution (executable, `assets/` layout, parsable song data, audio).
 //! 3. [`import`]: copies the `assets/` tree into this port's private data
-//!    directory (`%LOCALAPPDATA%\Rusted Mic\assets`), or records a reference to it.
+//!    directory (`%LOCALAPPDATA%\RM Engine\assets`), or records a reference to it.
+//!    Or [`download`] fetches the files from The Funkin' Crew's public
+//!    repository, after the player agrees to their licence.
 //! 4. [`marker`]: writes `install.json` so later launches skip setup, and
 //!    re-checks it on every boot.
 //!
@@ -16,14 +18,17 @@
 
 pub mod credits;
 pub mod detect;
+pub mod download;
 pub mod embedded;
 pub mod fonts;
+pub mod gamebanana;
 pub mod import;
 pub mod marker;
 pub mod paths;
 pub mod validate;
 
 pub use detect::scan_common_locations;
+pub use download::{download_assets, fetch_license, DownloadError, DownloadProgress};
 pub use import::{import_installation, ImportMode, ImportProgress};
 pub use marker::{load_marker, resolve_asset_root, AssetStatus, InstallMarker};
 pub use validate::{validate_installation, Installation, ValidationError};

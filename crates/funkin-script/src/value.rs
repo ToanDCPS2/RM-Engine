@@ -1,13 +1,14 @@
-//! Runtime values. Haxe is dynamically typed under HScript, so everything is
-//! one enum; engine objects are opaque [`HostRef`] handles the [`Host`](crate::Host) resolves.
+//! The engine's script values: the Haxe-shaped data (arrays, maps,
+//! anonymous objects) scripts and the engine hand each other, script objects
+//! and classes, and engine objects as opaque [`HostRef`] handles the
+//! [`Host`](crate::Host) resolves.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::FuncDef;
-use crate::interp::{Env, Instance, Interp, ScriptClass};
+use crate::interp::{Instance, Interp, Method, ScriptClass};
 use crate::Host;
 
 /// An engine object: `kind` says what it is (the host's own numbering), `id` which one.
@@ -19,13 +20,31 @@ pub struct HostRef {
 
 pub type NativeFn = dyn Fn(&mut Interp, &mut dyn Host, Option<&Value>, Vec<Value>) -> Result<Value, String>;
 
-/// A script function with what it closes over.
-pub struct Closure {
-    pub def: Rc<FuncDef>,
-    pub env: Rc<Env>,
-    pub this: Option<Rc<Instance>>,
-    /// The class whose method this is (for `super` and statics).
-    pub class: Option<Rc<ScriptClass>>,
+/// A script function.
+pub enum Func {
+    /// A script class's method, bound to its object (`None` for a static one).
+    Method { method: Method, this: Option<Rc<Instance>> },
+    /// A Mixtape function value (a lambda, a function a script passed on).
+    Tape(mixtape::Value),
+}
+
+impl Func {
+    /// The same function (a signal's `remove`).
+    pub fn same(&self, other: &Func) -> bool {
+        match (self, other) {
+            (Func::Method { method: a, this: x }, Func::Method { method: b, this: y }) => {
+                a == b
+                    && match (x, y) {
+                        (Some(p), Some(q)) => Rc::ptr_eq(p, q),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (Func::Tape(mixtape::Value::Func(a)), Func::Tape(mixtape::Value::Func(b))) => Rc::ptr_eq(a, b),
+            (Func::Tape(mixtape::Value::Native(a)), Func::Tape(mixtape::Value::Native(b))) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 pub type Shared<T> = Rc<RefCell<T>>;
@@ -43,7 +62,7 @@ pub enum Value {
     Map(Shared<MapData>),
     /// An anonymous structure `{a: 1}`.
     Object(Shared<Vec<(Rc<str>, Value)>>),
-    Func(Rc<Closure>),
+    Func(Rc<Func>),
     Native(Rc<NativeFn>),
     Instance(Rc<Instance>),
     /// A script class, for statics and `new`.
@@ -211,6 +230,15 @@ impl Value {
         }
     }
 
+    /// The same function or object (signal `remove`).
+    pub fn same_function(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y) || x.same(y),
+            (Value::Native(x), Value::Native(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        }
+    }
+
     /// Haxe `==`: numbers by value, strings by content, everything else by reference.
     pub fn equals(&self, other: &Value) -> bool {
         match (self, other) {
@@ -275,10 +303,10 @@ impl fmt::Display for Value {
                 }
                 write!(f, " }}")
             }
-            Value::Func(c) => write!(f, "<function {}>", c.def.name),
+            Value::Func(_) => write!(f, "<function>"),
             Value::Native(_) => write!(f, "<function>"),
-            Value::Instance(i) => write!(f, "{}", i.class.decl.name),
-            Value::Class(c) => write!(f, "{}", c.decl.name),
+            Value::Instance(i) => write!(f, "{}", i.class.name),
+            Value::Class(c) => write!(f, "{}", c.name),
             Value::Enum(_, n) => write!(f, "{n}"),
             Value::Host(h) => write!(f, "<host {}:{}>", h.kind, h.id),
         }

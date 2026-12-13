@@ -16,7 +16,8 @@ fn be32(d: &[u8], o: usize) -> Option<u32> {
 
 /// If a TrueType font starts at `o`, its length and family name.
 fn sfnt_at(data: &[u8], o: usize) -> Option<(usize, String)> {
-    if be32(data, o)? != 0x0001_0000 {
+    // TrueType outlines, or CFF ones (`OTTO`, .otf files).
+    if !matches!(be32(data, o)?, 0x0001_0000 | 0x4F54_544F) {
         return None;
     }
     let n = be16(data, o + 4)? as usize;
@@ -74,6 +75,12 @@ pub fn font_file_name(family: &str) -> String {
         s = s.replace("__", "_");
     }
     format!("{}.ttf", s.trim_matches('_'))
+}
+
+/// The pack file name (see [`font_file_name`]) for a font file's bytes, the
+/// same name its copy embedded in the official executable gets.
+pub fn font_file_name_of(data: &[u8]) -> Option<String> {
+    sfnt_at(data, 0).map(|(_, family)| font_file_name(&family))
 }
 
 /// Every embedded TrueType font in `data`, as (file name, bytes).

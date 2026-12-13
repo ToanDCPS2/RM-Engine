@@ -58,6 +58,16 @@ fn fallback() -> CreditsData {
     }
 }
 
+/// RM Engine's own credits, first in the scroll: the engines whose code it uses.
+fn engine_credits() -> Role {
+    let lines = [
+        "Psych Engine by Shadow Mario and contributors: the Psych Engine HUD, the dialogue box and the Lua functions converted Psych mods use",
+        "Forever Engine by Yoshubs (crowplexus) and contributors: the Forever Engine HUD",
+        "Leather Engine by Leather128 and contributors: the Leather Engine HUD",
+    ];
+    Role { header: Some("RM Engine uses code from".into()), body: lines.into_iter().map(|l| Member { line: l.into() }).collect(), append_backers: false }
+}
+
 /// One text field: its wrapped lines, top y within the scroll, and size.
 struct Line {
     lines: Vec<String>,
@@ -160,6 +170,8 @@ impl Credits {
         let data = crate::scripting::scripted_credits()
             .and_then(|j| serde_json::from_value::<CreditsData>(j).map_err(|e| log::warn!("scripted credits: {e}")).ok())
             .unwrap_or_else(|| serde_json::from_value(credits_json(assets)).unwrap_or_else(|_| fallback()));
+        let mut data = data;
+        data.entries.insert(0, engine_credits());
         let regular = system_font(false);
         let bold = system_font(true);
 

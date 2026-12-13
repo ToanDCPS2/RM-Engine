@@ -1,8 +1,8 @@
 //! Freeplay's backing card (`FreeplayState.backingCard`): the character's
-//! `BackingCard` script (`assets/scripts/players/backcards/*.hxc`, or a mod's)
-//! run by the interpreter, its sprites kept in a world of their own and drawn
-//! behind the DJ. The compiled `BackingCard` class it extends is in
-//! `backing_card.hxc`.
+//! `BackingCard` script (`assets/scripts/players/backcards/*.tape`, or a mod's)
+//! run by the script runtime, its sprites kept in a world of their own and
+//! drawn behind the DJ. The `BackingCard` class it extends is in
+//! `backing_card.tape`.
 
 use funkin_script::Value;
 

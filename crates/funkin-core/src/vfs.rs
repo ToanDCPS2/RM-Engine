@@ -82,7 +82,7 @@ impl Pack {
         let mut head = [0u8; HEADER_LEN as usize];
         file.read_exact(&mut head)?;
         if &head[..8] != MAGIC {
-            return Err(bad("not a Rusted Mic asset pack"));
+            return Err(bad("not a RM Engine asset pack"));
         }
         let index_offset = u64::from_le_bytes(head[8..16].try_into().unwrap());
         let index_len = u64::from_le_bytes(head[16..24].try_into().unwrap());

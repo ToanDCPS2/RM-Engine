@@ -445,6 +445,8 @@ pub struct ChartEditor {
     // Art
     pub(crate) bg: Option<TexId>,
     pub(crate) event_icons: HashMap<String, Option<Atlas>>,
+    /// Event kinds from converted Psych mods (drawn with Psych's event icon when they have none).
+    pub(crate) psych_event_kinds: std::collections::HashSet<String>,
     /// Player, opponent.
     pub(crate) icons: [Option<HealthIcon>; 2],
     icon_chars: [String; 2],
@@ -667,13 +669,21 @@ impl ChartEditor {
             sfx,
             bg,
             event_icons: HashMap::new(),
+            psych_event_kinds: Default::default(),
             icons: [None, None],
             icon_chars: [String::new(), String::new()],
             pixel_icons: HashMap::new(),
             pixel_icon_wanted: vec![],
             ui_font: ui::load_ui_font(assets).map(std::rc::Rc::new),
             schemas,
-            note_kinds: info.note_kinds,
+            note_kinds: {
+                // The engine's own kinds, then the scripts'.
+                let mut k = info.note_kinds;
+                if !k.iter().any(|(id, _, _)| id == crate::play::HURT_NOTE) {
+                    k.insert(0, (crate::play::HURT_NOTE.into(), "Hurt Note (avoid)".into(), serde_json::Value::Null));
+                }
+                k
+            },
             song_list,
             stages: named_entries(assets, "stages", "name", |_| true),
             characters: named_entries(assets, "characters", "name", |_| true),

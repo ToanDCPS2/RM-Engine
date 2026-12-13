@@ -1,24 +1,30 @@
-# Rusted Mic
+# RM Engine
 
-An unofficial Rust port of [Friday Night Funkin'](https://github.com/FunkinCrew/Funkin)
-by The Funkin' Crew, translated from the game's open-source Haxe code (Apache-2.0).
+**RM Engine** is an unofficial custom engine for [Friday Night Funkin'](https://github.com/FunkinCrew/Funkin),
+written in Rust. Its core is built from The Funkin' Crew's open-source Haxe code
+(Apache-2.0), so it plays V-Slice's songs, charts and mods. On top of that it has
+features of its own and its own scripting language, **Mixtape** (`.tape`, see
+[crates/mixtape](crates/mixtape/README.md)). (It was called Rusted Mic until 0.4.0.)
 It is a native program for Windows and Linux (wgpu + cpal) that plays the real game's songs and
 charts with the original judgement, scoring, menus and options.
 
-> **You need your own copy of Friday Night Funkin'.** This repository and its
+> **RM Engine doesn't include the game's files.** This repository and its
 > releases contain **no game assets**: no art, music, sounds, charts, fonts or
-> videos. On first launch Rusted Mic asks for the folder of your installation
-> (itch.io or a self-built copy, version 0.8.x) and packs its `assets`
-> folder into `assets.pak` next to the executable. Without it the game will not
-> start. Get the game on
-> [itch.io](https://ninja-muffin24.itch.io/funkin), or build it from the
-> [official source](https://github.com/FunkinCrew/Funkin).
+> videos. They belong to The Funkin' Crew, and their licence lets nobody else
+> distribute them. On first launch RM Engine offers to download them for you,
+> straight from The Funkin' Crew's own public repository
+> ([FunkinCrew/Funkin.assets](https://github.com/FunkinCrew/Funkin.assets),
+> the 0.8.6 release, about 800 MB), once you've read and agreed to their
+> licence, together with Psych Engine's dialogue box files from
+> [ShadowMario/FNF-PsychEngine](https://github.com/ShadowMario/FNF-PsychEngine).
+> The files are packed into `assets.pak` next to the executable. Please support the original game on
+> [itch.io](https://ninja-muffin24.itch.io/funkin).
 
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.4.0, a pre-release. See *What's new in 0.4.0* below.
-- **Status:** early and incomplete. See *How much is ported* and *Known issues*.
+- **Version:** 0.5.0, a pre-release. See *What's new in 0.5.0* below.
+- **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
 
@@ -28,21 +34,33 @@ charts with the original judgement, scoring, menus and options.
   [Funkin' repository](https://github.com/FunkinCrew/Funkin/graphs/contributors).
   The game logic here is a translation of their code. All credit for the game's
   design belongs to them.
-- Ported from upstream commit `94ee0f2a9386d80e445be39ee2ed4b4a630cfbac`
+- **Psych Engine** by [Shadow Mario](https://github.com/ShadowMario/FNF-PsychEngine)
+  and its contributors: the Psych Engine HUD, the dialogue box and the Lua
+  and HScript API converted Psych mods use are based on its code (Apache 2.0).
+- **Forever Engine** by [Yoshubs (crowplexus)](https://github.com/CrowPlexus/Forever-Engine-Legacy)
+  and its contributors: the Forever Engine HUD is based on its code.
+- **Leather Engine** by [Leather128](https://github.com/Leather128/LeatherEngine)
+  and its contributors: the Leather Engine HUD is based on its code.
+- **GameBanana** ([gamebanana.com](https://gamebanana.com)) hosts the mods
+  the launcher's mod browser lists, through its public API. Each mod belongs
+  to its own authors, credited on its page.
+- Built from upstream commit `94ee0f2a9386d80e445be39ee2ed4b4a630cfbac`
   (the 0.8.7 source). It is tested against the 0.8.6 release's assets.
-- Rusted Mic is not affiliated with or endorsed by The Funkin' Crew Inc.
+- RM Engine is not affiliated with or endorsed by The Funkin' Crew Inc.
   Please support the original game.
 
-## How much is ported
+## V-Slice compatibility
 
 Roughly **85% of the game** is translated, judged by feature rather than line
-count. The original has about 122,000 lines of Haxe; this port is about 65,000
+count. The original has about 122,000 lines of Haxe; RM Engine is about 65,000
 lines of Rust (about 12,000 of them the chart editor). Everything the player
 sees is ported except a few corners listed in the table. The chart editor is
 ported too; the original's other editors (animation, stage, character offsets
 and the rest), mobile code and the Newgrounds integration are not, and count
-as 0%. The game's own `.hxc` scripts, and V-Slice mods' scripts, are not
-ported: they run unchanged through the built-in interpreter (see *Mods*).
+as 0%. The game's own `.hxc` scripts aren't ported by hand: setup translates
+them into Mixtape on your PC. All scripts run as Mixtape: V-Slice mods are
+converted into RM Engine mods first, which translates their scripts the same
+way (see *Mods*).
 
 | Area | Ported | Notes |
 |---|---|---|
@@ -50,7 +68,7 @@ ported: they run unchanged through the built-in interpreter (see *Mods*).
 | Judgement, scoring, health, combo, ranks | 100% | PBOT1 curve and hit windows, hold bonuses and drop penalties |
 | Notes, holds, strumlines, note styles (incl. pixel) | 100% | Note splashes and hold covers from the note style; bad and shit hits stay on screen half see-through and desaturated; the arrows fade in at the start, and a restart sends the notes away and back in |
 | HUD: health bar, icons, score, popups, countdown | 100% | The score text spaced like the original's bitmap font; note-style offsets on ratings, combo numbers and countdown sprites; `onCountdownStep` / `onCountdownEnd` (cancellable); icon `bopEvery` / `bopAngle` tilt, tall icons, and the 9 key's old Boyfriend icon |
-| Stages and characters | 100% | Drawn and animated, including Animate atlases. Stage and character scripts run through the `.hxc` interpreter (script-fetched characters, sprite groups and `recycle`, skewed sprites, backdrops, trails, flickers, `FlxText` and lip-sync sprites inside atlases included), with `onGameOver`, internal charts such as Stress's `picospeaker`, and the suffixes the player's script picks for the game over and pause music |
+| Stages and characters | 100% | Drawn and animated, including Animate atlases. Stage and character scripts run as Mixtape (script-fetched characters, sprite groups and `recycle`, skewed sprites, backdrops, trails, flickers, `FlxText` and lip-sync sprites inside atlases included), with `onGameOver`, internal charts such as Stress's `picospeaker`, and the suffixes the player's script picks for the game over and pause music |
 | Song events (camera focus, zoom, bops, animations) | 100% | All the base game's events (`FocusCamera`, `ZoomCamera`, `SetCameraBop`, `PlayAnimation`, `ScrollSpeed`, `SetHealthIcon`, `SetTargetBopSpeed`), with the original's rules: scripts see `onSongEvent` first and can cancel it, a scripted event of the same id replaces the built-in one and hears every script event, events over a second late are dropped unless they set `processOldEvents`, an unknown ease does nothing, and a forced `PlayAnimation` brings a muted Boyfriend's voice back for that animation |
 | Pause menu | ~90% | Resume, restart, change difficulty, practice mode, offset hotkeys; the cutscene, dialogue and chart-editor playtest pause menus |
 | Options (preferences, controls, lag adjustment, clear save) | 100% | Plus Middlescroll, Hide Opponent Notes, Ghost Tapping, and the Psych Engine, Leather Engine and Forever Engine HUDs (all off by default; only one HUD at a time), and Note Splashes and Antialiasing toggles (on by default). Gamepads work everywhere, with the original's default buttons, and Controls gets the Keyboard / Gamepad bar when one is connected |
@@ -60,11 +78,11 @@ ported: they run unchanged through the built-in interpreter (see *Mods*).
 | Transitions (fade, sticker transition) | 100% | flixel's `TransitionFade` wipe (out and in, the region's size and direction) on every state switch that has one, with the original's skips (freeplay, pause, game over, stickers); camera fades into songs and the attract video; the sticker transition; the rank-up fade; `CharacterUnlockState` after a week that unlocks a character |
 | Game over screen | 100% | `GameOverSubState` with the player's script doing its part: death animations (Pico's can explosion in 2hot and the 1-in-4096 fakeout included), Nene's knife toss, camera, music and quotes from `getDeathQuote`, `startDeathMusic` / `playDeathQuote` / `mustNotExit`, the pre-transition delay, retry |
 | Results screen | ~80% | The full results screen: score, tallies and clear percentage counting up, the rank and its music, and the player character's rank animations (scripted ones included); new highscores are saved |
-| Credits | 100% | The base game builds its credits into `Funkin.exe`; setup recovers them from your own copy into `data/credits.json`. Consolas on Windows, Courier New (or the system's monospace font) on Linux |
-| Mods (V-Slice / Polymod) | ~70% | Mods in the `mods` folder are layered over the assets in a load order you set in the launcher or the mods menu, with Polymod's JSON patches, and their `.hxc` scripts run through the interpreter. Many engine APIs are bound (tested with Indie Cross, Super Shaggy's Mix-Up, !Shaggy with the multikey addon, QT Rewired and Sonic Jam); mods that call ones that aren't yet log a warning for that call and carry on. Psych Engine mods can be converted (see *Mods*) |
-| Chart editor | ~95% | V-Slice's chart editor with its menus, toolboxes and dialogs, playback, playtesting, `.fnfc` / JSON saving and the Legacy, osu!mania and StepMania importers. Opened from the debug menu or with 7 in a song. The other editors aren't ported |
+| Credits | 100% | The base game builds its credits into `Funkin.exe`; setup recovers them from your own copy into `data/credits.json` (a download gets the same file from the repository). Consolas on Windows, Courier New (or the system's monospace font) on Linux |
+| Mods (V-Slice / Polymod) | ~70% | Mods in the `mods` folder are layered over the assets in a load order you set in the launcher or the mods menu, with Polymod's JSON patches. V-Slice mods are converted into RM Engine mods first (their `.hxc` scripts translated to Mixtape), in the launcher or the mods menu. Many engine APIs are bound (tested with Indie Cross, Super Shaggy's Mix-Up, !Shaggy with the multikey addon, QT Rewired and Sonic Jam); mods that call ones that aren't yet log a warning for that call and carry on. Psych Engine mods can be converted (see *Mods*) |
+| Chart editor | ~95% | V-Slice's chart editor with its menus, toolboxes and dialogs, playback, playtesting, `.fnfc` / JSON saving and the Legacy, osu!mania and StepMania importers. Opened from the debug menu or with 7 in a song. A friendlier **character editor** of our own (debug menu) makes and edits V-Slice character JSON; see below. The other editors aren't ported |
 | Story mode | 100% | The story menu, and each week played through in order with its cutscenes. Difficulties are the ones every song of the week has; Home / End jump to the first / last week and the mouse wheel scrolls; props hold their first frame until the beat; a week without props keeps the last ones. Each song keeps its own score as well as the week's; the next song picks the variation with the week's difficulty and starts with the camera where the last one left it; Eggnog ends with the lights going out. Botplay and practice runs don't save a week score |
-| Dialogue, cutscenes, videos | 100% | Dialogue (with its own pause menu: Skip / Restart Dialogue), scripted in-engine cutscenes (Spaghetti's intro included, skippable with the cutscene key) and every base-game video (H.264, HEVC and VP9, in MP4 or MKV) play. Spaghetti's audio, which the base game keeps inside `Funkin.exe`, is extracted from your own copy on first launch |
+| Dialogue, cutscenes, videos | 100% | Dialogue (with its own pause menu: Skip / Restart Dialogue), scripted in-engine cutscenes (skippable with the cutscene key) and every base-game video (H.264, HEVC and VP9, in MP4 or MKV) play. Spaghetti is cut from RM Engine |
 | Script shaders | ~70% | The game's GLSL (and mods') is translated at runtime: `FlxRuntimeShader` and script classes extending it, `AdjustColorShader`, `DropShadowShader`, `RuntimeRainShader`, `SserafimShader`, `GaussianBlurShader`, `WiggleEffectRuntime`, `OverlayBlend`, `TextureSwap`, on sprites (`sprite.shader`) and as filters on camGame, camHUD and the whole game (`camera.filters`, `FlxG.game.setFilters`). `BlurFilter` is inert |
 | Sound tray, debug display, screenshots, Discord presence | ~80% | |
 
@@ -76,12 +94,15 @@ ported: they run unchanged through the built-in interpreter (see *Mods*).
   effects and mod features don't happen (each logs a warning). Starting a
   song part-way in (`--start`) can confuse scripts that expect to have seen
   the beginning; play from the start when testing cutscenes.
-- **Psych Engine mods** run only after conversion, and only their songs,
-  characters, stages, weeks and menu art carry over. Their Lua and HScript
-  scripts, custom events and note types (Hurt Notes included) are left out,
-  so mods that lean on scripts play plainly or look wrong. Characters and
-  props are placed by converting Psych's positions; some may sit a little
-  off.
+- **Mod support is still in active development** (the mods menu says so
+  too). Psych Engine mods run only after conversion. Their Lua and HScript
+  scripts are translated to Mixtape and run, but many Psych functions and
+  Haxe classes aren't bound yet, so mods that lean on scripts can play
+  plainly, place things wrongly or miss effects (each missing call logs a
+  warning). Known gaps: split-screen cameras (`FlxG.cameras.add` of a camera
+  that redraws the stage, as VS Tabi's Genocide does), `FlxVideo`, and
+  shader filters on script-made cameras. Characters and props are placed by
+  converting Psych's positions; some may sit a little off.
 - **Sonic Jam:** the ending credits' text doesn't show, and the intro screen
   and its main-menu pieces aren't done.
 - **Recently added and only lightly tested:** the chart editor's file
@@ -91,6 +112,142 @@ ported: they run unchanged through the built-in interpreter (see *Mods*).
   physical controller).
 - Discord Rich Presence needs your own Discord application id (see below).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## What's new in 0.5.0
+
+A pre-release. Everything below is new since 0.4.0. The biggest changes are
+**Psych Engine scripts running** (Lua and HScript, translated to Mixtape), a
+**GameBanana mod browser** in the launcher, a **stage editor**, the
+**Mixtape** scripting language replacing HScript everywhere, one-download
+setup, and the Note Highway and Drum Mode play styles.
+
+### Fixes
+
+- **Crash on startup on some Windows PCs**
+  ([issue #1](https://github.com/ToanDCPS2/Rusted-Mic/issues/1)): when a
+  `dxcompiler.dll` was on the PATH without its `dxil.dll`, Direct3D 12 lost
+  the device and the game closed at once. RM Engine now compiles its shaders
+  with FXC, which ships with Windows (`WGPU_DX12_COMPILER` overrides), and if
+  Direct3D 12 still can't open a device it falls back to the other backends.
+
+### Psych Engine scripts
+
+- Converted Psych mods keep their scripts. Each **Lua** script is translated
+  to Mixtape (`scripts/psych/…`) and runs over `PsychLua`, the engine's
+  implementation of Psych's Lua API (0.6, 0.7 and 1.0 forms): sprites, text,
+  tweens, timers, cameras, properties and classes, characters, notes and
+  strumlines, events, sounds, shaders, custom substates and more.
+- **HScript** `.hx` scripts are translated too, with stand-ins for Psych's
+  Haxe classes (`FlxAnimate` Animate atlases included).
+- Lua's **`runHaxeCode`** works: the code is translated the first time it
+  runs and kept for later calls, with `varsToBring`, `runHaxeFunction`, and
+  Lua functions made in HScript (`createGlobalCallback`, `createCallback`).
+- Custom events and note types handled by scripts run, the mod's
+  `data/settings.json` options appear on the options screen's MODS page,
+  and Psych's dialogue boxes play.
+- `conversion-report.txt` lists, per script, the functions it uses that
+  RM Engine doesn't have yet.
+
+### GameBanana mod browser
+
+- A **Mod browser** tab in the launcher lists GameBanana's Psych Engine and
+  V-Slice mod sections, searchable, with a details pop-up (screenshots,
+  description, credits, files and an "Open on GameBanana" button).
+- **Install** downloads the mod, unpacks it safely (programs are left out;
+  nothing from a download is run), finds the mod folders, converts them into
+  RM Engine mods and moves them into the mods folder.
+
+### Editors
+
+- A **stage editor** (debug menu → STAGE EDITOR): open any stage, then
+  select, drag, add colour boxes and images, change layers, delete and
+  undo, preview the characters' places "as in game", and save the stage JSON
+  into a mod. Stage JSON round-trips, keeping keys it doesn't know.
+
+### Mods
+
+- **Mod options:** options a V-Slice mod adds to the options screen
+  (`createPrefItemCheckbox` / `Number` / `Percentage` / `Enum`) appear in
+  that mod's own category under MODS.
+- The mods menu shows a line saying mod support is still in active
+  development.
+
+
+### Setup, scripting and play styles
+
+- **One download to play.** First-run setup can download the game's files
+  itself: it shows The Funkin' Crew's licence, and once you agree it fetches
+  the 0.8.6 release's files from their public GitHub repository (about
+  800 MB; checked against the repository's checksums, eight at a time) and
+  packs them. Closing it halfway is fine: the next start picks up where it
+  stopped. Psych Engine's dialogue box files come with it, from its
+  repository. (Setup no longer offers to use a copy of the game you already
+  have.) From the command line: `RMEngine setup --download`.
+- **The game's scripts become Mixtape.** When setup packs the game's files
+  (downloaded or from your copy), it translates each of the game's own
+  `.hxc` scripts into a Mixtape `.tape` script and stores that in its place,
+  at the same path, so the game loads it from where it loaded the original.
+  The translation happens on your PC, from your files. The `.tape` files are
+  plain text in the pack and run on Mixtape's own machine, joined to the
+  engine API. A mod's `.tape` with the same name replaces the game's script.
+  (A pack made before this keeps the game's `.hxc` scripts; they're
+  translated when they load, and running setup again stores the translations.)
+  There is no HScript interpreter any more: nothing runs `.hxc` directly.
+- **Spaghetti is cut.** The LE SSERAFIM week isn't part of RM Engine: it's
+  hidden from story mode and freeplay, won't load, and setup doesn't pack its
+  files.
+
+- **Note Highway** (Options → Preferences, and the launcher; off by
+  default): notes come toward you down tilted 3D highways, like a
+  guitar-game fretboard, drawn with the game's own note art. Notes and
+  receptors stay upright and shrink toward a vanishing point; hold trails lie
+  flat on the board and taper with it; far notes fade in near the horizon.
+  Each board has rails, lane dividers and lines on every beat (brighter on
+  each measure) that scroll with the notes; Strumline Background makes it
+  more solid. Without Middlescroll the opponent and Boyfriend each get a
+  board, side by side; with Middlescroll there's one board in the middle and
+  the opponent's lanes stay at the sides as usual. It always plays in
+  downscroll. Judgement is unchanged, since it works on song time, not
+  screen position. Like the engine HUDs, it turns itself off for a song
+  whose scripts move the strumlines, and for charts that aren't 4-key.
+- **Angled Highway Notes** (a second option, available with Note Highway):
+  the receptors and arrows lie tilted back on the highway with the board,
+  their textures following the tilt, instead of facing you. Far-off arrows
+  keep most of their height so they stay readable. Splashes and hold covers
+  still stand up off the board.
+
+- **Drum Mode** (Options → Preferences, and the launcher; off by default;
+  can't be on with the Note Highway): taiko-style play on any 4-key chart,
+  with the game's own art. Your notes scroll right to left along one lane
+  near the top of the screen (the bottom in downscroll) into a hit target at
+  the left. Down and Up are the drum's centre and hit the **red** notes;
+  Left and Right are its rim and hit the **blue** ones, so either hand can
+  take a note. The notes are the note style's red and blue arrows turned to
+  point at the target. Notes from the chart's Up and Right lanes (the right
+  hand's keys) wear a **white ring**, so you can still tell all four apart,
+  though either key of a colour hits either kind. A Down + Up (or Left +
+  Right) chord becomes one unringed **big note** that a single hit clears. Short holds become **drumrolls**:
+  drum as fast as you like with any key while one runs, each hit worth 100
+  points, with nothing lost for stopping. Holds two beats or longer become
+  **balloons**: a gold-ringed note with a balloon tied on behind it, so you
+  can see one coming. It waits at the target while the balloon inflates
+  with each hit, under a counter of the hits left (one and a half per beat, 3 to 30); popping one
+  is worth 1,000 more, and one left unpopped costs nothing. The target
+  flashes red or blue with each hit, splashes play there, and a line marks
+  each measure. Left of the target, a small **drum** of the four keys (rims
+  on top, centres below, one hand each side) lights up with your presses.
+  While the camera bops faster than once a measure the lane glows orange
+  (**go-go time**). The opponent plays along on a thinner, fainter lane of
+  its own beside yours (Hide Opponent Notes hides it). A press with nothing
+  to hit isn't a miss. Judgement, scoring and health are FNF's. It turns
+  itself off for songs whose scripts move the strumlines.
+- **Song end → results:** the end of a song now leads into the results the
+  way V-Slice's `zoomIntoResultsScreen` does: the camera stops bopping and
+  drifts up past Girlfriend (Boyfriend on stages without her, or the
+  opponent when the opponent is Girlfriend), while the HUD fades out and the
+  screen fades to black over 0.6 s. It used to cut straight to the results.
+  Songs in the middle of a week and chart editor playtests still go straight
+  on, as in the original.
 
 ## What's new in 0.4.0
 
@@ -142,6 +299,45 @@ song.
 - A new **Change Character** event (`ChangeCharacter`: a slot and a
   character id) swaps a character mid-song. The Psych converter uses it.
 
+### Character editor
+
+A character editor of our own, in the spirit of Psych Engine's but aimed at
+beginners. Open it from the **debug menu** (`` ` `` on the main menu, then
+CHARACTER EDITOR). It reads and writes V-Slice character JSON
+(`data/characters/<id>.json`).
+
+- **Start screen:** recent characters (newest first), New Character, open
+  any character from the game or a mod (with a search box), or import a
+  Psych Engine character JSON (it goes through the Psych converter, and its
+  sprite sheet comes along). Character JSON files can be dropped on the
+  window.
+- **Live preview:** the character on the main stage, in the opponent's,
+  player's or girlfriend's spot. A faded ghost of the idle pose, the camera
+  focus point (drag it to move it), zoom and pan, and a playbar that steps
+  through an animation frame by frame.
+- **Animations:** add, copy, rename, delete and reorder them. The prefix
+  comes from a list read from the sprite sheet (Sparrow XML, packer TXT or
+  an Animate atlas); frame indices, speed, loop, flips and offsets (drag the
+  character, use the arrow keys or type them in). "Add the usual animations
+  that are missing" fills in idle and the four sing poses with a guessed
+  prefix.
+- **Character fields** with a hint on each: name, image (Sparrow,
+  multi-Sparrow, packer or Animate atlas, with a Browse button), scale, flip,
+  antialiasing, position, sing time, dance every, the starting animation,
+  camera offsets, the health icon (with a preview) and the game over
+  fields. Fields the editor doesn't know are kept as they are.
+- **Friendly behaviour:** undo / redo, a prompt before losing unsaved
+  changes, an autosave every 20 seconds with recovery on the next start,
+  plain-language problem messages, keyboard shortcuts with a cheat sheet
+  (F1), and mouse support throughout. Save into a mod (or a new mod it
+  makes for you, sprite sheet included) or into a chosen folder.
+- **Test in a song:** plays a song of your choice with the character in the
+  slot you picked, optionally with botplay. Pausing gives "Return to
+  Character Editor".
+- Opening and saving a base-game character without changes writes the same
+  data back (a test checks every base-game character). The editor plays the
+  chart editor's theme music, and follows its theme music setting.
+
 ### Launcher
 
 - A launcher opens after first-run setup and on every normal start, before
@@ -153,8 +349,8 @@ song.
   descriptions wrap.
 - Buttons to open the mods folder and the data folder, and **Erase saved
   data** (with a confirmation): scores, unlocks and favourites, settings and
-  controls, the mod list and the chart editor's preferences and backups go
-  back to new. The game files and the mods themselves are kept.
+  controls, the mod list and the chart and character editors' preferences
+  and backups go back to new. The game files and the mods themselves are kept.
 - **Skip the launcher next time** turns it off. The in-game Mods menu turns
   it back on. Enter plays, Esc quits. `RUSTED_MIC_NO_LAUNCHER=1` skips it
   for one run.
@@ -302,8 +498,8 @@ original afterwards. The new mod lists what was left out in
 - **Audio:** losing window focus now holds every sound where it is (the pause
   music included) instead of only muting it.
 - **Debug menu** (`` ` `` on the main menu): V-Slice's `DebugMenuSubState`.
-  The chart editor is its only working entry; the other editors aren't
-  ported.
+  The chart editor and the new character editor work; the other editors
+  aren't ported.
 - The Rusted Mic logo's microphone handle is no longer clipped.
 
 ### Scripts and mods
@@ -386,7 +582,7 @@ original afterwards. The new mod lists what was left out in
 
 ## What's new in 0.3.1
 
-Rounds off several areas to 100% (see *How much is ported*).
+Rounds off several areas to 100% (see *V-Slice compatibility*).
 
 - **Gamepads** (gilrs): menus, gameplay and rebinding, with the original's
   default buttons, and a Keyboard / Gamepad bar in Options → Controls.
@@ -498,7 +694,7 @@ A pre-release. Everything below is new since 0.2.0.
 ### Platforms and builds
 - **Linux** builds (x86_64), from the same code: cpal/ALSA audio, winit with
   X11 and Wayland, GTK folder picker for setup.
-- The game's data folder is `~/.local/share/Rusted Mic` on Linux.
+- The game's data folder is `~/.local/share/RM Engine` on Linux.
 - Releases contain an empty `mods` folder with a `README.txt` explaining how
   to install mods.
 
@@ -514,14 +710,15 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RustedMic-0.4.0-windows-x64.zip` (`RustedMic.exe`).
-   - Linux: `RustedMic-0.4.0-linux-x64.tar.gz` (`RustedMic`). It needs ALSA,
+   - Windows: `RMEngine-0.5.0-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.5.0-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).
-2. Run it. The setup screen scans for your Friday Night Funkin' installation, or
-   lets you browse to it. It packs the assets into `assets.pak` (about 800 MB)
-   next to the executable. This happens once.
+2. Run it. The setup screen offers to download the game's files from The
+   Funkin' Crew's public repository (read and agree to their licence first).
+   They go into `assets.pak` (about 800 MB) next to the executable. This
+   happens once.
    The launcher opens next: turn mods on or off, change settings, then press
    Play (or Enter). Tick "Skip the launcher next time" to go straight to the
    game from then on.
@@ -532,7 +729,7 @@ A pre-release. Everything below is new since 0.2.0.
 
 ## Mods
 
-Rusted Mic loads V-Slice (Polymod) mods, the kind made for the official game
+RM Engine loads V-Slice (Polymod) mods, the kind made for the official game
 0.5 and later. Each mod is a folder with a `_polymod_meta.json` inside; put it
 in the `mods` folder next to the executable, so it looks like
 `mods/<Mod Name>/_polymod_meta.json`. Don't put the mod's zip there unpacked
@@ -546,20 +743,31 @@ one level too deep (`mods/<Mod Name>/<Mod Name>/...`).
   JSON patch files (`_merge`) are applied.
 - Leaving the mods menu after changing the mod set or order **restarts the
   game**, so all songs, characters, stages and scripts load with it.
-- Mod scripts (`.hxc`) run through the built-in interpreter, unchanged. When a
-  mod uses an engine feature Rusted Mic doesn't have yet, that call does
-  nothing and a warning goes to the log (run the game from a terminal with
-  `RUST_LOG=warn` to see it); the rest of the mod keeps working.
+- **Only RM Engine mods load.** An RM Engine mod is laid out like a V-Slice
+  (Polymod) mod, but its scripts are Mixtape (`.tape`) and its
+  `_polymod_meta.json` says `"rm_engine"`. The mods menu and the launcher
+  label each mod RM Engine, V-Slice or Psych Engine.
+- **V-Slice mods are converted** into RM Engine mods: the **Convert** button
+  on its row in the launcher (or **Convert all**), or **C** in the mods menu.
+  That makes `<Mod> (RM Engine)` next to the original: every file copied,
+  each `.hxc` script translated to `.tape`, and a `conversion-report.txt`.
+  The original is kept (the mods menu offers to delete it). When a mod uses
+  an engine feature RM Engine doesn't have yet, that call does nothing and a
+  warning goes to the log (run the game from a terminal with `RUST_LOG=warn`
+  to see it); the rest of the mod keeps working.
 - **Psych Engine mods** (a folder with `pack.json`, under `mods/`) can't run
-  as they are, but can be **converted**: select one in the mods menu and
-  press **C**. The converter writes a new V-Slice mod, `<Mod> (V-Slice)`,
+  as they are, but can be **converted** the same way. The converter writes
+  a new RM Engine mod, `<Mod> (RM Engine)`,
   with the songs (charts, audio, events with a base-game equivalent),
   characters, stages (from Psych's stage JSON or the layout of its Lua
-  stage), story weeks, menu art and freeplay pixel icons. It then offers to
-  delete the original. Scripts, custom events and custom note types aren't
-  converted; `conversion-report.txt` in the new mod lists what was left
-  out. Converting again makes a new copy (`<Mod> (V-Slice 2)`) and leaves
+  stage), story weeks, menu art and freeplay pixel icons, and its Lua and
+  HScript scripts translated to Mixtape. It then offers to delete the
+  original. `conversion-report.txt` in the new mod lists what each script
+  uses that RM Engine doesn't have yet. Psych support is still in active
+  development: many script-heavy mods don't look right yet. Converting again makes a new copy (`<Mod> (RM Engine 2)`) and leaves
   the earlier one alone.
+- The launcher's **Mod browser** tab finds mods on GameBanana and installs
+  them (downloaded, unpacked, converted and put in the mods folder).
 - `RUSTED_MIC_MODS=FolderA,FolderB` loads only those folders and ignores the
   menu's settings (`none` loads no mods), and `RUSTED_MIC_MODS_DIR=<path>`
   reads mods from another folder. Meant for testing.
@@ -580,14 +788,21 @@ crates/
     play/          ← PlayState.hx input queue + processNotes, Strumline.hx, GRhythmUtil.hx
     stage.rs       ← data/stage/StageData.hx, data/character/CharacterData.hx
     camera.rs      ← PlayState camera (follow, zoom, bops) + FlxEase
+    chardoc.rs     character JSON as an editable document (lossless round-trip)
     state.rs       ← state flow: Setup → Title → Menus → Play → GameOver/Results
   funkin-assets/   first-boot importer (optional, removable)
     detect.rs      scan Steam libraries (registry + libraryfolders.vdf), itch, Program Files, ...
     validate.rs    check exe, assets/ layout, parsable 2.x song data, audio presence
-    import.rs      pack assets/ (+ the exe's embedded fonts) → assets.pak next to the exe
+    import.rs      pack assets/ (+ the exe's embedded fonts) → assets.pak next to the exe,
+                   the game's .hxc scripts translated to .tape on the way
+    download.rs    or fetch the files from FunkinCrew/Funkin.assets (pinned, checked, resumable) → assets.pak
     marker.rs      finds and mounts assets.pak on boot; install.json for older/reference imports
-  funkin-script/   the .hxc (HScript) interpreter: lexer, parser, evaluator, Haxe built-ins
-  funkin-game/     the `RustedMic` binary (package `rusted-mic`)
+  funkin-script/   the script runtime: object model, values, Haxe built-ins, the engine Host API
+    tape.rs        loads .tape classes and calls their methods on the Mixtape VM
+  mixtape/         the Mixtape language: lexer, parser, bytecode compiler, VM
+  hx2tape/         the .hxc → .tape translator (and HScript reader) run on the game's
+                   scripts at setup and on V-Slice mods when they're converted
+  funkin-game/     the `RMEngine` binary (package `rm-engine`)
     app.rs         winit event loop; Setup → Launcher → Title → Menus → Play → Results / Game Over
     gfx/           wgpu sprite batcher, Sparrow + Adobe Animate atlas loaders, shaders, TTF glyph atlas
     actor.rs       ← FlxSprite/Bopper: animations, offsets, hitbox placement, dancing
@@ -599,13 +814,15 @@ crates/
     fdj_host.rs    the freeplay DJ as scripts see it (BaseFreeplayDJ)
     marquee.rs     ← BGScrollingText (freeplay's scrolling card text)
     chart_editor/  ← ChartEditorState and its HaxeUI menus, toolboxes and dialogs
-    psych/         Psych Engine mod → V-Slice mod converter
+    char_editor/   the character editor: screens and dialogs, the live preview
+    psych/         Psych Engine mod → RM Engine mod converter
+    rm_mod.rs      RM Engine mods; V-Slice mod → RM Engine mod converter
     launcher.rs    the pre-game launcher: mods, settings, folders, erase saved data
     audio.rs       cpal mixer + OGG decoding, sample-accurate song clock
     video.rs       MP4/MKV cutscenes: OpenH264, libde265 and rusty_vp9 video; Symphonia AAC, lewton Vorbis
     save.rs        ← Save.hx: progress kept in save.json
-    setup_screen.rs  first-run screen: pick the game folder, pack with a progress bar
-    logo.rs        the Rusted Mic logo, painted in code (no image files)
+    setup_screen.rs  first-run screen: download (after the licence) or pick the game folder, with progress
+    logo.rs        the RM Engine logo, painted in code (no image files)
   de265-sys/       libde265 1.0.16, vendored and compiled with `cc` (no CMake)
 ```
 
@@ -620,7 +837,7 @@ cargo test
 ```
 
 The C runtime is linked statically (`.cargo/config.toml`), so the resulting
-`target\release\RustedMic.exe` runs without the VC++ redistributable.
+`target\release\RMEngine.exe` runs without the VC++ redistributable.
 
 ## Building (Linux)
 
@@ -632,23 +849,24 @@ Debian/Ubuntu `sudo apt install build-essential pkg-config libasound2-dev libgtk
 cargo build --release
 ```
 
-The binary is `target/release/RustedMic`.
+The binary is `target/release/RMEngine`.
 
 ## Using it
 
 ```powershell
-RustedMic                             # open the game (setup first if needed, then the launcher)
-RustedMic play bopeebo hard           # jump straight into a song (add --botplay to watch)
-RustedMic play 2hot hard --story      # play as story mode: cutscenes, then the rest of the song's week
-RustedMic play 2hot hard --start 110  # start 110 s in (no countdown or opening cutscene)
-RustedMic setup                       # command-line setup: scan for an installation, or browse
-RustedMic setup --path "D:\Games\Funkin" --reference   # read in place, no copy
-RustedMic songs                       # list songs and story levels
-RustedMic simulate bopeebo hard       # run a chart through the real judgement logic
-RustedMic reset                       # forget the import
-RustedMic logo out.png                # write the logo to a PNG
-RustedMic logo --square icon.png      # 1024x1024 logo for Discord's Rich Presence art
-RustedMic --skip-launcher             # open the game without the launcher this time
+RMEngine                             # open the game (setup first if needed, then the launcher)
+RMEngine play bopeebo hard           # jump straight into a song (add --botplay to watch)
+RMEngine play 2hot hard --story      # play as story mode: cutscenes, then the rest of the song's week
+RMEngine play 2hot hard --start 110  # start 110 s in (no countdown or opening cutscene)
+RMEngine setup                       # command-line setup: scan for an installation, or browse
+RMEngine setup --download            # download the game's files (shows the licence; type 'agree')
+RMEngine setup --path "D:\Games\Funkin" --reference   # read in place, no copy
+RMEngine songs                       # list songs and story levels
+RMEngine simulate bopeebo hard       # run a chart through the real judgement logic
+RMEngine reset                       # forget the import
+RMEngine logo out.png                # write the logo to a PNG
+RMEngine logo --square icon.png      # 1024x1024 logo (transparent) for Discord's Rich Presence art
+RMEngine --skip-launcher             # open the game without the launcher this time
 ```
 
 `play` never shows the launcher. Setting `RUSTED_MIC_NO_LAUNCHER=1` skips it as
@@ -669,38 +887,46 @@ colours, and a ratings count on the left) or the **Forever Engine HUD**
 and engine mark at the top, "[AUTOPLAY]", and Forever's arrow placement and
 rating popups). Only one of the HUDs can be on; the others are greyed out.
 When a song's scripts draw their own health bar or move the strumlines, that
-part of the HUD stays off for the song. All of
+part of the HUD stays off for the song. The **Note Highway** tilts the
+strumlines into 3D highways (one per side, or one in the middle with
+Middlescroll; always downscroll) and works with any of the HUDs;
+**Angled Highway Notes** tilts the arrows back onto it as well. All of
 these are off by default. The launcher has the same settings, plus volume,
 mute and the global offset, so they can be changed before the game starts.
 **Note Splashes** (splashes on sick hits) and **Antialiasing** (smooth
-graphics; off draws everything nearest-neighbour) are on by default. Everything is saved to `settings.json` in the data folder: `%LOCALAPPDATA%\Rusted Mic` on Windows, `~/.local/share/Rusted Mic` on Linux. Progress (scores, characters seen in character select) goes to `save.json` next to it, and the mods menu's and the launcher's choices to `mods.json`. The launcher's "Erase saved data" removes `save.json`, `settings.json`, `mods.json`, the mod options and the chart editor's preferences and autosave backups; the game files and the mods themselves are kept.
+graphics; off draws everything nearest-neighbour) are on by default. Everything is saved to `settings.json` in the data folder: `%LOCALAPPDATA%\RM Engine` on Windows, `~/.local/share/RM Engine` on Linux (a `Rusted Mic` folder from before the rename is moved there on first run). Progress (scores, characters seen in character select) goes to `save.json` next to it, and the mods menu's and the launcher's choices to `mods.json`. The launcher's "Erase saved data" removes `save.json`, `settings.json`, `mods.json`, the mod options and the chart and character editors' preferences (`chart_editor.json`, `character_editor.json`) and autosave backups; the game files and the mods themselves are kept.
 
 Default hotkeys (all rebindable): F11 fullscreen, F3 screenshot (saved to
 `screenshots\` next to the exe; click the preview to open the folder), `-`/`=`/`0`
 volume down/up/mute, F6 cycles the debug display, P/Enter/Esc pause, R resets.
 Pressing `-` and `=` together toggles botplay (for the current song and the
 next ones; the `--botplay` command-line flag still starts with it on).
-`` ` `` on the main menu opens the debug menu (the chart editor), and 7 during a
+`` ` `` on the main menu opens the debug menu (the chart and character editors), and 7 during a
 song opens the chart editor on that song.
 
 ### Discord Rich Presence
 
 Discord shows an application's name and art, so presence needs your own
 Discord application:
-1. In the Discord Developer Portal, create an application named **Rusted Mic**.
-2. Under Rich Presence → Art Assets, upload `RustedMic logo --square icon.png`'s
+1. In the Discord Developer Portal, create an application named **RM Engine**.
+2. Under Rich Presence → Art Assets, upload `RMEngine logo --square icon.png`'s
    output with the name `logo`.
 3. Put the application id in `settings.json` as `"discord_app_id": "<id>"` (or
    set `RUSTED_MIC_DISCORD_APP_ID`).
 
-With Discord running, your profile then shows "Playing Rusted Mic" with the
+With Discord running, your profile then shows "Playing RM Engine" with the
 logo, the song and difficulty, and the elapsed time. Turn it off with the
 Discord RPC preference.
 
 ### The asset pack
 
 Setup reads every file in the game's `assets` folder, plus the fonts embedded in
-`Funkin.exe`, into a single `assets.pak` next to `RustedMic.exe`. Text files
+`Funkin.exe`, into a single `assets.pak` next to `RMEngine.exe`. A download
+packs the same files from The Funkin' Crew's repository instead (the
+repository's `preload/` is the root of `assets/`; its fonts are named as the
+executable's copies; the `.mp3`s, which are for the web build, are skipped).
+Downloaded files wait in `download/` in the data folder until all of them are
+there. Text files
 (JSON, XML, scripts) are zstd-compressed; audio, images and video are already
 compressed and are stored untouched, so nothing loses quality. Reading from one
 file is at least as fast as loose files (no per-file open or virus-scan cost).
@@ -732,23 +958,23 @@ See *Known issues* above for what is not yet ported.
 ## Performance audit
 
 This compares the original game (Friday Night Funkin' **v0.8.6**, Windows release)
-with Rusted Mic as it stood on 2026-12-06, the code released as 0.4.0 (measured
+with RM Engine as it stood on 2026-12-06, the code released as 0.4.0 (measured
 before the fullscreen present-mode change noted below, including the other fixes in the notes). Both ran uncapped on the same PC with the
 same settings. There are 11 scenarios, each run 3 times on each game. All tables come from one interleaved pass of
-both games on the afternoon of 2026-12-06, after the last Rusted Mic change (swapchain frame latency 2).
+both games on the afternoon of 2026-12-06, after the last RM Engine change (swapchain frame latency 2).
 A morning pass, before the fixes, is summarised under *Earlier pass and the slow PC state*.
 
 ### Summary
 
-| | Rusted Mic vs the original |
+| | RM Engine vs the original |
 |---|---|
 | **Gameplay, avg FPS** | **Faster in every song**: Week 7 Stress +98%, Blazin +95%, Spooky Erect +59%, Bopeebo +46%, story cutscene +38%, Tankman Erect +33%. Pause menu +63%, results +29%. |
 | **Menus, avg FPS** | **Freeplay +95%** (2851 vs 1459 FPS). Title +6%; **main menu −4%**, the only scene where the original is ahead. |
-| **1% / 0.1% lows** | The 0.1% low is higher on Rusted Mic in all 11 scenes: ≈730–1110 FPS against ≈590–730 on the original, which drops to ≈190–210 FPS in Blazin, Stress and the story cutscene (5 ms frames). The 1% low is higher in 8 scenes and within 3% in the other three (Bopeebo, story cutscene, results). |
+| **1% / 0.1% lows** | The 0.1% low is higher on RM Engine in all 11 scenes: ≈730–1110 FPS against ≈590–730 on the original, which drops to ≈190–210 FPS in Blazin, Stress and the story cutscene (5 ms frames). The 1% low is higher in 8 scenes and within 3% in the other three (Bopeebo, story cutscene, results). |
 | **Start-up** | Launch to first title-screen frame takes **0.44 s vs 6.32 s**. |
 | **Song loads** | 4–41% faster (0.31–1.26 s vs 0.45–1.44 s). |
 | **RAM** | Working set is lower everywhere: −18% to −51% in songs, −20% to −46% in menus and results. Private bytes are lower in songs, results and pause (−18% to −44%), about equal in freeplay and on the title screen, and higher on the main menu (858 vs 685 MB). |
-| **CPU / GPU** | Uncapped, Rusted Mic keeps one core busy (94–99% of a core, ~12% of the machine). The original uses 164–185% of a core (~21–23% of the machine): its main thread plus other threads. The GPU's 3D engine sits at 16–42%. Each frame is CPU-bound on both. |
+| **CPU / GPU** | Uncapped, RM Engine keeps one core busy (94–99% of a core, ~12% of the machine). The original uses 164–185% of a core (~21–23% of the machine): its main thread plus other threads. The GPU's 3D engine sits at 16–42%. Each frame is CPU-bound on both. |
 
 Median frame time (p50) shows each engine's own cost per frame: in Stress it is 0.28 ms vs 0.57 ms, in Blazin
 0.32 vs 0.62 ms, and in freeplay 0.33 vs 0.63 ms. In the title and main menu it is 0.22 vs 0.18–0.19 ms. That is
@@ -761,7 +987,7 @@ the one place the original's frame is cheaper.
   Windows 11 Pro 10.0.26300.
   GPU counters confirm both games rendered on the RX 9070 XT (same adapter LUID).
 - **Original**: `Funkin.exe` v0.8.6. It renders with OpenFL/Lime on OpenGL, through hxcpp.
-- **Rusted Mic**: the tree above, built with `cargo build --release` (thin LTO, 1 codegen unit). It renders with wgpu
+- **RM Engine**: the tree above, built with `cargo build --release` (thin LTO, 1 codegen unit). It renders with wgpu
   on DX12, using the `assets.pak` from `target\release`. With VSync Off the swapchain allows 2 queued frames
   (`desired_maximum_frame_latency` 2; see the title/main-menu note). The measured binary is that build plus a
   frame logger (below). Nothing else was changed.
@@ -771,19 +997,19 @@ the one place the original's frame is cheaper.
   Botplay was on for every song.
   - The original was set through its save (`%APPDATA%\FunkinCrew\Funkin1.sol`:
     `unlockedFramerate` true, `autoPause` false; `vsyncMode` was already `Off`). The save was backed up first and restored afterwards.
-  - Rusted Mic used a scratch `RUSTED_MIC_DATA_DIR` with `settings.json` `{"vsync":"Off",
+  - RM Engine used a scratch `RUSTED_MIC_DATA_DIR` with `settings.json` `{"vsync":"Off",
     "unlocked_framerate":true,"auto_pause":false,"show_launcher":false}`.
     It also had an empty `RUSTED_MIC_MODS_DIR`, `RUSTED_MIC_MODS=""` and `RUSTED_MIC_NO_LAUNCHER=1`.
     No mods were loaded in either game.
 - **Uncapping**: in the original, *Unlocked Framerate* lets Flixel/Lime run without a frame-rate target, and VSync Off sets GL swap
-  interval 0. In Rusted Mic, `unlocked_framerate` switches winit to `ControlFlow::Poll` (a redraw every loop),
-  and VSync Off picks the Mailbox present mode (the measured build). Rusted Mic now prefers Immediate on Direct3D 12
+  interval 0. In RM Engine, `unlocked_framerate` switches winit to `ControlFlow::Poll` (a redraw every loop),
+  and VSync Off picks the Mailbox present mode (the measured build). RM Engine now prefers Immediate on Direct3D 12
   (see *Fullscreen* below). Windowed, the two measure the same.
 
 ### Method
 
 - **Frame times.** Each game logs a timestamp at the top of every update loop, and frame time is the gap between two of them.
-  - Rusted Mic: `Instant` at the start of `App::frame`, tagged with the scene (title, mainmenu, freeplay, play, pause, results).
+  - RM Engine: `Instant` at the start of `App::frame`, tagged with the scene (title, mainmenu, freeplay, play, pause, results).
     The `load_begin` mark sits in `start_song`. The log is written on quit to `RUSTED_MIC_FRAMELOG`.
     This logger is a scratch patch that is not in the repo.
   - Original: a temporary Polymod mod (one scripted `Module`). Its `onUpdate` pushes `haxe.Timer.stamp()` into an
@@ -792,7 +1018,7 @@ the one place the original's frame is cheaper.
   - Both log the loop cadence, which in steady state is the present interval. No external present tracer was used
     (PresentMon/ETW need admin rights, which this session didn't have).
 - **Driving.** No mouse or keyboard automation of the desktop was used.
-  - Rusted Mic used the CLI (`play <song> <diff> <variation> --botplay [--story] [--start s]`)
+  - RM Engine used the CLI (`play <song> <diff> <variation> --botplay [--story] [--start s]`)
     and `RUSTED_MIC_DEV` steps (`press:ENTER@27`, `release:…`, `quit@…`).
   - The original's mod did the same from inside the game. It dispatches OpenFL `keyDown`/`keyUp` events to the stage,
     so they go through Flixel's normal input. It starts songs with `LoadingState.loadPlayState({... botPlayMode: true})`,
@@ -814,16 +1040,16 @@ the one place the original's frame is cheaper.
     of `\Process(<exe>)\…` inside the same window.
   - GPU 3D % is the sum of the process's `\GPU Engine(pid_…engtype_3D)` utilisation on the busiest adapter, and
     GPU dedicated MB comes from `\GPU Process Memory(pid_…)\Dedicated Usage`.
-  - Start-up = launch to the first title-screen frame. Rusted Mic logs that frame itself. For the original, the mod
+  - Start-up = launch to the first title-screen frame. RM Engine logs that frame itself. For the original, the mod
     retitles the window on that frame, and the window title was polled about every 10 ms.
   - Song load = song requested to first gameplay frame. That is `loadPlayState` (including its loading
-    screen) to the first `PlayState` frame on the original, and `start_song` to the first play frame on Rusted Mic.
+    screen) to the first `PlayState` frame on the original, and `start_song` to the first play frame on RM Engine.
 - **Runs.** 3 runs of every scenario on each game, interleaved, with which game went first alternating
   between scenarios. That is 8 launches per game per run, 48 launches in all, about 50 minutes. Tables show the mean of
   the 3 runs; avg FPS also gives the min–max range.
-  - Before and after every Rusted Mic run the harness checked that `settings.json` still had debug display Off.
+  - Before and after every RM Engine run the harness checked that `settings.json` still had debug display Off.
     The logger also marks any change to it.
-  - Twice a real F6 key event (the debug display key) reached the Rusted Mic window during a run and turned the
+  - Twice a real F6 key event (the debug display key) reached the RM Engine window during a run and turned the
     overlay on. Nothing in the harness sends F6. Both runs were discarded and repeated.
 
 ### Frame rate and frame times
@@ -831,61 +1057,61 @@ the one place the original's frame is cheaper.
 | Scenario | Game | Avg FPS (min–max) | 1% low | 0.1% low | p50 ms | p99 ms | p99.9 ms | max ms |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Title screen (after intro) | Original | 3676 (3635–3745) | 829 | 633 | 0.19 | 1.21 | 1.58 | 5.1 |
-|  | Rusted Mic | 3883 (3876–3895) | 1080 | 882 | 0.22 | 0.93 | 1.13 | 1.5 |
+|  | RM Engine | 3883 (3876–3895) | 1080 | 882 | 0.22 | 0.93 | 1.13 | 1.5 |
 | Main menu | Original | 4054 (4015–4126) | 890 | 683 | 0.18 | 1.12 | 1.47 | 5.0 |
-|  | Rusted Mic | 3885 (3857–3938) | 1157 | 889 | 0.22 | 0.87 | 1.12 | 2.5 |
+|  | RM Engine | 3885 (3857–3938) | 1157 | 889 | 0.22 | 0.87 | 1.12 | 2.5 |
 | Freeplay (idle, DJ) | Original | 1459 (1446–1466) | 833 | 644 | 0.63 | 1.20 | 1.56 | 6.9 |
-|  | Rusted Mic | 2851 (2847–2857) | 1516 | 1111 | 0.33 | 0.66 | 0.90 | 1.6 |
+|  | RM Engine | 2851 (2847–2857) | 1516 | 1111 | 0.33 | 0.66 | 0.90 | 1.6 |
 | Week 1: Bopeebo (Hard) | Original | 2358 (2357–2361) | 1141 | 698 | 0.39 | 0.88 | 1.43 | 6.3 |
-|  | Rusted Mic | 3433 (3402–3480) | 1134 | 890 | 0.25 | 0.88 | 1.12 | 2.0 |
+|  | RM Engine | 3433 (3402–3480) | 1134 | 890 | 0.25 | 0.88 | 1.12 | 2.0 |
 | Pause menu (over Bopeebo) | Original | 2142 (2139–2146) | 1010 | 729 | 0.43 | 1.00 | 1.39 | 5.5 |
-|  | Rusted Mic | 3489 (3365–3570) | 1395 | 1086 | 0.26 | 0.73 | 0.94 | 1.5 |
+|  | RM Engine | 3489 (3365–3570) | 1395 | 1086 | 0.26 | 0.73 | 0.94 | 1.5 |
 | Tankman Erect: Ugh (Erect) | Original | 2240 (2231–2252) | 1129 | 707 | 0.41 | 0.89 | 1.42 | 6.5 |
-|  | Rusted Mic | 2981 (2955–3000) | 1208 | 919 | 0.30 | 0.83 | 1.09 | 2.0 |
+|  | RM Engine | 2981 (2955–3000) | 1208 | 919 | 0.30 | 0.83 | 1.09 | 2.0 |
 | Philly Blazin': Blazin | Original | 1463 (1458–1466) | 697 | 190 | 0.62 | 1.45 | 5.26 | 17.6 |
-|  | Rusted Mic | 2855 (2769–2907) | 1443 | 1052 | 0.32 | 0.70 | 0.97 | 23.1 |
+|  | RM Engine | 2855 (2769–2907) | 1443 | 1052 | 0.32 | 0.70 | 0.97 | 23.1 |
 | Spooky Erect (rain): Spookeez (Erect) | Original | 1939 (1936–1942) | 930 | 589 | 0.47 | 1.09 | 1.72 | 14.2 |
-|  | Rusted Mic | 3088 (3046–3151) | 1172 | 895 | 0.29 | 0.85 | 1.12 | 10.8 |
+|  | RM Engine | 3088 (3046–3151) | 1172 | 895 | 0.29 | 0.85 | 1.12 | 10.8 |
 | Week 7: Stress (Hard) | Original | 1627 (1611–1645) | 816 | 189 | 0.57 | 1.24 | 5.29 | 14.9 |
-|  | Rusted Mic | 3219 (3090–3354) | 1307 | 1002 | 0.28 | 0.78 | 1.02 | 1.9 |
+|  | RM Engine | 3219 (3090–3354) | 1307 | 1002 | 0.28 | 0.78 | 1.02 | 1.9 |
 | Story cutscene: Ugh video | Original | 2373 (2357–2385) | 1007 | 207 | 0.36 | 0.99 | 4.84 | 64.0 |
-|  | Rusted Mic | 3275 (3195–3422) | 981 | 727 | 0.25 | 1.03 | 1.41 | 18.2 |
+|  | RM Engine | 3275 (3195–3422) | 981 | 727 | 0.25 | 1.03 | 1.41 | 18.2 |
 | Results screen | Original | 2786 (2741–2813) | 1111 | 699 | 0.32 | 0.90 | 1.43 | 4.8 |
-|  | Rusted Mic | 3591 (3563–3629) | 1101 | 885 | 0.24 | 0.91 | 1.13 | 1.9 |
+|  | RM Engine | 3591 (3563–3629) | 1101 | 885 | 0.24 | 0.91 | 1.13 | 1.9 |
 
 ### CPU, memory and GPU
 
 | Scenario | Game | CPU % of one core | CPU % of machine | Working set MB | Private bytes MB | GPU 3D % | GPU dedicated MB |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Title screen (after intro) | Original | 168 | 21.0 | 564 | 827 | 29 | 352 |
-|  | Rusted Mic | 98 | 12.2 | 387 | 853 | 27 | 508 |
+|  | RM Engine | 98 | 12.2 | 387 | 853 | 27 | 508 |
 | Main menu | Original | 180 | 22.5 | 486 | 685 | 28 | 291 |
-|  | Rusted Mic | 98 | 12.3 | 391 | 858 | 27 | 508 |
+|  | RM Engine | 98 | 12.3 | 391 | 858 | 27 | 508 |
 | Freeplay (idle, DJ) | Original | 170 | 21.2 | 593 | 912 | 16 | 362 |
-|  | Rusted Mic | 98 | 12.3 | 439 | 907 | 31 | 508 |
+|  | RM Engine | 98 | 12.3 | 439 | 907 | 31 | 508 |
 | Week 1: Bopeebo (Hard) | Original | 183 | 22.8 | 623 | 1106 | 22 | 458 |
-|  | Rusted Mic | 98 | 12.3 | 437 | 622 | 30 | 240 |
+|  | RM Engine | 98 | 12.3 | 437 | 622 | 30 | 240 |
 | Pause menu (over Bopeebo) | Original | 184 | 23.0 | 650 | 1128 | 23 | 459 |
-|  | Rusted Mic | 99 | 12.4 | 462 | 660 | 35 | 240 |
+|  | RM Engine | 99 | 12.4 | 462 | 660 | 35 | 240 |
 | Tankman Erect: Ugh (Erect) | Original | 184 | 23.0 | 895 | 1626 | 18 | 682 |
-|  | Rusted Mic | 98 | 12.3 | 441 | 1127 | 26 | 742 |
+|  | RM Engine | 98 | 12.3 | 441 | 1127 | 26 | 742 |
 | Philly Blazin': Blazin | Original | 164 | 20.5 | 614 | 1060 | 19 | 416 |
-|  | Rusted Mic | 99 | 12.4 | 406 | 842 | 42 | 473 |
+|  | RM Engine | 99 | 12.4 | 406 | 842 | 42 | 473 |
 | Spooky Erect (rain): Spookeez (Erect) | Original | 177 | 22.1 | 772 | 1430 | 21 | 617 |
-|  | Rusted Mic | 98 | 12.3 | 634 | 1113 | 33 | 497 |
+|  | RM Engine | 98 | 12.3 | 634 | 1113 | 33 | 497 |
 | Week 7: Stress (Hard) | Original | 169 | 21.1 | 1044 | 1900 | 20 | 830 |
-|  | Rusted Mic | 99 | 12.3 | 662 | 1392 | 36 | 742 |
+|  | RM Engine | 99 | 12.3 | 662 | 1392 | 36 | 742 |
 | Story cutscene: Ugh video | Original | 185 | 23.1 | 923 | 1702 | 32 | 694 |
-|  | Rusted Mic | 94 | 11.7 | 698 | 1387 | 33 | 745 |
+|  | RM Engine | 94 | 11.7 | 698 | 1387 | 33 | 745 |
 | Results screen | Original | 181 | 22.6 | 756 | 1430 | 29 | 588 |
-|  | Rusted Mic | 98 | 12.2 | 409 | 838 | 30 | 496 |
+|  | RM Engine | 98 | 12.2 | 409 | 838 | 30 | 496 |
 
 Peak working set / private bytes over a whole run: Stress 1060 / 2092 MB (original) vs 868 / 1587 MB
-(Rusted Mic). Story cutscene 931 / 1838 vs 742 / 1449 MB.
+(RM Engine). Story cutscene 931 / 1838 vs 742 / 1449 MB.
 
 ### Loading
 
-| Load | Original | Rusted Mic |
+| Load | Original | RM Engine |
 |---|---:|---:|
 | Launch → first title-screen frame | 6.32 s (6.31–6.33) | **0.44 s** (0.43–0.45) |
 | Bopeebo: song request → first gameplay frame | 0.45 s | 0.43 s |
@@ -897,10 +1123,10 @@ Peak working set / private bytes over a whole run: Stress 1060 / 2092 MB (origin
 
 ### Per-scenario notes
 
-- **Title / main menu.** These are the lightest scenes. The original spends 0.18–0.19 ms per frame and Rusted Mic
-  0.22 ms, so the outcome turns on the fixed cost per frame. Rusted Mic is +6% on the title and −4% on the main menu,
+- **Title / main menu.** These are the lightest scenes. The original spends 0.18–0.19 ms per frame and RM Engine
+  0.22 ms, so the outcome turns on the fixed cost per frame. RM Engine is +6% on the title and −4% on the main menu,
   and has the better lows in both (0.1% low 882–889 vs 633–683 FPS).
-  - **What costs the time:** instrumenting Rusted Mic showed that its frames are ~4–8 draw batches.
+  - **What costs the time:** instrumenting RM Engine showed that its frames are ~4–8 draw batches.
     Of ~0.45 ms per frame in the slow PC state, ~0.31 ms is the DXGI Present call itself, ~0.07 ms is wgpu
     encoding and submit, and the game's own update and draw take ~0.01 ms.
   - **What changed:** with VSync Off, `Gfx::set_vsync` (`gfx/mod.rs`) now sets the swapchain's
@@ -927,9 +1153,9 @@ Peak working set / private bytes over a whole run: Stress 1060 / 2092 MB (origin
     Fullscreen now reaches ~2,600 FPS on the title screen and ~2,180 in Week 7 Stress, against ~3,950 and ~3,330
     windowed. The rest of the gap is drawing at 2560×1440 instead of 1280×720. Windowed FPS is unchanged
     (3,944 vs 3,889). Other backends keep Mailbox first, because Immediate flickers in a window with Vulkan on some AMD drivers.
-  - **Memory:** Rusted Mic still reserves more memory before any song is loaded: 853–858 MB private and 508 MB VRAM,
+  - **Memory:** RM Engine still reserves more memory before any song is loaded: 853–858 MB private and 508 MB VRAM,
     against 685–827 MB and 291–352 MB. That is the up-front texture and pipeline setup. Its working set is 20–31% lower.
-- **Freeplay.** +95% (2851 vs 1459 FPS, p50 0.33 vs 0.63 ms). Before two fixes it was Rusted Mic's one real
+- **Freeplay.** +95% (2851 vs 1459 FPS, p50 0.33 vs 0.63 ms). Before two fixes it was RM Engine's one real
   regression: 334 FPS, 2.01 ms per frame, with the CPU flat out.
   - **Every capsule was drawn, on screen or not.** That was ~24 capsules with ~7 visible. `draw_main` in
     `menus/freeplay.rs` now culls the ones outside the camera, which cut ~3,900 draw batches per frame to ~990 and
@@ -938,21 +1164,21 @@ Peak working set / private bytes over a whole run: Stress 1060 / 2092 MB (origin
     Each capsule draws its name 17 times (16 glow offsets plus the text). Glyphs are now packed into shared atlas pages
     (`gfx/ttf.rs`, using `Gfx::new_writable` / `Gfx::write_rgba`), so a run of text is one draw.
 - **Week 1 (Bopeebo).** +46% avg FPS, p50 0.25 vs 0.39 ms. Working set −30% and private bytes −44%.
-- **Pause menu.** +63%. Rusted Mic's private bytes rise only ~40 MB over the song.
+- **Pause menu.** +63%. RM Engine's private bytes rise only ~40 MB over the song.
 - **Tankman Erect (Ugh Erect).** +33%. The biggest memory gap is here: working set 441 vs 895 MB, −51%.
 - **Philly Blazin'.** +95% (p50 0.32 vs 0.62 ms), working set −34% and private bytes −21%.
-  - Rusted Mic has only 2–3 frames over 5 ms per 30 s window (16–24 ms), most likely the lightning strikes. The original's 0.1% low
-    is 190 FPS (p99.9 5.3 ms) against Rusted Mic's 1052.
-  - The first measurement had a Rusted Mic stutter: a 16–30 ms frame every 0.4–0.7 s, 0.1% low 52 FPS. It was caused
+  - RM Engine has only 2–3 frames over 5 ms per 30 s window (16–24 ms), most likely the lightning strikes. The original's 0.1% low
+    is 190 FPS (p99.9 5.3 ms) against RM Engine's 1052.
+  - The first measurement had a RM Engine stutter: a 16–30 ms frame every 0.4–0.7 s, 0.1% low 52 FPS. It was caused
     by the `FlxG.elapsed` bug: scripts always read 1/60 s, so uncapped (over 1000 FPS) the stage script's 7–15 s
     lightning timer ran out far too often and each strike cost a hitch. `scripting.rs` now passes the real frame
     time, capped at 0.1 s as in Flixel.
 - **Spooky Erect (rain).** +59%, with working set −18% and private bytes −22%.
 - **Week 7 (Stress).** The biggest gain, +98% (p50 0.28 vs 0.57 ms). This is the heaviest atlas scene: the Animate-atlas
-  Pico speaker and the tankmen crowd. Rusted Mic draws atlas symbols as batched quads, while the original probably does more
+  Pico speaker and the tankmen crowd. RM Engine draws atlas symbols as batched quads, while the original probably does more
   work per symbol in Haxe every frame (not profiled). The original's 0.1% low is 189 FPS. Working set −37%.
 - **Story cutscene (Ugh video).** +38%. Both decode the video smoothly. The original's 0.1% low is 207 FPS and its
-  worst frame 64 ms (video start); Rusted Mic's are 727 FPS and 18 ms.
+  worst frame 64 ms (video start); RM Engine's are 727 FPS and 18 ms.
 - **Results.** +29% avg FPS, working set −46% and private bytes −41%.
 
 ### Earlier pass and the slow PC state
@@ -964,7 +1190,7 @@ The PC ran in two states on 2026-12-06, and the morning pass ran in the slower o
 - **Afternoon (fast state).** The stall was gone for both games. The original's title ran at ~3700 FPS on ~170% of
   a core, with no change to either game's settings.
 - **Cause:** not found. The same pattern in OpenGL and DX12 points outside both engines, at Windows or the driver.
-- **Morning results, for the record** (before the Rusted Mic fixes, frame latency 1): Rusted Mic was +4% to +31% in
+- **Morning results, for the record** (before the RM Engine fixes, frame latency 1): RM Engine was +4% to +31% in
   songs, −7% on the title, −19% on the main menu and −65% in freeplay. Its working set was already lower everywhere.
 - **Why not to mix passes:** comparisons are only fair within one pass, which is why every table here comes from a
   single afternoon pass of both games. Raw data for both passes is kept with the audit scripts (outside the repo).
@@ -976,10 +1202,10 @@ The PC ran in two states on 2026-12-06, and the morning pass ran in the slower o
     differences are headroom.
   - The 0.1% lows show the original's occasional 5 ms frames in the heavy songs, which still fit within a 240 Hz frame.
 - Each logger adds a little work per frame. The original runs one interpreted script callback per frame (a few µs), and
-  Rusted Mic does one mutex-guarded `Vec` push. At 3000–4000 FPS the callback may cost the original a few percent, so
+  RM Engine does one mutex-guarded `Vec` push. At 3000–4000 FPS the callback may cost the original a few percent, so
   the menu gaps could be slightly smaller than shown.
-- The original connects to Discord Rich Presence (on by default). Rusted Mic has no Discord app id here, so it doesn't.
-- The original's start-up includes its preloader caching assets. Rusted Mic opens `assets.pak` and loads per scene.
+- The original connects to Discord Rich Presence (on by default). RM Engine has no Discord app id here, so it doesn't.
+- The original's start-up includes its preloader caching assets. RM Engine opens `assets.pak` and loads per scene.
 
 ## Legal
 

@@ -1,8 +1,9 @@
-//! Port of `OptionsState` and its pages: the options list, `PreferencesMenu`
-//! (every desktop preference, plus Rusted Mic's Middlescroll, Hide
-//! Opponent Notes and Ghost Tapping), `ControlsMenu` (key rebinding), `OffsetMenu` (lag
-//! adjustment: global offset, calibration and a test strumline) and the
-//! clear-save-data prompt.
+//! Port of `OptionsState` and its pages: the options list, the preferences
+//! (`PreferencesMenu`, split into categories: Gameplay, Display, Audio,
+//! System, and RM Engine for the options only this engine has), MODS (each
+//! mod's own options, see `mod_options`), `ControlsMenu` (key rebinding),
+//! `OffsetMenu` (lag adjustment: global offset, calibration and a test
+//! strumline) and the clear-save-data prompt.
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, TexId, VIEW_H, VIEW_W, WHITE};
 use crate::play::NoteSkin;
 use crate::settings::{Control, Controls, DebugDisplay, Settings, VSync};
+use funkin_script::Value;
 
 use super::{flicker_visible, follow_lerp, Fonts, MenuAction, Music};
 
@@ -29,9 +31,62 @@ const OFFSET_BEAT_MS: f64 = 60000.0 / 100.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Main,
+    /// One category's preferences.
     Prefs,
     Controls,
     Offsets,
+    /// MODS: the mods that add options.
+    ModList,
+    /// One mod's options.
+    ModPrefs,
+}
+
+/// The preference categories (each a page off the main list).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Cat {
+    Gameplay,
+    Display,
+    Audio,
+    System,
+    /// Options only RM Engine has.
+    Engine,
+}
+
+const CATS: [(&str, Cat); 5] = [("GAMEPLAY", Cat::Gameplay), ("DISPLAY", Cat::Display), ("AUDIO", Cat::Audio), ("SYSTEM", Cat::System), ("RM ENGINE", Cat::Engine)];
+
+/// Which category a preference is in.
+pub(crate) fn category(name: &str) -> Cat {
+    match name {
+        "Naughtyness" | "Downscroll" | "Camera Zooms" | "Subtitles" | "Strumline Background" => Cat::Gameplay,
+        "Antialiasing" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
+        "Volume" | "Mute" => Cat::Audio,
+        "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" | "Discord RPC" => Cat::System,
+        _ => Cat::Engine,
+    }
+}
+
+/// A row of a preferences page, as drawn.
+struct Row {
+    name: String,
+    desc: String,
+    val: RowVal,
+    blocked: bool,
+}
+
+enum RowVal {
+    Check(bool),
+    Text(String),
+}
+
+/// `ControlsMenu`'s rebind prompt text (no gamepad connected).
+const KEY_PROMPT: &str = "\nPress any key to rebind\n\n\nBackspace to unbind\n    Escape to cancel";
+
+/// A control a mod added to the controls page.
+struct ModCtlRow {
+    /// Headers just above it.
+    headers: Vec<String>,
+    label: String,
+    keys: [String; 2],
 }
 
 /// What runs once an accepted item has finished flickering.
@@ -40,10 +95,12 @@ enum Pending {
     Main(usize),
     Pref(usize),
     Offset(usize),
+    ModList(usize),
     Prompt(bool),
 }
 
-const MAIN_ITEMS: [&str; 5] = ["PREFERENCES", "CONTROLS", "LAG ADJUSTMENT", "CLEAR SAVE DATA", "EXIT"];
+/// The main list after the categories (and MODS).
+const TAIL_ITEMS: [&str; 4] = ["CONTROLS", "LAG ADJUSTMENT", "CLEAR SAVE DATA", "EXIT"];
 
 pub(crate) enum PrefKind {
     Check(fn(&Settings) -> bool, fn(&mut Settings, bool)),
@@ -58,12 +115,16 @@ pub(crate) struct Pref {
 }
 
 /// A preference that can't be changed now: the engine HUDs (Psych, Leather,
-/// Forever) shut each other out.
+/// Forever) shut each other out, Note Highway and Drum Mode do too, and
+/// Angled Highway Notes needs Note Highway.
 pub(crate) fn pref_blocked(name: &str, s: &Settings) -> bool {
     match name {
         "Psych Engine HUD" => s.leather_hud || s.forever_hud,
         "Leather Engine HUD" => s.psych_hud || s.forever_hud,
         "Forever Engine HUD" => s.psych_hud || s.leather_hud,
+        "Note Highway" => s.drum_mode,
+        "Angled Highway Notes" => !s.note_highway || s.drum_mode,
+        "Drum Mode" => s.note_highway,
         _ => false,
     }
 }
@@ -91,7 +152,22 @@ pub(crate) fn prefs() -> Vec<Pref> {
             desc: "Forever Engine's score line, song title and note layout. Can't be on with another engine's HUD.",
             kind: Check(|s| s.forever_hud, |s, v| s.forever_hud = v),
         },
-        Pref { name: "Note Splashes", desc: "When enabled, hitting a note perfectly makes it splash.", kind: Check(|s| s.note_splashes, |s, v| s.note_splashes = v) },
+        Pref {
+            name: "Note Highway",
+            desc: "Notes come toward you down tilted 3D highways. Uses downscroll; with Middlescroll, one highway.",
+            kind: Check(|s| s.note_highway, |s, v| s.note_highway = v),
+        },
+        Pref {
+            name: "Angled Highway Notes",
+            desc: "With Note Highway on, the arrows lie tilted on the highway instead of facing you.",
+            kind: Check(|s| s.highway_angled_notes, |s, v| s.highway_angled_notes = v),
+        },
+        Pref {
+            name: "Drum Mode",
+            desc: "Notes scroll sideways to one drum: Down/Up hit red notes, Left/Right hit blue. Not with Note Highway.",
+            kind: Check(|s| s.drum_mode, |s, v| s.drum_mode = v),
+        },
+        Pref { name: "Note Splashes", desc: "When enabled, hitting a note perfectly makes it splash, and held notes glow at the receptor.", kind: Check(|s| s.note_splashes, |s, v| s.note_splashes = v) },
         Pref { name: "Antialiasing", desc: "When disabled, graphics are drawn without smoothing. Can look sharper and run faster on slow computers.", kind: Check(|s| s.antialiasing, |s, v| s.antialiasing = v) },
         Pref { name: "Strumline Background", desc: "Show a semi-transparent background behind the strumline.", kind: Num { get: |s| s.strumline_background, set: |s, v| s.strumline_background = v, min: 0, max: 100, step: 10, pct: true } },
         Pref { name: "Flashing Lights", desc: "When disabled, flashing effects are dampened. Useful for people with photosensitive epilepsy.", kind: Check(|s| s.flashing_lights, |s, v| s.flashing_lights = v) },
@@ -132,6 +208,13 @@ pub(crate) fn prefs() -> Vec<Pref> {
         Pref { name: "Fancy Preview", desc: "When enabled, a preview is shown after taking a screenshot.", kind: Check(|s| s.screenshot_fancy_preview, |s, v| s.screenshot_fancy_preview = v) },
         Pref { name: "Preview on Save", desc: "When enabled, the preview is only shown after a screenshot is saved.", kind: Check(|s| s.screenshot_preview_on_save, |s, v| s.screenshot_preview_on_save = v) },
         Pref { name: "Discord RPC", desc: "Toggles Discord RPC.", kind: Check(|s| s.discord_rpc, |s, v| s.discord_rpc = v) },
+        Pref {
+            name: "Volume",
+            desc: "The game's master volume (the - and + keys change it too).",
+            kind: Num { get: |s| s.volume * 10, set: |s, v| s.volume = (v / 10).clamp(0, 10), min: 0, max: 100, step: 10, pct: true },
+        },
+        Pref { name: "Mute", desc: "When enabled, the game makes no sound (the 0 key toggles it too).", kind: Check(|s| s.muted, |s, v| s.muted = v) },
+        Pref { name: "Show Launcher", desc: "When enabled, the launcher (mods and updates) opens before the game.", kind: Check(|s| s.show_launcher, |s, v| s.show_launcher = v) },
     ]
 }
 
@@ -389,7 +472,15 @@ pub struct Options {
     time: f32,
     main_sel: usize,
     flicker: Option<(f32, usize, Pending)>,
+    /// The category the preferences page shows.
+    cat: Cat,
     pref_list: Vec<Pref>,
+    /// Mods' options: their scripts (for `onChange`) and categories.
+    mods: Option<(crate::scripting::Scripts, crate::mod_options::Reg)>,
+    mod_sel: usize,
+    mod_cat: usize,
+    /// The main list's (or mod list's) scroll.
+    list_scroll: f32,
     pref_sel: usize,
     pref_scroll: f32,
     /// When each checkbox last turned on (its "selecting" animation).
@@ -427,6 +518,23 @@ pub struct Options {
     /// Settings changed: the app saves and applies them.
     pub dirty: bool,
     exiting: bool,
+}
+
+/// Where a centred list (`OptionsMenu`'s 100 px rows) scrolls to keep row
+/// `sel` of `n` on screen.
+fn list_scroll_target(sel: usize, n: usize) -> f32 {
+    let max = ((n as f32 - 1.0) * 100.0 - 500.0).max(0.0);
+    (sel as f32 * 100.0 - 250.0).clamp(0.0, max)
+}
+
+/// A mod number item's text, through its `valueFormatter` if it has one.
+fn format_mod_num(scripts: &mut crate::scripting::Scripts, audio: &Audio, p: &mut crate::mod_options::ModPref) {
+    if let crate::mod_options::ModPrefKind::Num { v, format, .. } = &p.kind {
+        if !matches!(format, Value::Null) {
+            let (f, v) = (format.clone(), *v);
+            p.shown = scripts.call_value(audio, &f, vec![Value::Float(v)]).map(|r| r.to_string());
+        }
+    }
 }
 
 /// `menuBG` through `HSVShader(-0.6, 0.9, 3.6)`, applied once on the CPU.
@@ -468,16 +576,35 @@ fn hsv_background(gfx: &mut Gfx, assets: &Assets) -> Result<(TexId, (f32, f32)),
 }
 
 impl Options {
-    pub fn new(gfx: &mut Gfx, assets: &Assets, settings: &Settings) -> Result<Self, String> {
+    /// `pad`: a gamepad is connected (the controls page then has its device list).
+    pub fn new(gfx: &mut Gfx, assets: &Assets, settings: &Settings, audio: &Audio, pad: bool) -> Result<Self, String> {
         let (bg, bg_size) = hsv_background(gfx, assets)?;
         let checkbox = assets.atlas(gfx, "default:checkboxThingie").ok().map(|a| {
             let st = a.prefix("Check Box unselected");
             let ch = a.prefix("Check Box selecting animation");
             (a, st, ch)
         });
-        let pref_list = prefs();
-        let checked_at = vec![-100.0; pref_list.len()];
+        let pref_list = Vec::new();
+        let checked_at = Vec::new();
         let _ = settings;
+        // The controls page's rows as `ControlsMenu` places them (no device bar).
+        let mut rows_y = Vec::new();
+        let mut y = if pad { 120.0 } else { 30.0 };
+        for (header, _) in CONTROL_ROWS {
+            if header.is_some() {
+                y += 70.0;
+            }
+            rows_y.push(y);
+            y += 70.0;
+        }
+        let mut mods = crate::scripting::Scripts::load_options(assets, audio, &rows_y, KEY_PROMPT, pad);
+        if let Some((scripts, reg)) = &mut mods {
+            for c in &mut reg.borrow_mut().categories {
+                for p in &mut c.items {
+                    format_mod_num(scripts, audio, p);
+                }
+            }
+        }
         Ok(Self {
             bg,
             bg_size,
@@ -485,7 +612,12 @@ impl Options {
             time: 0.0,
             main_sel: 0,
             flicker: None,
+            cat: Cat::Gameplay,
             pref_list,
+            mods,
+            mod_sel: 0,
+            mod_cat: 0,
+            list_scroll: 0.0,
             pref_sel: 0,
             pref_scroll: 0.0,
             checked_at,
@@ -513,6 +645,116 @@ impl Options {
             dirty: false,
             exiting: false,
         })
+    }
+
+    /// The main list: the categories, MODS (when a mod adds options), then the rest.
+    fn main_items(&self) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = CATS.iter().map(|c| c.0).collect();
+        if self.mods.is_some() {
+            v.push("MODS");
+        }
+        v.extend(TAIL_ITEMS);
+        v
+    }
+
+    fn mod_titles(&self) -> Vec<String> {
+        self.mods.as_ref().map_or_else(Vec::new, |(_, r)| r.borrow().categories.iter().map(|c| c.title.clone()).collect())
+    }
+
+    /// The rows of the preferences page being shown.
+    fn rows(&self, settings: &Settings) -> Vec<Row> {
+        use crate::mod_options::ModPrefKind;
+        if self.page == Page::ModPrefs {
+            let Some((_, reg)) = &self.mods else { return vec![] };
+            let reg = reg.borrow();
+            let Some(c) = reg.categories.get(self.mod_cat) else { return vec![] };
+            return c
+                .items
+                .iter()
+                .map(|p| Row {
+                    name: p.name.clone(),
+                    desc: p.desc.clone(),
+                    val: match &p.kind {
+                        ModPrefKind::Check(b) => RowVal::Check(*b),
+                        ModPrefKind::Num { v, decimals, pct, .. } => RowVal::Text(p.shown.clone().unwrap_or_else(|| crate::mod_options::num_text(*v, *decimals, *pct))),
+                        ModPrefKind::Enum { keys, cur, .. } => RowVal::Text(keys.get(*cur).cloned().unwrap_or_default()),
+                    },
+                    blocked: false,
+                })
+                .collect();
+        }
+        self.pref_list
+            .iter()
+            .map(|p| Row {
+                name: p.name.to_owned(),
+                desc: p.desc.to_owned(),
+                val: match &p.kind {
+                    PrefKind::Check(get, _) => RowVal::Check(get(settings)),
+                    PrefKind::Num { get, pct, .. } => {
+                        let v = get(settings);
+                        RowVal::Text(if *pct { format!("{v}%") } else { v.to_string() })
+                    }
+                    PrefKind::Enum { names, get, .. } => RowVal::Text(names[get(settings)].to_owned()),
+                },
+                blocked: pref_blocked(p.name, settings),
+            })
+            .collect()
+    }
+
+    /// Left/right on a mod's number or choice item: change it and tell the mod.
+    fn step_mod(&mut self, audio: &Audio, dir: i32, pressed: bool) {
+        use crate::mod_options::ModPrefKind;
+        let Some((scripts, reg)) = &mut self.mods else { return };
+        let reg = reg.clone();
+        let (cb, args) = {
+            let mut r = reg.borrow_mut();
+            let Some(p) = r.categories.get_mut(self.mod_cat).and_then(|c| c.items.get_mut(self.pref_sel)) else { return };
+            let args = match &mut p.kind {
+                ModPrefKind::Num { v, min, max, step, decimals, pct, .. } => {
+                    let (lo, hi) = (min.min(*max), max.max(*min));
+                    let k = 10f64.powi(*decimals as i32);
+                    let nv = ((*v + dir as f64 * *step) * k).round() / k;
+                    let nv = nv.clamp(lo, hi);
+                    if nv == *v {
+                        return;
+                    }
+                    *v = nv;
+                    vec![if *pct { Value::Int(nv as i64) } else { Value::Float(nv) }]
+                }
+                ModPrefKind::Enum { keys, values, cur } if pressed && !keys.is_empty() => {
+                    *cur = (*cur as i32 + dir).rem_euclid(keys.len() as i32) as usize;
+                    vec![Value::str(&keys[*cur]), values.get(*cur).cloned().unwrap_or(Value::Null)]
+                }
+                _ => return,
+            };
+            (p.callback.clone(), args)
+        };
+        scripts.call_value(audio, &cb, args);
+        scripts.carry_module_fields();
+        let mut r = reg.borrow_mut();
+        if let Some(p) = r.categories.get_mut(self.mod_cat).and_then(|c| c.items.get_mut(self.pref_sel)) {
+            format_mod_num(scripts, audio, p);
+        }
+    }
+
+    /// Enter on a mod's checkbox.
+    fn toggle_mod(&mut self, audio: &Audio, i: usize) {
+        use crate::mod_options::ModPrefKind;
+        let Some((scripts, reg)) = &mut self.mods else { return };
+        let cb = {
+            let mut r = reg.borrow_mut();
+            let Some(p) = r.categories.get_mut(self.mod_cat).and_then(|c| c.items.get_mut(i)) else { return };
+            let ModPrefKind::Check(b) = &mut p.kind else { return };
+            *b = !*b;
+            if *b {
+                if let Some(t) = self.checked_at.get_mut(i) {
+                    *t = self.time;
+                }
+            }
+            (p.callback.clone(), *b)
+        };
+        scripts.call_value(audio, &cb.0, vec![Value::Bool(cb.1)]);
+        scripts.carry_module_fields();
     }
 
     fn sfx(&self, audio: &Audio, s: &Option<Arc<Pcm>>, v: f32) {
@@ -556,8 +798,12 @@ impl Options {
         music: &mut Music,
         assets: &Assets,
     ) -> MenuAction {
+        // Mods see keys through `FlxG.keys`.
+        if let (Some((scripts, _)), false) = (&mut self.mods, repeat) {
+            scripts.key_event(raw, true);
+        }
         // Rebinding waits for a key release; the popup closes on Escape release.
-        if self.rebinding.is_some() || self.popup {
+        if self.rebinding.is_some() || self.popup || (self.page == Page::Controls && self.mod_grid_busy()) {
             return MenuAction::None;
         }
         if self.page == Page::Offsets && self.off.should == 1 {
@@ -596,7 +842,7 @@ impl Options {
         match self.page {
             Page::Main => match code {
                 KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    self.main_sel = nav(self.main_sel, MAIN_ITEMS.len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
+                    self.main_sel = nav(self.main_sel, self.main_items().len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
                     self.sfx(audio, &self.scroll_sfx, 0.4);
                 }
                 KeyCode::Enter if !repeat => self.accept(audio, self.main_sel, Pending::Main(self.main_sel)),
@@ -607,36 +853,56 @@ impl Options {
                 }
                 _ => {}
             },
-            Page::Prefs => match code {
+            Page::Prefs | Page::ModPrefs => match code {
                 KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    let dir = if code == KeyCode::ArrowUp { -1 } else { 1 };
-                    self.pref_sel = nav(self.pref_sel, self.pref_list.len(), dir);
-                    // Greyed-out options are passed over.
-                    for _ in 0..self.pref_list.len() {
-                        if !pref_blocked(self.pref_list[self.pref_sel].name, settings) {
-                            break;
+                    let rows = self.rows(settings);
+                    let n = rows.len();
+                    if n > 0 {
+                        let dir = if code == KeyCode::ArrowUp { -1 } else { 1 };
+                        self.pref_sel = nav(self.pref_sel, n, dir);
+                        // Greyed-out options are passed over.
+                        for _ in 0..n {
+                            if !rows[self.pref_sel].blocked {
+                                break;
+                            }
+                            self.pref_sel = nav(self.pref_sel, n, dir);
                         }
-                        self.pref_sel = nav(self.pref_sel, self.pref_list.len(), dir);
+                        self.sfx(audio, &self.scroll_sfx, 0.4);
                     }
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
                 }
                 KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat => {
                     let right = code == KeyCode::ArrowRight;
                     self.hold.press(right);
-                    self.step_pref(settings, if right { 1 } else { -1 }, true);
+                    self.step_pref(settings, audio, if right { 1 } else { -1 }, true);
                 }
                 KeyCode::Enter if !repeat => {
-                    if matches!(self.pref_list[self.pref_sel].kind, PrefKind::Check(..)) && !pref_blocked(self.pref_list[self.pref_sel].name, settings) {
+                    let rows = self.rows(settings);
+                    if rows.get(self.pref_sel).is_some_and(|r| matches!(r.val, RowVal::Check(_)) && !r.blocked) {
                         self.accept(audio, self.pref_sel, Pending::Pref(self.pref_sel));
                     }
                 }
                 KeyCode::Escape if !repeat => {
                     self.back(audio);
                     self.pref_scroll = 0.0;
-                    self.page = Page::Main;
+                    self.page = if self.page == Page::ModPrefs { Page::ModList } else { Page::Main };
                 }
                 _ => {}
             },
+            Page::ModList => {
+                let n = self.mod_titles().len().max(1);
+                match code {
+                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                        self.mod_sel = nav(self.mod_sel, n, if code == KeyCode::ArrowUp { -1 } else { 1 });
+                        self.sfx(audio, &self.scroll_sfx, 0.4);
+                    }
+                    KeyCode::Enter if !repeat => self.accept(audio, self.mod_sel, Pending::ModList(self.mod_sel)),
+                    KeyCode::Escape if !repeat => {
+                        self.back(audio);
+                        self.page = Page::Main;
+                    }
+                    _ => {}
+                }
+            }
             Page::Controls if self.ctl_device_pick.is_some() => {}
             Page::Controls if self.ctl_on_devices => match code {
                 // `deviceList`: horizontal, no wrap.
@@ -659,7 +925,7 @@ impl Options {
                 _ => {}
             },
             Page::Controls => {
-                let n = CONTROL_ROWS.len() * 2;
+                let n = (CONTROL_ROWS.len() + self.mod_ctl_rows().len()) * 2;
                 match code {
                     KeyCode::ArrowUp => {
                         self.ctl_sel = nav(self.ctl_sel, n, -2);
@@ -677,9 +943,14 @@ impl Options {
                         self.ctl_sel += 1;
                         self.sfx(audio, &self.scroll_sfx, 0.4);
                     }
+                    // A mod's key: its item's callback opens the mod's own prompt.
+                    KeyCode::Enter if !repeat && self.ctl_sel >= CONTROL_ROWS.len() * 2 => self.press_mod_cell(audio),
                     KeyCode::Enter if !repeat => self.rebinding = Some(Some(raw)),
                     // goToDeviceList
-                    KeyCode::Escape if !repeat && self.ctl_devices => self.ctl_on_devices = true,
+                    KeyCode::Escape if !repeat && self.ctl_devices => {
+                        self.ctl_on_devices = true;
+                        self.mod_device_list();
+                    }
                     KeyCode::Escape if !repeat => {
                         self.back(audio);
                         self.page = Page::Main;
@@ -714,6 +985,9 @@ impl Options {
     }
 
     pub fn key_up(&mut self, raw: KeyCode, menu: Option<KeyCode>, settings: &mut Settings, audio: &Audio) {
+        if let Some((scripts, _)) = &mut self.mods {
+            scripts.key_event(raw, false);
+        }
         if matches!(menu, Some(KeyCode::ArrowLeft)) {
             self.hold.release(false);
         }
@@ -763,8 +1037,12 @@ impl Options {
         let _ = audio;
     }
 
-    fn step_pref(&mut self, settings: &mut Settings, dir: i32, pressed: bool) {
-        let p = &self.pref_list[self.pref_sel];
+    fn step_pref(&mut self, settings: &mut Settings, audio: &Audio, dir: i32, pressed: bool) {
+        if self.page == Page::ModPrefs {
+            self.step_mod(audio, dir, pressed);
+            return;
+        }
+        let Some(p) = self.pref_list.get(self.pref_sel) else { return };
         match &p.kind {
             PrefKind::Num { get, set, min, max, step, .. } => {
                 let v = (get(settings) + dir * step).clamp(*min, *max);
@@ -792,8 +1070,20 @@ impl Options {
 
     fn run_pending(&mut self, p: Pending, settings: &mut Settings, audio: &Audio, music: &mut Music) -> MenuAction {
         match p {
-            Pending::Main(i) => match MAIN_ITEMS[i] {
-                "PREFERENCES" => self.page = Page::Prefs,
+            Pending::Main(i) => match self.main_items()[i] {
+                name if CATS.iter().any(|c| c.0 == name) => {
+                    let cat = CATS.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or(Cat::Gameplay);
+                    self.cat = cat;
+                    self.pref_list = prefs().into_iter().filter(|p| category(p.name) == cat).collect();
+                    self.checked_at = vec![-100.0; self.pref_list.len()];
+                    self.pref_sel = 0;
+                    self.pref_scroll = 0.0;
+                    self.page = Page::Prefs;
+                }
+                "MODS" => {
+                    self.mod_sel = 0;
+                    self.page = Page::ModList;
+                }
                 "CONTROLS" => {
                     self.page = Page::Controls;
                     self.ctl_devices = self.gamepad_present;
@@ -814,6 +1104,15 @@ impl Options {
                     return MenuAction::CloseOptions;
                 }
             },
+            Pending::Pref(i) if self.page == Page::ModPrefs => self.toggle_mod(audio, i),
+            Pending::ModList(i) => {
+                self.mod_cat = i;
+                let n = self.mods.as_ref().and_then(|(_, r)| r.borrow().categories.get(i).map(|c| c.items.len())).unwrap_or(0);
+                self.checked_at = vec![-100.0; n];
+                self.pref_sel = 0;
+                self.pref_scroll = 0.0;
+                self.page = Page::ModPrefs;
+            }
             Pending::Pref(i) => {
                 if let (PrefKind::Check(get, set), false) = (&self.pref_list[i].kind, pref_blocked(self.pref_list[i].name, settings)) {
                     let (get, set) = (*get, *set);
@@ -1006,6 +1305,10 @@ impl Options {
 
     pub fn update(&mut self, dt: f32, settings: &mut Settings, audio: &Audio, music: &mut Music, assets: &Assets) -> MenuAction {
         self.time += dt;
+        if let Some((scripts, _)) = &mut self.mods {
+            scripts.state.pad_connected = self.gamepad_present;
+            scripts.update_modules(audio, dt);
+        }
         if let Some(t) = self.to_offsets_at {
             if self.time >= t {
                 self.to_offsets_at = None;
@@ -1023,7 +1326,7 @@ impl Options {
         let steps = self.hold.tick(dt);
         if steps != 0 && !self.busy() && self.prompt.is_none() {
             match self.page {
-                Page::Prefs => self.step_pref(settings, steps, false),
+                Page::Prefs | Page::ModPrefs => self.step_pref(settings, audio, steps, false),
                 Page::Offsets if self.off.sel == 0 && self.off.should == 0 => self.step_offset(settings, steps),
                 _ => {}
             }
@@ -1032,7 +1335,7 @@ impl Options {
             d.set_volume(self.drums_volume());
         }
         match self.page {
-            Page::Prefs => {
+            Page::Prefs | Page::ModPrefs => {
                 let y = 120.0 * self.pref_sel as f32 + 30.0;
                 let target = deadzone_target(self.pref_scroll, y, 70.0, 160.0, VIEW_H - 320.0, 0.0);
                 self.pref_scroll = follow_lerp(self.pref_scroll, target, dt, 0.085);
@@ -1044,8 +1347,10 @@ impl Options {
                         self.ctl_device_pick = None;
                         self.ctl_pad = self.ctl_device == 1;
                         self.ctl_on_devices = false;
+                        self.mod_select_device(audio);
                     }
                 }
+                self.sync_mod_grid();
                 // camFollow: the device bar, or the selected row.
                 let y = if self.ctl_on_devices { 0.0 } else { self.control_y(self.ctl_sel / 2) };
                 let target = deadzone_target(self.ctl_scroll, y, 70.0, 100.0, VIEW_H - 200.0, 0.0);
@@ -1055,7 +1360,14 @@ impl Options {
                 let pos = self.offsets_pos(settings, music, audio);
                 self.update_offsets(dt, pos, settings, audio);
             }
-            Page::Main => {}
+            Page::Main => {
+                let target = list_scroll_target(self.main_sel, self.main_items().len());
+                self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
+            }
+            Page::ModList => {
+                let target = list_scroll_target(self.mod_sel, self.mod_titles().len());
+                self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
+            }
         }
         action
     }
@@ -1138,7 +1450,107 @@ impl Options {
             }
             y += 70.0;
         }
+        for (i, r) in self.mod_ctl_rows().iter().enumerate() {
+            y += 70.0 * r.headers.len() as f32;
+            if CONTROL_ROWS.len() + i == row {
+                return y;
+            }
+            y += 70.0;
+        }
         y
+    }
+
+    /// The controls mods added (their cells show what the mods' scripts wrote).
+    fn mod_ctl_rows(&self) -> Vec<ModCtlRow> {
+        use crate::mod_options::CtlRow;
+        let Some((_, reg)) = &self.mods else { return vec![] };
+        let reg = reg.borrow();
+        let cells = reg.mod_cells();
+        let text = |v: &Value, k: &str| v.field(k).map(|t| t.to_string()).unwrap_or_default();
+        let mut out = Vec::new();
+        let mut headers = Vec::new();
+        for r in &reg.ctl_rows {
+            match r {
+                CtlRow::Header(h) => headers.push(text(h, "text")),
+                CtlRow::Label(l) => {
+                    let i = out.len() * 2;
+                    let cell = |j: usize| cells.get(j).and_then(|c| c.field("label")).map(|l| text(&l, "text")).unwrap_or_else(|| "---".into());
+                    out.push(ModCtlRow { headers: std::mem::take(&mut headers), label: text(l, "text"), keys: [cell(i), cell(i + 1)] });
+                }
+            }
+        }
+        out
+    }
+
+    /// A mod's prompt is open, or it turned the grid off.
+    fn mod_grid_busy(&self) -> bool {
+        let Some((_, reg)) = &self.mods else { return false };
+        let reg = reg.borrow();
+        reg.open_prompt().is_some() || (!self.ctl_on_devices && self.ctl_device_pick.is_none() && reg.ctl_grid.field("enabled").is_some_and(|e| !e.truthy()))
+    }
+
+    /// `selectDevice`, once the device flicker ends: the page's `currentDevice`,
+    /// then a mod's own `deviceList` callback if it set one.
+    fn mod_select_device(&mut self, audio: &Audio) {
+        use crate::mod_options::set_field;
+        let Some((scripts, reg)) = &mut self.mods else { return };
+        let (page, list, grid) = {
+            let r = reg.borrow();
+            (r.ctl_page.clone(), r.ctl_page.field("deviceList"), r.ctl_grid.clone())
+        };
+        let dev = if self.ctl_pad { crate::mod_options::device_gamepad(0) } else { Value::Enum("Device".into(), "Keys".into()) };
+        set_field(&page, "currentDevice", dev);
+        set_field(&grid, "enabled", Value::Bool(true));
+        let cb = match list.and_then(|l| l.field("members")) {
+            Some(Value::Array(m)) => m.borrow().get(self.ctl_device).and_then(|i| i.field("callback")),
+            _ => None,
+        };
+        if let Some(cb) = cb.filter(|c| !matches!(c, Value::Null)) {
+            scripts.call_value(audio, &cb, vec![]);
+        }
+    }
+
+    /// `goToDeviceList`.
+    fn mod_device_list(&mut self) {
+        let Some((_, reg)) = &self.mods else { return };
+        let r = reg.borrow();
+        crate::mod_options::set_field(&r.ctl_grid, "enabled", Value::Bool(false));
+        if let Some(l) = r.ctl_page.field("deviceList") {
+            crate::mod_options::set_field(&l, "enabled", Value::Bool(true));
+        }
+        crate::mod_options::set_field(&r.ctl_page, "deviceListSelected", Value::Bool(true));
+        crate::mod_options::set_field(&r.ctl_page, "canExit", Value::Bool(true));
+    }
+
+    /// The controls page's `controlGrid.selectedIndex` / `selectedItem` follow the selection.
+    fn sync_mod_grid(&self) {
+        let Some((_, reg)) = &self.mods else { return };
+        let r = reg.borrow();
+        let item = match r.ctl_grid.field("members") {
+            Some(Value::Array(m)) => m.borrow().get(self.ctl_sel).cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        crate::mod_options::set_field(&r.ctl_grid, "selectedIndex", Value::Int(self.ctl_sel as i64));
+        crate::mod_options::set_field(&r.ctl_grid, "selectedItem", item);
+    }
+
+    /// Enter on a mod's key cell: `controlGrid` points at it, then its callback runs.
+    fn press_mod_cell(&mut self, audio: &Audio) {
+        if self.mods.is_none() {
+            return;
+        }
+        self.sfx(audio, &self.confirm_sfx, 1.0);
+        let i = self.ctl_sel - CONTROL_ROWS.len() * 2;
+        let Some((scripts, reg)) = &mut self.mods else { return };
+        let (grid, cell) = {
+            let r = reg.borrow();
+            (r.ctl_grid.clone(), r.mod_cells().get(i).cloned())
+        };
+        let Some(cell) = cell else { return };
+        crate::mod_options::set_field(&grid, "selectedIndex", Value::Int(self.ctl_sel as i64));
+        crate::mod_options::set_field(&grid, "selectedItem", cell.clone());
+        let cb = cell.field("callback").unwrap_or(Value::Null);
+        scripts.call_value(audio, &cb, vec![]);
     }
 
     /// Is item `idx` hidden by the accept flicker right now?
@@ -1147,7 +1559,10 @@ impl Options {
             Some((start, i, p)) if i == idx => {
                 let same = matches!(
                     (p, page),
-                    (Pending::Main(_), Page::Main) | (Pending::Pref(_), Page::Prefs) | (Pending::Offset(_), Page::Offsets)
+                    (Pending::Main(_), Page::Main)
+                        | (Pending::Pref(_), Page::Prefs | Page::ModPrefs)
+                        | (Pending::Offset(_), Page::Offsets)
+                        | (Pending::ModList(_), Page::ModList)
                 );
                 same && self.prompt.is_none() && !flicker_visible(self.time - start, 0.06)
             }
@@ -1164,15 +1579,30 @@ impl Options {
         let bold = &fonts.bold;
         match self.page {
             Page::Main => {
-                for (i, name) in MAIN_ITEMS.iter().enumerate() {
+                let items = self.main_items();
+                let (top, gap) = (100.0 - self.list_scroll, 100.0);
+                for (i, name) in items.iter().enumerate() {
                     if self.flickered(i, Page::Main) {
                         continue;
                     }
                     let a = if i == self.main_sel { 1.0 } else { IDLE_ALPHA };
-                    bold.draw_centered(gfx, name, VIEW_W / 2.0, 100.0 + i as f32 * 100.0, 1.0, [1.0, 1.0, 1.0, a]);
+                    bold.draw_centered(gfx, name, VIEW_W / 2.0, top + i as f32 * gap, 1.0, [1.0, 1.0, 1.0, a]);
                 }
             }
-            Page::Prefs => self.draw_prefs(gfx, fonts, settings),
+            Page::ModList => {
+                let titles = self.mod_titles();
+                let (top, gap) = (100.0 - self.list_scroll, 100.0);
+                for (i, name) in titles.iter().enumerate() {
+                    if self.flickered(i, Page::ModList) {
+                        continue;
+                    }
+                    let a = if i == self.mod_sel { 1.0 } else { IDLE_ALPHA };
+                    // Long titles shrink to fit.
+                    let sc = (1180.0 / bold.width(name, 1.0).max(1.0)).min(1.0);
+                    bold.draw_centered(gfx, name, VIEW_W / 2.0, top + i as f32 * gap, sc, [1.0, 1.0, 1.0, a]);
+                }
+            }
+            Page::Prefs | Page::ModPrefs => self.draw_prefs(gfx, fonts, settings),
             Page::Controls => self.draw_controls(gfx, fonts, settings),
             Page::Offsets => self.draw_offsets(gfx, fonts, skin, settings),
         }
@@ -1197,21 +1627,24 @@ impl Options {
 
     fn draw_prefs(&self, gfx: &mut Gfx, fonts: &Fonts, settings: &Settings) {
         let scroll = self.pref_scroll;
-        for (i, p) in self.pref_list.iter().enumerate() {
+        let rows = self.rows(settings);
+        if rows.is_empty() {
+            return;
+        }
+        for (i, p) in rows.iter().enumerate() {
             let y = 120.0 * i as f32 + 30.0 - scroll;
             if !(-150.0..VIEW_H + 50.0).contains(&y) {
                 continue;
             }
             let selected = i == self.pref_sel;
-            let blocked = pref_blocked(p.name, settings);
-            let dim = if blocked { 0.25 } else { 1.0 };
+            let dim = if p.blocked { 0.25 } else { 1.0 };
             let mut x = if selected { 150.0 } else { 120.0 };
-            match &p.kind {
-                PrefKind::Check(get, _) => {
+            match &p.val {
+                RowVal::Check(on) => {
                     if let Some((atlas, st, ch)) = &self.checkbox {
-                        let on = get(settings);
+                        let on = *on;
                         let (anim, t, off) = if on {
-                            (ch, self.time - self.checked_at[i], [17.0, 70.0])
+                            (ch, self.time - self.checked_at.get(i).copied().unwrap_or(-100.0), [17.0, 70.0])
                         } else {
                             (st, 0.0, [0.0, 0.0])
                         };
@@ -1223,22 +1656,16 @@ impl Options {
                         }
                     }
                 }
-                PrefKind::Num { get, pct, .. } => {
-                    let v = get(settings);
-                    let text = if *pct { format!("{v}%") } else { v.to_string() };
-                    let tw = fonts.default.draw(gfx, &text, 15.0, y, 1.0, WHITE);
-                    x += tw - 75.0;
-                }
-                PrefKind::Enum { names, get, .. } => {
-                    let tw = fonts.default.draw(gfx, names[get(settings)], 15.0, y, 1.0, WHITE);
+                RowVal::Text(text) => {
+                    let tw = fonts.default.draw(gfx, text, 15.0, y, 1.0, WHITE);
                     x += tw - 75.0;
                 }
             }
-            if self.flickered(i, Page::Prefs) {
+            if self.flickered(i, self.page) {
                 continue;
             }
             let a = if selected { 1.0 } else { IDLE_ALPHA } * dim;
-            fonts.bold.draw(gfx, p.name, x, y, 1.0, [1.0, 1.0, 1.0, a]);
+            fonts.bold.draw(gfx, &p.name, x, y, 1.0, [1.0, 1.0, 1.0, a]);
         }
         // Description: VCR 32 in a 1180-wide centred FlxText. `createPrefDescription`
         // centres it (and sizes the box) for the first description only; later
@@ -1261,11 +1688,12 @@ impl Options {
                 lines
             };
             let line_h = vcr.line_height(32.0);
-            let first = wrap(gfx, self.pref_list[0].desc);
+            let first = wrap(gfx, &rows[0].desc);
             let first_h = vcr.text_height(32.0, first.len());
             let ty = ((VIEW_H - first_h) / 2.0).floor() + 270.0;
             gfx.rect(40.0, ty - 10.0, 1200.0, first_h + 25.0, [0.0, 0.0, 0.0, 0.6]);
-            for (i, l) in wrap(gfx, self.pref_list[self.pref_sel].desc).iter().enumerate() {
+            let sel_desc = rows.get(self.pref_sel).map_or("", |r| r.desc.as_str());
+            for (i, l) in wrap(gfx, sel_desc).iter().enumerate() {
                 let lw = vcr.width(gfx, l, 32.0);
                 draw_outlined(gfx, vcr, l, 50.0 + (1176.0 - lw) / 2.0, ty + i as f32 * line_h, 32.0, 3.0);
             }
@@ -1308,6 +1736,31 @@ impl Options {
                 }
             }
             y += 70.0;
+        }
+        let grid = !self.ctl_on_devices && self.ctl_device_pick.is_none();
+        for (i, r) in self.mod_ctl_rows().iter().enumerate() {
+            for h in &r.headers {
+                fonts.bold.draw_centered(gfx, h, VIEW_W / 2.0, y, 1.0, WHITE);
+                y += 70.0;
+            }
+            if (-100.0..VIEW_H + 50.0).contains(&y) {
+                let row = CONTROL_ROWS.len() + i;
+                let a = if grid && self.ctl_sel / 2 == row { 1.0 } else { IDLE_ALPHA };
+                fonts.bold.draw(gfx, &r.label, 50.0, y, 1.0, [1.0, 1.0, 1.0, a]);
+                for (col, k) in r.keys.iter().enumerate() {
+                    let a = if grid && self.ctl_sel == row * 2 + col { 1.0 } else { IDLE_ALPHA };
+                    fonts.default.draw(gfx, k, 750.0 + col as f32 * 300.0, y, 1.0, [1.0, 1.0, 1.0, a]);
+                }
+            }
+            y += 70.0;
+        }
+        // A mod's own rebind prompt.
+        let mod_prompt = self.mods.as_ref().and_then(|(_, r)| r.borrow().open_prompt()).and_then(|p| p.field("field")).and_then(|f| f.field("text")).map(|t| t.to_string());
+        if let Some(text) = mod_prompt {
+            gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 128.0 / 255.0]);
+            gfx.rect(100.0, 100.0, VIEW_W - 200.0, VIEW_H - 200.0, YELLOW);
+            draw_block(gfx, &fonts.bold, &text, 100.0);
+            return;
         }
         // `Prompt` is a substate: its 0x80000000 background dims the page.
         if self.rebinding.is_some() || self.popup {

@@ -89,14 +89,14 @@ impl Assets {
     }
 
     /// A TrueType font extracted at import: `<data>/fonts/<file>` (next to the
-    /// copied assets, or in `%LOCALAPPDATA%\Rusted Mic\fonts`), or `assets/fonts/<file>`.
+    /// copied assets, or in `%LOCALAPPDATA%\RM Engine\fonts`), or `assets/fonts/<file>`.
     pub fn ttf_path(&self, file: &str) -> Option<PathBuf> {
         let mut dirs = vec![self.root.join("fonts")];
         if let Some(p) = self.root.parent() {
             dirs.push(p.join("fonts"));
         }
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(l).join("Rusted Mic").join("fonts"));
+            dirs.push(PathBuf::from(l).join("RM Engine").join("fonts"));
         }
         dirs.into_iter().map(|d| d.join(file)).find(|p| funkin_core::vfs::is_file(p))
     }

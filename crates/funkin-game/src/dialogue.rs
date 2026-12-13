@@ -341,7 +341,7 @@ fn dispatch_all(interp: &mut Interp, ctx: &mut Ctx, name: &str) {
         let Value::Instance(inst) = &b else { continue };
         if inst.class.has_method(name) {
             if let Err(e) = interp.call_method(ctx, &b, name, vec![ev.clone()]) {
-                interp.warn_once(format!("script {}.{name}: {e}", inst.class.decl.name));
+                interp.warn_once(format!("script {}.{name}: {e}", inst.class.name));
             }
         }
     }

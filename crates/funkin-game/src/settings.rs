@@ -1,7 +1,7 @@
 //! Player settings (`Preferences.hx` + `Save.options`) and key bindings
 //! (`Controls.hx`), saved as JSON in the data folder.
 //!
-//! Some settings are new to Rusted Mic: **Middlescroll** (the player's notes in
+//! Some settings are new to RM Engine: **Middlescroll** (the player's notes in
 //! the middle of the screen), **Hide Opponent Notes**, **Ghost Tapping** (the
 //! original only has it on mobile builds), and Psych Engine's **time bar** and
 //! **health bar**.
@@ -47,6 +47,15 @@ pub struct Settings {
     /// the song title and engine mark, its strumlines and popups). Not with
     /// another engine's HUD.
     pub forever_hud: bool,
+    /// New: notes come toward you down tilted 3D highways, one per strumline
+    /// (only the player's, centred, with middlescroll). Forces downscroll.
+    pub note_highway: bool,
+    /// New: with the note highway, receptors and notes lie flat on it
+    /// (tilted with the board) instead of facing the camera.
+    pub highway_angled_notes: bool,
+    /// New: Drum Mode. Notes scroll sideways to one drum: Down / Up hit the
+    /// centre (red) notes, Left / Right the rim (blue) ones.
+    pub drum_mode: bool,
     /// Before 0.3.2: the two halves of the Psych Engine HUD (read, then dropped).
     #[serde(skip_serializing)]
     psych_time_bar: bool,
@@ -99,6 +108,9 @@ impl Default for Settings {
             psych_hud: false,
             leather_hud: false,
             forever_hud: false,
+            note_highway: false,
+            highway_angled_notes: false,
+            drum_mode: false,
             psych_time_bar: false,
             psych_health_bar: false,
             strumline_background: 0,
@@ -129,13 +141,24 @@ impl Default for Settings {
     }
 }
 
-/// `%LOCALAPPDATA%\Rusted Mic` on Windows, `~/.local/share/Rusted Mic` on
+/// `%LOCALAPPDATA%\RM Engine` on Windows, `~/.local/share/RM Engine` on
 /// Linux (or `RUSTED_MIC_DATA_DIR`).
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("RUSTED_MIC_DATA_DIR") {
         return PathBuf::from(d);
     }
-    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Rusted Mic")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        // Before the rename the folder was "Rusted Mic": move it over once.
+        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        let (old, new) = (base.join("Rusted Mic"), base.join("RM Engine"));
+        if new.exists() || !old.is_dir() || std::fs::rename(&old, &new).is_ok() {
+            new
+        } else {
+            old
+        }
+    })
+    .clone()
 }
 
 pub fn settings_path() -> PathBuf {

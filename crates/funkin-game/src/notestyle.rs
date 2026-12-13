@@ -330,3 +330,49 @@ impl NoteSkin {
         })
     }
 }
+
+/// Psych Engine's Hurt Note head art: its RGB-coded note sheet
+/// (`psych/images/noteSkins/NOTE_assets`, from the game-files download)
+/// through its `RGBPalette` shader with the Hurt Note's colours, and each
+/// direction's frame (left, down, up, right). `None` without the sheet.
+pub fn psych_hurt_notes(gfx: &mut Gfx, assets: &Assets) -> Option<(Atlas, [usize; 4])> {
+    let png = assets.image_path("psych:noteSkins/NOTE_assets");
+    let bytes = funkin_core::vfs::read(&png).ok()?;
+    let xml = funkin_core::vfs::read_to_string(&png.with_extension("xml")).ok()?;
+    let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    // Note.hx, 'Hurt Note': rgbShader r / g / b.
+    let pal = [[0x10, 0x10, 0x10], [0xFF, 0x00, 0x00], [0x99, 0x00, 0x22]].map(|c: [u8; 3]| c.map(|v| v as f32 / 255.0));
+    recolor_rgb(&mut img, pal);
+    let (w, h) = img.dimensions();
+    let texture = gfx.upload_rgba(w, h, &img);
+    let frames = crate::gfx::atlas::parse_sparrow(&xml);
+    let atlas = Atlas { texture, frames };
+    let pick = |name: &str| atlas.frames.iter().position(|f| f.name.starts_with(name));
+    let dirs = [pick("purple0")?, pick("blue0")?, pick("green0")?, pick("red0")?];
+    Some((atlas, dirs))
+}
+
+/// Psych's `RGBPalette` shader: each pixel's red, green and blue channels
+/// weigh the palette's three colours (`min(r*R + g*G + b*B, 1)`), alpha kept.
+fn recolor_rgb(img: &mut image::RgbaImage, pal: [[f32; 3]; 3]) {
+    for p in img.pixels_mut() {
+        let [r, g, b, _] = p.0.map(|v| v as f32 / 255.0);
+        for c in 0..3 {
+            let v = (r * pal[0][c] + g * pal[1][c] + b * pal[2][c]).min(1.0);
+            p.0[c] = (v * 255.0).round() as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod hurt_tests {
+    #[test]
+    fn palette_weighs_channels() {
+        let mut img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 200]));
+        super::recolor_rgb(&mut img, [[0.1, 0.1, 0.1], [1.0, 0.0, 0.0], [0.6, 0.0, 0.13]]);
+        assert_eq!(img.get_pixel(0, 0).0, [26, 26, 26, 200]);
+        let mut img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 255, 255]));
+        super::recolor_rgb(&mut img, [[0.1, 0.1, 0.1], [1.0, 0.0, 0.0], [0.6, 0.0, 0.13]]);
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 33, 255]);
+    }
+}

@@ -100,6 +100,29 @@ impl Font {
             * scale
     }
 
+    /// A glyph's unscaled width (`SPACE_W` for a space or one the font lacks).
+    pub fn glyph_width(&self, c: char) -> f32 {
+        match self.glyph(c) {
+            Some(g) if c != ' ' => self.atlas.frames[g[0]].frame_w,
+            _ => SPACE_W,
+        }
+    }
+
+    /// Draw one glyph with its row's top-left at `(x, y)` (bottoms aligned as
+    /// in [`Font::draw`]). Returns its scaled width.
+    pub fn draw_glyph(&self, gfx: &mut Gfx, c: char, x: f32, y: f32, scale: f32, color: Color) -> f32 {
+        let tick = (self.time.get() * 24.0) as usize;
+        match self.glyph(c) {
+            Some(g) if c != ' ' => {
+                let first = &self.atlas.frames[g[0]];
+                let gy = y + (self.max_height - first.frame_h) * scale;
+                self.atlas.draw(gfx, g[tick % g.len()], x, gy, scale, color);
+                first.frame_w * scale
+            }
+            _ => SPACE_W * scale,
+        }
+    }
+
     /// Draw `text` with its top-left at `(x, y)`. Returns the width drawn.
     pub fn draw(&self, gfx: &mut Gfx, text: &str, x: f32, y: f32, scale: f32, color: Color) -> f32 {
         let tick = (self.time.get() * 24.0) as usize;

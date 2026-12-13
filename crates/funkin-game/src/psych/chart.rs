@@ -137,6 +137,21 @@ impl PsychChart {
         out
     }
 
+    /// The named note types the chart uses.
+    pub fn note_types(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for s in &self.sections {
+            for n in &s.notes {
+                if let Some(Value::String(t)) = n.get(3) {
+                    if !t.trim().is_empty() {
+                        out.insert(t.trim().to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The playable notes, in V-Slice lanes (0-3 player, 4-7 opponent).
     /// `stats` counts what was dropped or changed, by note type.
     pub fn notes(&self, stats: &mut HashMap<String, usize>) -> Vec<SongNoteData> {
@@ -162,11 +177,8 @@ impl PsychChart {
                 let kind = match ty.as_str() {
                     "" if s.alt && opponent => Some("alt".to_owned()),
                     "" => None,
-                    // A note to avoid: the converted chart has no way to say so yet.
-                    "Hurt Note" => {
-                        *stats.entry(ty).or_default() += 1;
-                        continue;
-                    }
+                    // A note to avoid: the engine plays this kind as one (`play::HURT_NOTE`).
+                    "Hurt Note" => Some(ty.clone()),
                     "Alt Animation" => Some("alt".to_owned()),
                     other => {
                         *stats.entry(other.to_owned()).or_default() += 1;
@@ -311,6 +323,18 @@ pub fn convert_events(
                     out.push(SongEventData { time: t, event_kind: "ChangeCharacter".into(), value: json!({ "char": slot, "id": id }) });
                 }
             }
+            "Add Camera Zoom" => {
+                let num = |v: &str, d: f64| v.trim().parse::<f64>().ok().filter(|x| !x.is_nan()).unwrap_or(d);
+                out.push(SongEventData { time: t, event_kind: "AddCameraZoom".into(), value: json!({ "game": num(v1, 0.015), "hud": num(v2, 0.03) }) });
+            }
+            "Screen Shake" => {
+                // "duration, intensity" for the game camera (value 1) and the HUD (value 2).
+                let pair = |v: &str| {
+                    let mut p = v.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|x| !x.is_nan()).unwrap_or(0.0));
+                    json!([p.next().unwrap_or(0.0), p.next().unwrap_or(0.0)])
+                };
+                out.push(SongEventData { time: t, event_kind: "ScreenShake".into(), value: json!({ "game": pair(v1), "hud": pair(v2) }) });
+            }
             "Camera Follow Pos" => {}
             "" => {}
             other => *skipped.entry(other.to_owned()).or_default() += 1,
@@ -326,7 +350,7 @@ pub fn metadata(id: &str, reference: &PsychChart, display_name: Option<&str>, mo
     m.artist = reference.artist.clone().unwrap_or_else(|| mod_title.to_owned());
     m.charter = reference.charter.clone();
     m.time_changes = reference.time_changes();
-    m.generated_by = "Rusted Mic Psych Engine converter".into();
+    m.generated_by = "RM Engine Psych Engine converter".into();
     m
 }
 
@@ -338,7 +362,7 @@ pub fn chart(notes: HashMap<String, Vec<SongNoteData>>, speeds: HashMap<String, 
         scroll_speed: speeds,
         events,
         notes,
-        generated_by: "Rusted Mic Psych Engine converter".into(),
+        generated_by: "RM Engine Psych Engine converter".into(),
         variation: "default".into(),
     }
 }
@@ -441,6 +465,21 @@ pub fn write_song(
     let mut events = r.camera_events(&follow_points(&raw));
     let mut resolve = |id: &str, slot: usize| super::resolve_character(ctx, Some(id), [super::Role::Player, super::Role::Opponent, super::Role::Girlfriend][slot.min(2)]);
     events.extend(convert_events(&raw, &tcs, &mut skipped, &mut resolve));
+    // Events the engine has no built-in for: kept under their Psych name for
+    // the mod's Lua scripts (`onEvent(name, value1, value2)`).
+    let mut kept: Vec<String> = vec![];
+    if ctx.lua_events {
+        for (t, name, v1, v2) in &raw {
+            if skipped.contains_key(name) {
+                events.push(SongEventData { time: *t, event_kind: name.clone(), value: json!({ "value1": v1, "value2": v2 }) });
+            }
+        }
+        kept = std::mem::take(&mut skipped).into_iter().map(|(k, n)| format!("{k} x{n}")).collect();
+        kept.sort();
+    }
+    if !kept.is_empty() {
+        ctx.note("Songs", format!("{id}: events kept for the Lua scripts (they do nothing without one that handles them): {}", kept.join(", ")));
+    }
 
     let mut meta = metadata(id, r, display, &ctx.title);
     meta.play_data.difficulties = diffs.clone();
@@ -480,7 +519,7 @@ pub fn write_song(
     let mut lost: Vec<String> = stats.iter().map(|(k, n)| format!("{n} \"{k}\" notes")).collect();
     lost.sort();
     if !lost.is_empty() {
-        ctx.note("Songs", format!("{id}: note types that need scripts (Hurt Notes are left out, the rest play as plain notes): {}", lost.join(", ")));
+        ctx.note("Songs", format!("{id}: note types that need scripts (they play as plain notes without one): {}", lost.join(", ")));
     }
     let mut ev: Vec<String> = skipped.iter().map(|(k, n)| format!("{k} x{n}")).collect();
     ev.sort();
@@ -517,9 +556,10 @@ mod tests {
         .unwrap();
         let mut stats = HashMap::new();
         let n = c.notes(&mut stats);
-        assert_eq!(n.iter().map(|n| (n.time, n.data)).collect::<Vec<_>>(), [(0.0, 1), (100.0, 5), (2000.0, 5)]);
+        assert_eq!(n.iter().map(|n| (n.time, n.data)).collect::<Vec<_>>(), [(0.0, 1), (100.0, 5), (2000.0, 5), (2100.0, 1)]);
         assert_eq!(n[2].kind.as_deref(), Some("alt"));
-        assert_eq!(stats.get("Hurt Note"), Some(&1));
+        assert_eq!(n[3].kind.as_deref(), Some("Hurt Note"));
+        assert_eq!(stats.get("Hurt Note"), None);
         // Section 2 starts after 4 beats at 120 BPM.
         let tc = c.time_changes();
         assert_eq!(tc.len(), 2);

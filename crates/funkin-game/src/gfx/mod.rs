@@ -142,6 +142,59 @@ pub fn fill(c: Color) -> Color {
     [c[0], c[1], c[2], c[3] + 2.0]
 }
 
+/// A perspective "highway" (Options > Note Highway): the flat strumline,
+/// notes coming down toward `hit_y`, is tilted away from the viewer so
+/// things further up shrink and run toward a vanishing point.
+///
+/// A point `d` px above `hit_y` gets the scale `s = depth / (depth + d)` and
+/// lands `depth * (1 - s)` above `hit_y`, `s` times as far from the middle.
+/// Near `hit_y` things move at their flat speed; the horizon is `depth` up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Warp {
+    /// The flat y that stays put (the receptors' middle).
+    pub hit_y: f32,
+    /// The flat x of the highway's middle, and where it's drawn on screen.
+    pub from_x: f32,
+    pub to_x: f32,
+    pub depth: f32,
+    /// Sprites keep their shape and only shrink about their middle (so
+    /// arrows stay readable); otherwise every corner is projected, as a
+    /// shape lying on the highway (the board, hold trails).
+    pub billboard: bool,
+    /// Things fade out between these scales (fully shown above the first).
+    pub fade: [f32; 2],
+    /// A projected (not billboard) quad is cut into `grid`×`grid` pieces
+    /// first, so its texture follows the tilt instead of bending along the
+    /// diagonal (1 = as it is).
+    pub grid: u8,
+    /// For a sprite lying on the highway: its height on screen is `lean`
+    /// times what an upright one would get (full perspective would flatten
+    /// far sprites to slivers). 0 = plain projection (the board, trails).
+    pub lean: f32,
+}
+
+impl Warp {
+    pub fn scale_at(&self, y: f32) -> f32 {
+        let d = (self.hit_y - y).max(-0.5 * self.depth);
+        self.depth / (self.depth + d)
+    }
+
+    /// Where a flat point lands, and its scale.
+    pub fn point(&self, p: [f32; 2]) -> ([f32; 2], f32) {
+        let s = self.scale_at(p[1]);
+        ([self.to_x + (p[0] - self.from_x) * s, self.hit_y - self.depth * (1.0 - s)], s)
+    }
+
+    pub fn alpha(&self, s: f32) -> f32 {
+        ((s - self.fade[1]) / (self.fade[0] - self.fade[1]).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    /// How far above `hit_y` (flat) things reach the scale `s`.
+    pub fn reach(&self, s: f32) -> f32 {
+        self.depth * (1.0 / s.max(1e-3) - 1.0)
+    }
+}
+
 /// 2D affine transform `[a, b, c, d, tx, ty]`: `x' = a x + c y + tx`, `y' = b x + d y + ty`
 /// (the layout of Flash/OpenFL `Matrix` and Adobe Animate `MX`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,6 +216,10 @@ impl Affine {
     /// Uniform zoom about `(cx, cy)`.
     pub fn zoom_about(z: f32, cx: f32, cy: f32) -> Self {
         Affine([z, 0.0, 0.0, z, cx - cx * z, cy - cy * z])
+    }
+    /// A rotation by `deg` about `(cx, cy)`.
+    pub fn rotate_about(deg: f32, cx: f32, cy: f32) -> Self {
+        Affine::translate(cx, cy).then(&Affine::rotate_deg(deg)).then(&Affine::translate(-cx, -cy))
     }
     /// `self ∘ rhs`: apply `rhs` first, then `self`.
     pub fn then(&self, rhs: &Affine) -> Affine {
@@ -220,6 +277,7 @@ pub struct Gfx {
     pub antialiasing: bool,
     cache: HashMap<(PathBuf, bool), TexId>,
     transform: Affine,
+    warp: Option<Warp>,
     present_modes: Vec<wgpu::PresentMode>,
     /// The graphics API in use (which present mode suits VSync Off).
     backend: wgpu::Backend,
@@ -328,6 +386,12 @@ impl Gfx {
             if let Some(b) = backends {
                 desc.backends = b;
             }
+            // Direct3D 12: FXC ships with Windows. wgpu's default picks up any
+            // `dxcompiler.dll` on PATH, and one without `dxil.dll` beside it
+            // loses the device at startup. `WGPU_DX12_COMPILER` overrides.
+            if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
+                desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+            }
             let instance = wgpu::Instance::new(desc);
             let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -337,13 +401,15 @@ impl Gfx {
                 ..Default::default()
             }))
             .map_err(|e| format!("no GPU adapter: {e}"))?;
-            Ok((instance, surface, adapter))
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| e.to_string())?;
+            Ok((instance, surface, adapter, device, queue))
         };
         // Windows: Direct3D 12 first. Its windowed swapchain has Mailbox (no
         // vsync, no tearing); Vulkan there often has only Immediate, which
         // flickers in a window on some drivers (AMD). `WGPU_BACKEND` overrides.
         let preferred = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() { Some(wgpu::Backends::DX12) } else { None };
-        let (_instance, surface, adapter) = match preferred.map(|b| open(Some(b))) {
+        let (_instance, surface, adapter, device, queue) = match preferred.map(|b| open(Some(b))) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
                 log::warn!("Direct3D 12: {e}; trying the other backends");
@@ -351,9 +417,6 @@ impl Gfx {
             }
             None => open(None)?,
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| e.to_string())?;
 
         let size = window.inner_size();
         let mut config = surface
@@ -514,6 +577,7 @@ impl Gfx {
             antialiasing: true,
             cache: HashMap::new(),
             transform: Affine::IDENTITY,
+            warp: None,
             present_modes,
             backend,
             capture: false,
@@ -612,6 +676,13 @@ impl Gfx {
     }
 
     fn upload_rgba_with(&mut self, width: u32, height: u32, rgba: &[u8], smooth: bool, writable: bool) -> TexId {
+        let bled;
+        let rgba = if smooth && !writable {
+            bled = bleed_edges(width as usize, height as usize, rgba);
+            bled.as_deref().unwrap_or(rgba)
+        } else {
+            rgba
+        };
         let size = wgpu::Extent3d {
             width,
             height,
@@ -727,6 +798,11 @@ impl Gfx {
         self.cache.retain(|_, t| textures[t.0].is_some());
     }
 
+    /// A perspective highway for what is queued next (before the transform).
+    pub fn set_warp(&mut self, w: Option<Warp>) {
+        self.warp = w;
+    }
+
     /// Transform applied to everything queued from now on (camera / HUD zoom).
     pub fn set_transform(&mut self, m: Affine) {
         self.transform = m;
@@ -755,7 +831,51 @@ impl Gfx {
 
     /// Queue a quad with explicit per-corner UVs (used for rotated atlas frames).
     pub fn quad_uv(&mut self, tex: TexId, uv: [[f32; 2]; 4], dst: [[f32; 2]; 4], color: Color) {
+        if let Some(w) = self.warp.filter(|w| !w.billboard && w.grid > 1) {
+            let n = w.grid as usize;
+            self.warp = Some(Warp { grid: 1, ..w });
+            // A lying sprite: stretched along the highway about its middle
+            // first, so projection leaves it `lean` times its upright height.
+            let dst = if w.lean > 0.0 {
+                let cy = (dst[0][1] + dst[1][1] + dst[2][1] + dst[3][1]) / 4.0;
+                let k = w.lean / w.scale_at(cy);
+                dst.map(|p| [p[0], cy + (p[1] - cy) * k])
+            } else {
+                dst
+            };
+            let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let at = |q: &[[f32; 2]; 4], u: f32, v: f32| lerp(lerp(q[0], q[1], u), lerp(q[3], q[2], u), v);
+            for j in 0..n {
+                for i in 0..n {
+                    let (u0, u1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+                    let (v0, v1) = (j as f32 / n as f32, (j + 1) as f32 / n as f32);
+                    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
+                    self.quad_uv(tex, corners.map(|(u, v)| at(&uv, u, v)), corners.map(|(u, v)| at(&dst, u, v)), color);
+                }
+            }
+            self.warp = Some(w);
+            return;
+        }
         let start = self.vertices.len() as u32;
+        let mut fade = [1.0; 4];
+        let dst = match self.warp {
+            None => dst,
+            Some(w) if w.billboard => {
+                let c = [(dst[0][0] + dst[1][0] + dst[2][0] + dst[3][0]) / 4.0, (dst[0][1] + dst[1][1] + dst[2][1] + dst[3][1]) / 4.0];
+                let (to, s) = w.point(c);
+                fade = [w.alpha(s); 4];
+                dst.map(|p| [to[0] + (p[0] - c[0]) * s, to[1] + (p[1] - c[1]) * s])
+            }
+            Some(w) => {
+                let mut out = dst;
+                for (i, p) in dst.iter().enumerate() {
+                    let (to, s) = w.point(*p);
+                    out[i] = to;
+                    fade[i] = w.alpha(s);
+                }
+                out
+            }
+        };
         let dst = if self.transform.is_identity() {
             dst
         } else {
@@ -766,7 +886,8 @@ impl Gfx {
             self.vertices.push(Vertex {
                 pos: dst[i],
                 uv: uv[i],
-                color,
+                // A `fill` colour carries its alpha above 2.
+                color: [color[0], color[1], color[2], if color[3] >= 2.0 { 2.0 + (color[3] - 2.0) * fade[i] } else { color[3] * fade[i] }],
                 fx: self.color_offset,
             });
         }
@@ -1299,6 +1420,7 @@ impl Gfx {
     /// Start a frame by filling the canvas with `color`.
     pub fn begin(&mut self, color: Color) {
         self.transform = Affine::IDENTITY;
+        self.warp = None;
         self.blend = Blend::Normal;
         self.stencil_mode = StencilMode::Draw;
         self.stencil_level = 0;
@@ -1341,5 +1463,71 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&m)
             .expect("sprite shader validates");
+    }
+}
+
+/// See-through pixels next to visible ones take their neighbours' colour.
+/// OpenFL premultiplies, so a smoothed edge never shows the colour stored in
+/// fully transparent pixels; we blend straight alpha, where a sheet saved with
+/// white there (Psych mods' characters, often) gets a thin white outline.
+/// `None` when nothing needs changing.
+fn bleed_edges(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if rgba.len() < w * h * 4 || w == 0 || h == 0 {
+        return None;
+    }
+    let alpha = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
+    let mut out: Option<Vec<u8>> = None;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if rgba[i + 3] != 0 {
+                continue;
+            }
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            let mut add = |nx: usize, ny: usize| {
+                if alpha(nx, ny) != 0 {
+                    let j = (ny * w + nx) * 4;
+                    r += rgba[j] as u32;
+                    g += rgba[j + 1] as u32;
+                    b += rgba[j + 2] as u32;
+                    n += 1;
+                }
+            };
+            if x > 0 {
+                add(x - 1, y);
+            }
+            if x + 1 < w {
+                add(x + 1, y);
+            }
+            if y > 0 {
+                add(x, y - 1);
+            }
+            if y + 1 < h {
+                add(x, y + 1);
+            }
+            if n == 0 {
+                continue;
+            }
+            let c = [(r / n) as u8, (g / n) as u8, (b / n) as u8];
+            if rgba[i..i + 3] == c {
+                continue;
+            }
+            let o = out.get_or_insert_with(|| rgba.to_vec());
+            o[i..i + 3].copy_from_slice(&c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod bleed_tests {
+    #[test]
+    fn transparent_white_takes_the_edge_colour() {
+        // 3x1: red, transparent white, transparent white.
+        let px = [255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 255, 0];
+        let out = super::bleed_edges(3, 1, &px).unwrap();
+        assert_eq!(&out[4..8], &[255, 0, 0, 0]);
+        assert_eq!(&out[8..12], &[255, 255, 255, 0]);
+        assert!(super::bleed_edges(1, 1, &[1, 2, 3, 0]).is_none());
     }
 }

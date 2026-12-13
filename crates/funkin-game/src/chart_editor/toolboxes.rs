@@ -1388,7 +1388,7 @@ fn playtest(ed: &mut ChartEditor, ui: &mut Ui, dt: f32) {
         ("Bot Play mode", "Whether or not the computer plays the chart for you", 1),
         ("Show Results", "Whether or not the results screen is shown after the song finishes", 2),
         ("Start at Current time", "Starts the song at current time from the chart editor when playtesting", 3),
-        ("Enable Song Scripts", "Enable .hxc scripts tied to the given song", 4),
+        ("Enable Song Scripts", "Enable .tape scripts tied to the given song", 4),
         ("Use Editor Audio Settings", "Makes the playtest audio use the same volumes as the audio settings", 5),
     ];
     let mut save = false;

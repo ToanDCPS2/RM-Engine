@@ -1,11 +1,12 @@
-//! Psych Engine mod → V-Slice mod converter.
+//! Psych Engine mod → RM Engine mod converter.
 //!
 //! Makes a second mod folder next to the Psych one with what's needed to
 //! play its songs here: charts and audio, characters, stages (Psych 1.0
 //! JSON objects or the layout of a Lua stage), story weeks, and replaced
-//! menu art (title logo and girlfriend, main menu buttons). Scripts, custom
-//! events and note types aren't converted; `conversion-report.txt` in the
-//! new mod lists what was left out.
+//! menu art (title logo and girlfriend, main menu buttons), and Lua scripts
+//! (translated to Mixtape by `lua2tape`, see [`lua`]). HScript, shaders and
+//! what the Lua translation can't do are left out; `conversion-report.txt`
+//! in the new mod lists it.
 //!
 //! Psych places a character's top-left at the stage slot plus its
 //! `position`; V-Slice centres the feet on the slot. The converted stage
@@ -15,8 +16,11 @@
 //! hitbox are baked into its animation offsets against that shift.
 
 mod chart;
-mod character;
+pub(crate) mod character;
+pub(crate) mod hscript;
+mod lua;
 mod menus;
+mod settings;
 mod stage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -58,17 +62,17 @@ impl Progress {
         self.label.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
-    fn set(&self, label: impl Into<String>) {
+    pub(crate) fn set(&self, label: impl Into<String>) {
         if let Ok(mut l) = self.label.lock() {
             *l = label.into();
         }
     }
 
-    fn add_total(&self, n: usize) {
+    pub(crate) fn add_total(&self, n: usize) {
         self.total.fetch_add(n, Ordering::Relaxed);
     }
 
-    fn tick(&self) {
+    pub(crate) fn tick(&self) {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -82,6 +86,10 @@ pub struct Outcome {
     pub characters: usize,
     pub stages: usize,
     pub weeks: usize,
+    /// Scripts translated to Mixtape.
+    pub scripts: usize,
+    /// What it was converted from ("Psych Engine", "V-Slice").
+    pub from: &'static str,
     /// Lines of `conversion-report.txt` worth showing.
     pub notes: Vec<String>,
 }
@@ -199,6 +207,8 @@ pub(crate) struct Ctx<'a> {
     pub characters: BTreeMap<String, character::Converted>,
     /// Report lines, by section.
     pub report: BTreeMap<&'static str, BTreeSet<String>>,
+    /// The mod has Lua scripts: charts keep the events they might handle.
+    pub lua_events: bool,
 }
 
 impl Ctx<'_> {
@@ -270,10 +280,10 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
     let folder = src.file_name().map(|f| f.to_string_lossy().into_owned()).ok_or("bad mod folder")?;
     let pack = read_json(&src.join("pack.json"));
     let title = pack.as_ref().and_then(|p| p.get("name")).map(text).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| folder.clone());
-    let mut dst_name = format!("{folder} (V-Slice)");
+    let mut dst_name = format!("{folder} (RM Engine)");
     let mut n = 2;
     while parent.join(&dst_name).exists() {
-        dst_name = format!("{folder} (V-Slice {n})");
+        dst_name = format!("{folder} (RM Engine {n})");
         n += 1;
     }
     let tmp = parent.join(format!(".{dst_name}.converting"));
@@ -287,6 +297,7 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         mod_images: HashSet::new(),
         characters: BTreeMap::new(),
         report: BTreeMap::new(),
+        lua_events: false,
     };
     let result = run(&mut ctx, pack.as_ref(), progress);
     match result {
@@ -330,7 +341,9 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
             progress.tick();
             continue;
         }
-        copy_file(&from, &ctx.out.join(dir).join(rel))?;
+        // Videos go where the engine plays them from (`videos/videos/`).
+        let to = if *dir == "videos" { ctx.out.join("videos/videos").join(rel) } else { ctx.out.join(dir).join(rel) };
+        copy_file(&from, &to)?;
         if dir == "images" {
             let key = rel.rsplit_once('.').map_or(rel.as_str(), |(k, _)| k).to_owned();
             // Base `shared` art wins over the root for a bare key, so a
@@ -374,8 +387,20 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
             Ok(s) => songs.push(s),
             Err(e) => ctx.note("Skipped", format!("song {id}: {e}")),
         }
+        // Psych dialogue files (`startDialogue('dialogue')` reads `data/<song>/dialogue.json`):
+        // kept as they are, in `data/psych/<song>/`, for the engine's Psych dialogue box.
+        for (name, path) in json_files(dir) {
+            let is_dialogue = read_json(&path).is_some_and(|v| v.get("dialogue").is_some_and(Value::is_array));
+            if is_dialogue {
+                copy_file(&path, &ctx.out.join("data/psych").join(&id).join(format!("{name}.json")))?;
+            }
+        }
         progress.tick();
     }
+    let lua_scripts = lua::find(src, &songs);
+    let hx_scripts = lua::find_ext(src, &songs, ".hx");
+    ctx.lua_events = !lua_scripts.is_empty() || !hx_scripts.is_empty();
+    progress.add_total(lua_scripts.len());
     let mut roles: HashMap<String, BTreeMap<Role, usize>> = HashMap::new();
     for s in &songs {
         let r = &s.reference;
@@ -390,6 +415,14 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
             if let Some(c) = c {
                 *roles.entry(c.clone()).or_default().entry(role).or_default() += 1;
             }
+        }
+    }
+    // Characters only the Lua brings in: `addCharacterToList(name, type)` and the
+    // game over's `characterName` (which takes the player's place).
+    for (rel, _) in &lua_scripts {
+        let Ok(text) = fs::read_to_string(src.join(rel)) else { continue };
+        for (name, role) in lua::character_roles(&text) {
+            *roles.entry(name).or_default().entry(role).or_default() += 1;
         }
     }
 
@@ -469,6 +502,23 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         menus::hidden_level(ctx, &loose)?;
     }
 
+    progress.set("Translating Lua scripts");
+    let scripts = lua::convert(ctx, &lua_scripts) + hscript::convert(ctx, &hx_scripts);
+    settings::convert(ctx);
+    // Shaders (`shaders/*.frag` / `.vert`): Lua scripts load them by name.
+    let shaders = walk(&src.join("shaders"));
+    for rel in &shaders {
+        if let Err(e) = copy_file(&src.join("shaders").join(rel), &ctx.out.join("shaders").join(rel)) {
+            ctx.note("Shaders", format!("{rel}: {e}"));
+        }
+    }
+    if !shaders.is_empty() {
+        ctx.note("Shaders", format!("{} shader files kept for the Lua scripts", shaders.len()));
+    }
+    for _ in &lua_scripts {
+        progress.tick();
+    }
+
     progress.set("Converting menus");
     menus::convert_menu_assets(ctx);
     progress.tick();
@@ -477,13 +527,14 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
 
     // Polymod metadata.
     let desc = pack.and_then(|p| p.get("description")).map(text).unwrap_or_default();
-    let meta = serde_json::json!({
-        "title": format!("{} (V-Slice)", ctx.title),
-        "description": if desc.trim().is_empty() { format!("Converted from the Psych Engine mod \"{}\".", ctx.title) } else { format!("{}\n\nConverted from Psych Engine by Rusted Mic.", desc.trim()) },
+    let mut meta = serde_json::json!({
+        "title": ctx.title.clone(),
+        "description": if desc.trim().is_empty() { format!("Converted from the Psych Engine mod \"{}\".", ctx.title) } else { format!("{}\n\nConverted from Psych Engine by RM Engine.", desc.trim()) },
         "api_version": crate::setup_screen::BASED_ON,
         "mod_version": "1.0.0",
         "license": "",
     });
+    crate::rm_mod::mark(&mut meta);
     write_json(&ctx.out.join("_polymod_meta.json"), &meta)?;
     menus::mod_icon(ctx);
     progress.tick();
@@ -494,6 +545,8 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         characters: ctx.characters.len(),
         stages: stage_ids.len(),
         weeks: levels,
+        scripts,
+        from: "Psych Engine",
         notes: ctx.report.iter().flat_map(|(k, v)| v.iter().map(move |l| format!("{k}: {l}"))).collect(),
     };
     write_report(ctx, &outcome)?;
@@ -523,10 +576,11 @@ pub(crate) fn resolve_character(ctx: &mut Ctx, id: Option<&str>, role: Role) -> 
 
 fn write_report(ctx: &Ctx, o: &Outcome) -> Result<(), String> {
     let mut s = format!(
-        "Converted from the Psych Engine mod \"{}\" by Rusted Mic.\n\n{} songs, {} characters, {} stages, {} story weeks.\n\n\
-         Lua and HScript scripts, custom events, custom note types and shaders are not converted:\n\
-         the songs play without them.\n",
-        ctx.title, o.songs, o.characters, o.stages, o.weeks
+        "Converted from the Psych Engine mod \"{}\" by RM Engine.\n\n{} songs, {} characters, {} stages, {} story weeks, {} Lua scripts.\n\n\
+         Lua scripts are translated to Mixtape (scripts/psych/); what they use that RM Engine\n\
+         doesn't do yet is listed below and skipped when they run. HScript scripts\n\
+         are not converted: the songs play without them.\n",
+        ctx.title, o.songs, o.characters, o.stages, o.weeks, o.scripts
     );
     for (section, lines) in &ctx.report {
         s.push_str(&format!("\n{section}:\n"));

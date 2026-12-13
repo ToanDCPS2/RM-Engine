@@ -28,12 +28,26 @@ pub use registry::*;
 
 /// `SongRegistry.SONG_METADATA_VERSION`: what the chart editor writes.
 pub const SONG_METADATA_VERSION: &str = "2.2.4";
+
+/// Base-game songs RM Engine leaves out: the LE SSERAFIM collaboration week
+/// ("Spaghetti"), whose music is licensed from outside the game. They are
+/// hidden from every menu, refuse to load, and setup doesn't pack their files.
+pub const DROPPED_SONGS: &[&str] = &["spaghetti"];
+/// Story levels left out with them.
+pub const DROPPED_LEVELS: &[&str] = &["sserafim"];
+
+/// Is this asset path (relative to `assets/`) part of a dropped song's
+/// files? Setup skips these.
+pub fn is_dropped_asset(rel: &str) -> bool {
+    let p = rel.replace('\\', "/").to_ascii_lowercase();
+    p.contains("sserafim") || p.contains("spaghetti")
+}
 /// `SongRegistry.SONG_CHART_DATA_VERSION`.
 pub const SONG_CHART_DATA_VERSION: &str = "2.0.0";
 
 /// `SongRegistry.DEFAULT_GENERATEDBY` (`'${Constants.TITLE} - ${Constants.VERSION}'`).
 pub fn default_generated_by() -> String {
-    format!("Rusted Mic - {}", env!("CARGO_PKG_VERSION"))
+    format!("RM Engine - {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Maps keyed by difficulty are written in `Constants.DEFAULT_DIFFICULTY_LIST_FULL`
@@ -144,7 +158,7 @@ pub enum SongError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("{path}: unsupported data version {found} (this port supports {supported})")]
+    #[error("{path}: unsupported data version {found} (RM Engine supports {supported})")]
     UnsupportedVersion {
         path: std::path::PathBuf,
         found: String,
@@ -152,6 +166,8 @@ pub enum SongError {
     },
     #[error("song '{0}' was not found")]
     NotFound(String),
+    #[error("song '{0}' isn't part of RM Engine")]
+    Dropped(String),
     #[error("song '{song}' has no chart for difficulty '{difficulty}' (variation '{variation}')")]
     MissingDifficulty {
         song: String,
@@ -205,5 +221,19 @@ pub fn variation_suffix(variation: &str) -> String {
         String::new()
     } else {
         format!("-{variation}")
+    }
+}
+
+#[cfg(test)]
+mod dropped_tests {
+    use super::is_dropped_asset;
+
+    #[test]
+    fn spaghetti_files_are_left_out() {
+        assert!(is_dropped_asset("data/songs/spaghetti/spaghetti-chart.json"));
+        assert!(is_dropped_asset(r"sserafim\songs\spaghetti\Inst.ogg"));
+        assert!(is_dropped_asset("shared/images/characters/sserafim/sserafim-gf/Animation.json"));
+        assert!(!is_dropped_asset("data/songs/bopeebo/bopeebo-chart.json"));
+        assert!(!is_dropped_asset("scripts/players/backcards/backcard-bf.hxc"));
     }
 }

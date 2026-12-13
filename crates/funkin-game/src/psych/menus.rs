@@ -86,7 +86,12 @@ pub fn convert_week(ctx: &mut Ctx, id: &str, w: &Value, converted: &[String]) ->
     };
     let bg_name = w.get("weekBackground").map(text).unwrap_or_default();
     let bg_key = format!("menubackgrounds/menu_{bg_name}");
-    let background = if !bg_name.is_empty() && ctx.mod_images.contains(&bg_key) { bg_key } else { "#F9CF51".to_owned() };
+    // Psych finds it on Windows whatever its case (`annie` for `menu_Annie.png`).
+    let found = ctx.mod_images.iter().find(|k| **k == bg_key).or_else(|| ctx.mod_images.iter().find(|k| k.eq_ignore_ascii_case(&bg_key)));
+    let background = match found {
+        Some(k) if !bg_name.is_empty() => k.clone(),
+        _ => "#F9CF51".to_owned(),
+    };
     let mut props = vec![];
     for (slot, name) in w.get("weekCharacters").and_then(Value::as_array).into_iter().flatten().map(text).enumerate() {
         if name.trim().is_empty() {
@@ -116,6 +121,7 @@ pub fn convert_week(ctx: &mut Ctx, id: &str, w: &Value, converted: &[String]) ->
         "visible": !w.get("hideStoryMode").and_then(Value::as_bool).unwrap_or(false),
         "background": background,
         "props": props,
+        "clearProps": true,
     });
     if w.get("hideFreeplay").and_then(Value::as_bool).unwrap_or(false) {
         ctx.note("Weeks", format!("{id}: hidden from Psych's freeplay, but shown here"));
@@ -202,7 +208,7 @@ pub fn convert_menu_assets(ctx: &mut Ctx) {
             let meta = json!({
                 "version": "2.0.0", "songName": "Freaky Menu", "artist": ctx.title, "looped": true, "timeFormat": "ms",
                 "timeChanges": [{ "t": 0, "bpm": bpm, "n": 4, "d": 4, "bt": [4, 4, 4, 4] }],
-                "generatedBy": "Rusted Mic Psych Engine converter",
+                "generatedBy": "RM Engine Psych Engine converter",
             });
             let _ = super::write_json(&dst.with_file_name("freakyMenu-metadata.json"), &meta);
         }

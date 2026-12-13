@@ -108,6 +108,13 @@ pub struct App {
     /// The editor while its chart is playtested, the botplay setting to restore,
     /// and whether finishing shows the results screen (`playtestShowResults`).
     editor_stash: Option<(crate::chart_editor::ChartEditor, bool, bool)>,
+    /// The character editor: it takes the whole window.
+    char_editor: Option<crate::char_editor::CharacterEditor>,
+    /// The character editor while its character is tested in a song, the
+    /// botplay setting to restore and the mod layers to put back.
+    char_stash: Option<(crate::char_editor::CharacterEditor, bool, Vec<std::path::PathBuf>)>,
+    /// The stage editor: it takes the whole window.
+    stage_editor: Option<crate::stage_editor::StageEditor>,
     /// The window title the chart editor last set.
     editor_title: Option<String>,
     /// Dev: save the next frame to this file (`eshot=`).
@@ -271,6 +278,9 @@ pub fn run(
         debug_menu: None,
         chart_editor: None,
         editor_stash: None,
+        char_editor: None,
+        stage_editor: None,
+        char_stash: None,
         editor_title: None,
         dev_shot: None,
         remembered: None,
@@ -382,6 +392,7 @@ impl App {
     /// Run the setup screen for one frame. Returns true while setup is active.
     #[cfg(feature = "importer")]
     fn setup_frame(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.setup_dev(event_loop);
         let Some((screen, gfx)) = self.setup.as_mut() else { return false };
         let now = Instant::now();
         let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).min(0.1);
@@ -390,9 +401,71 @@ impl App {
         if let Some(g) = gfx.as_mut() {
             screen.draw(g);
             g.present();
+            if let Some(path) = self.dev_shot.take() {
+                if let Some((w, h, rgba)) = g.take_capture() {
+                    if let Err(e) = image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8) {
+                        log::warn!("shot {path}: {e}");
+                    }
+                }
+            }
         }
         self.setup_action(action, event_loop);
         true
+    }
+
+    /// `RUSTED_MIC_DEV=setup,...` steps on the setup screen (timed by its
+    /// clock): `mouse=X:Y`, `click`, `wheel=N`, `key=enter|escape|down|end|d|b`,
+    /// `shot=PATH`, `quit`.
+    #[cfg(feature = "importer")]
+    fn setup_dev(&mut self, event_loop: &ActiveEventLoop) {
+        use crate::setup_screen::SetupAction;
+        use winit::keyboard::KeyCode;
+        if !std::env::var("RUSTED_MIC_DEV").is_ok_and(|v| v.starts_with("setup")) {
+            return;
+        }
+        let Some((s, gfx)) = self.setup.as_mut() else { return };
+        if self.dev.first().is_some_and(|(c, _)| c == "setup") {
+            self.dev.remove(0);
+        }
+        let Some((cmd, at)) = self.dev.first().cloned() else { return };
+        if s.time() < at {
+            return;
+        }
+        self.dev.remove(0);
+        let action = match cmd.as_str() {
+            "click" => s.click(),
+            "quit" => SetupAction::Quit,
+            c => {
+                if let Some(v) = c.strip_prefix("mouse=") {
+                    let (x, y) = v.split_once(':').unwrap_or((v, "0"));
+                    s.mouse_moved(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                    SetupAction::None
+                } else if let Some(v) = c.strip_prefix("wheel=") {
+                    s.wheel(v.parse().unwrap_or(0.0));
+                    SetupAction::None
+                } else if let Some(v) = c.strip_prefix("key=") {
+                    let code = match v {
+                        "enter" => Some(KeyCode::Enter),
+                        "escape" => Some(KeyCode::Escape),
+                        "down" => Some(KeyCode::ArrowDown),
+                        "end" => Some(KeyCode::End),
+                        "d" => Some(KeyCode::KeyD),
+                        "b" => Some(KeyCode::KeyB),
+                        _ => None,
+                    };
+                    code.map_or(SetupAction::None, |k| s.key(k))
+                } else if let Some(v) = c.strip_prefix("shot=") {
+                    if let Some(g) = gfx.as_mut() {
+                        g.request_capture();
+                    }
+                    self.dev_shot = Some(v.to_owned());
+                    SetupAction::None
+                } else {
+                    SetupAction::None
+                }
+            }
+        };
+        self.setup_action(action, event_loop);
     }
 
     #[cfg(feature = "importer")]
@@ -440,7 +513,7 @@ impl App {
         let now = Instant::now();
         let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).min(0.1);
         self.last_frame = Some(now);
-        l.update(dt);
+        l.update(dt, gfx.as_mut());
         if let Some(g) = gfx.as_mut() {
             l.draw(g);
             g.present();
@@ -455,7 +528,8 @@ impl App {
     }
 
     /// `RUSTED_MIC_DEV=launcher,...` steps on the launcher (timed by its clock):
-    /// `mouse=X:Y`, `click`, `wheel=N`, `shot=PATH`, `play`, `quit`.
+    /// `mouse=X:Y`, `click`, `click=X:Y`, `wheel=N`, `type=TEXT`, `key=enter|esc|backspace`,
+    /// `shot=PATH`, `play`, `quit`.
     fn launcher_dev(&mut self, event_loop: &ActiveEventLoop) {
         let Some((l, gfx)) = self.launcher.as_mut() else { return };
         if self.dev.first().is_some_and(|(c, _)| c == "launcher") {
@@ -468,6 +542,13 @@ impl App {
         self.dev.remove(0);
         let action = match cmd.as_str() {
             "click" => l.click(),
+            c if c.starts_with("click=") => {
+                // Move and click in one step (the real cursor can't get in between).
+                let v = &c["click=".len()..];
+                let (x, y) = v.split_once(':').unwrap_or((v, "0"));
+                l.mouse_moved(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                l.click()
+            }
             "play" => crate::launcher::LauncherAction::Play,
             "quit" => crate::launcher::LauncherAction::Quit,
             c => {
@@ -476,6 +557,17 @@ impl App {
                     l.mouse_moved(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
                 } else if let Some(v) = c.strip_prefix("wheel=") {
                     l.wheel(v.parse().unwrap_or(0.0));
+                } else if let Some(v) = c.strip_prefix("type=") {
+                    l.key(winit::keyboard::KeyCode::KeyA, Some(v), false);
+                } else if let Some(v) = c.strip_prefix("key=") {
+                    let code = match v {
+                        "enter" => winit::keyboard::KeyCode::Enter,
+                        "backspace" => winit::keyboard::KeyCode::Backspace,
+                        _ => winit::keyboard::KeyCode::Escape,
+                    };
+                    let action = l.key(code, None, false);
+                    self.launcher_action(action, event_loop);
+                    return;
                 } else if let Some(v) = c.strip_prefix("shot=") {
                     if let Some(g) = gfx.as_mut() {
                         g.request_capture();
@@ -560,6 +652,9 @@ impl App {
             forever_hud: s.forever_hud,
             forever_health_bar: s.forever_hud,
             forever_strums: s.forever_hud,
+            note_highway: s.note_highway,
+            angled_notes: s.highway_angled_notes,
+            drum: s.drum_mode && !s.note_highway,
             leather_health_bar: s.leather_hud,
             strumline_bg: s.strumline_background as f32 / 100.0,
             note_splashes: s.note_splashes,
@@ -606,7 +701,7 @@ impl App {
         let scope = l.gfx.end_scope();
         match scene {
             Ok(mut scene) => {
-                l.gfx.window().set_title(&format!("Rusted Mic - {}", scene.title));
+                l.gfx.window().set_title(&format!("RM Engine - {}", scene.title));
                 self.sticker_pack = resolve_pack(&self.assets, scene.sticker_pack.as_deref(), &scene.player);
                 self.results_sticker_pack = match scene.song_sticker_pack(&self.audio) {
                     Some(p) => resolve_pack(&self.assets, p.as_deref(), &scene.player),
@@ -651,7 +746,7 @@ impl App {
         }
         self.state.apply(t);
         if let Some(l) = &self.loaded {
-            l.gfx.window().set_title("Rusted Mic");
+            l.gfx.window().set_title("RM Engine");
         }
     }
 
@@ -682,6 +777,8 @@ impl App {
             crate::pause::PauseKind::Cutscene
         } else if scene.in_conversation() {
             crate::pause::PauseKind::Conversation
+        } else if self.char_stash.is_some() {
+            crate::pause::PauseKind::CharacterTest
         } else if self.editor_stash.is_some() {
             crate::pause::PauseKind::Charting
         } else {
@@ -879,6 +976,14 @@ impl App {
                 self.open_main_menu();
                 self.act(MenuAction::OpenMods);
             }
+            "options" => {
+                self.title = None;
+                self.open_main_menu();
+                if let Some(m) = &mut self.main_menu {
+                    m.covered = true;
+                }
+                self.act(MenuAction::OpenOptionsNow);
+            }
             "credits" => {
                 self.title = None;
                 self.open_main_menu();
@@ -952,6 +1057,122 @@ impl App {
                 let parts: Vec<&str> = c["charteditor=".len()..].split('/').collect();
                 let get = |i: usize, d: &str| parts.get(i).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| d.to_owned());
                 self.open_chart_editor(Some((get(0, "tutorial"), get(1, "normal"), get(2, "default"), 0.0)));
+            }
+            // The character editor: `chareditor` (start screen) or `chareditor=<id>`;
+            // the `e...=` steps below drive it too.
+            "chareditor" => {
+                self.title = None;
+                self.open_char_editor(None);
+            }
+            c if c.starts_with("chareditor=") => {
+                self.title = None;
+                let id = c["chareditor=".len()..].to_owned();
+                self.open_char_editor(Some(&id));
+            }
+            // The stage editor: `stageeditor` (start screen) or `stageeditor=<id>`;
+            // the `e...=` steps drive it, plus `esave=<file>` to write the stage there.
+            "stageeditor" => {
+                self.title = None;
+                self.open_stage_editor(None);
+            }
+            c if c.starts_with("stageeditor=") => {
+                self.title = None;
+                let id = c["stageeditor=".len()..].to_owned();
+                self.open_stage_editor(Some(&id));
+            }
+            c if c.starts_with('e') && c.contains('=') && self.stage_editor.is_some() => {
+                let (k, v) = c.split_once('=').unwrap_or_default();
+                let nums: Vec<f32> = v.split('/').filter_map(|x| x.parse().ok()).collect();
+                let Some(ed) = self.stage_editor.as_mut() else { return };
+                match k {
+                    "ekey" => {
+                        let keys: Vec<KeyCode> = v.split('+').filter_map(|n| match n.to_lowercase().as_str() {
+                            "ctrl" => Some(KeyCode::ControlLeft),
+                            "shift" => Some(KeyCode::ShiftLeft),
+                            "alt" => Some(KeyCode::AltLeft),
+                            other => crate::settings::key_from_id(other),
+                        }).collect();
+                        for k in &keys {
+                            ed.on_key(*k, true, false, None);
+                        }
+                        for k in keys.iter().rev() {
+                            ed.on_key(*k, false, false, None);
+                        }
+                    }
+                    "etext" => {
+                        for ch in v.chars() {
+                            ed.on_key(KeyCode::F24, true, false, Some(&ch.to_string()));
+                            ed.on_key(KeyCode::F24, false, false, None);
+                        }
+                    }
+                    "emove" if nums.len() >= 2 => ed.on_mouse_move(nums[0], nums[1]),
+                    "edown" => ed.on_mouse_button(nums.first().copied().unwrap_or(0.0) as usize, true),
+                    "eup" => ed.on_mouse_button(nums.first().copied().unwrap_or(0.0) as usize, false),
+                    "eclick" if nums.len() >= 2 => {
+                        ed.on_mouse_move(nums[0], nums[1]);
+                        let b = nums.get(2).copied().unwrap_or(0.0) as usize;
+                        ed.on_mouse_button(b, true);
+                        ed.on_mouse_button(b, false);
+                    }
+                    "ewheel" => ed.on_wheel(nums.first().copied().unwrap_or(0.0)),
+                    "edrop" => ed.on_file_drop(std::path::PathBuf::from(v)),
+                    "esave" => {
+                        ed.write_to(std::path::Path::new(v), None, false);
+                        log::info!("stage editor: music playing: {}", ed.music_playing());
+                    }
+                    "eshot" => {
+                        if let Some(l) = self.loaded.as_mut() {
+                            l.gfx.request_capture();
+                        }
+                        self.dev_shot = Some(v.to_owned());
+                    }
+                    _ => log::warn!("RUSTED_MIC_DEV: unknown step '{c}'"),
+                }
+            }
+            c if c.starts_with('e') && c.contains('=') && self.char_editor.is_some() => {
+                let (k, v) = c.split_once('=').unwrap_or_default();
+                let nums: Vec<f32> = v.split('/').filter_map(|x| x.parse().ok()).collect();
+                let Some(ed) = self.char_editor.as_mut() else { return };
+                match k {
+                    "ekey" => {
+                        let keys: Vec<KeyCode> = v.split('+').filter_map(|n| match n.to_lowercase().as_str() {
+                            "ctrl" => Some(KeyCode::ControlLeft),
+                            "shift" => Some(KeyCode::ShiftLeft),
+                            "alt" => Some(KeyCode::AltLeft),
+                            other => crate::settings::key_from_id(other),
+                        }).collect();
+                        for k in &keys {
+                            ed.on_key(*k, true, false, None);
+                        }
+                        for k in keys.iter().rev() {
+                            ed.on_key(*k, false, false, None);
+                        }
+                    }
+                    "etext" => {
+                        for ch in v.chars() {
+                            ed.on_key(KeyCode::F24, true, false, Some(&ch.to_string()));
+                            ed.on_key(KeyCode::F24, false, false, None);
+                        }
+                    }
+                    "emove" if nums.len() >= 2 => ed.on_mouse_move(nums[0], nums[1]),
+                    "edown" => ed.on_mouse_button(nums.first().copied().unwrap_or(0.0) as usize, true),
+                    "eup" => ed.on_mouse_button(nums.first().copied().unwrap_or(0.0) as usize, false),
+                    "eclick" if nums.len() >= 2 => {
+                        ed.on_mouse_move(nums[0], nums[1]);
+                        let b = nums.get(2).copied().unwrap_or(0.0) as usize;
+                        ed.on_mouse_button(b, true);
+                        ed.on_mouse_button(b, false);
+                    }
+                    "ewheel" => ed.on_wheel(nums.first().copied().unwrap_or(0.0)),
+                    "edrop" => ed.on_file_drop(std::path::PathBuf::from(v)),
+                    "eshot" => {
+                        if let Some(l) = self.loaded.as_mut() {
+                            l.gfx.request_capture();
+                        }
+                        self.dev_shot = Some(v.to_owned());
+                    }
+                    _ => log::warn!("RUSTED_MIC_DEV: unknown step '{c}'"),
+                }
             }
             c if c.starts_with('e') && c.contains('=') && self.chart_editor.is_some() => {
                 let (k, v) = c.split_once('=').unwrap_or_default();
@@ -1088,7 +1309,7 @@ impl App {
             }
             MenuAction::OpenOptionsNow => {
                 let Some(l) = self.loaded.as_mut() else { return };
-                match Options::new(&mut l.gfx, &self.assets, &self.settings) {
+                match Options::new(&mut l.gfx, &self.assets, &self.settings, &self.audio, self.pads.connected()) {
                     Ok(o) => self.options = Some(o),
                     Err(e) => {
                         log::error!("options: {e}");
@@ -1316,7 +1537,7 @@ impl App {
         if self.stickers.is_some() {
             return;
         }
-        if self.editor_stash.is_some() {
+        if self.in_editor_test() {
             // A playtest goes straight back to the editor.
             self.return_to_editor();
             return;
@@ -1332,7 +1553,7 @@ impl App {
     /// The stickers cover the screen: switch to the menu underneath.
     fn sticker_switch(&mut self, exit: StickerExit) {
         self.deaths = 0;
-        if self.editor_stash.is_some() {
+        if self.in_editor_test() {
             self.return_to_editor();
             return;
         }
@@ -1503,6 +1724,24 @@ impl App {
             ed.on_key(code, pressed, ev.repeat, ev.text.as_deref());
             return;
         }
+        if self.char_editor.is_some() {
+            let pressed = ev.state == ElementState::Pressed;
+            if pressed && !ev.repeat && matches!(code, KeyCode::F11 | KeyCode::F2 | KeyCode::F3) && self.global_key(code) {
+                return;
+            }
+            let Some(ed) = &mut self.char_editor else { return };
+            ed.on_key(code, pressed, ev.repeat, ev.text.as_deref());
+            return;
+        }
+        if self.stage_editor.is_some() {
+            let pressed = ev.state == ElementState::Pressed;
+            if pressed && !ev.repeat && matches!(code, KeyCode::F11 | KeyCode::F2 | KeyCode::F3) && self.global_key(code) {
+                return;
+            }
+            let Some(ed) = &mut self.stage_editor else { return };
+            ed.on_key(code, pressed, ev.repeat, ev.text.as_deref());
+            return;
+        }
         self.on_input(code, ev.state == ElementState::Pressed, ev.repeat, at);
     }
 
@@ -1570,6 +1809,9 @@ impl App {
         }
         if let (GameState::Play(_), Some(scene), Some(k)) = (&self.state, self.play.as_mut(), crate::scripting::flx_key_code(code)) {
             scene.script_key(k, pressed);
+        }
+        if let (GameState::Play(_), Some(scene), Some(b)) = (&self.state, self.play.as_mut(), crate::pad::flx_pad_id(code)) {
+            scene.script_pad(b, pressed);
         }
 
         // Releases: gameplay and the options menu care about them.
@@ -1696,7 +1938,7 @@ impl App {
             }
             if self.settings.controls.is(Control::DebugChart, code) || code == KeyCode::Digit7 {
                 // Redirect to the chart editor at this song (or back to it from a playtest).
-                if self.editor_stash.is_some() {
+                if self.editor_stash.is_some() || self.char_stash.is_some() {
                     self.return_to_editor();
                 } else {
                     let target = (scene.request.song_id.clone(), scene.request.difficulty.clone(), scene.request.variation.clone(), self.audio.song_time_at(at));
@@ -1734,6 +1976,14 @@ impl App {
                     crate::menus::debug_menu::DebugAction::ChartEditor => {
                         self.debug_menu = None;
                         self.open_chart_editor(None);
+                    }
+                    crate::menus::debug_menu::DebugAction::CharacterEditor => {
+                        self.debug_menu = None;
+                        self.open_char_editor(None);
+                    }
+                    crate::menus::debug_menu::DebugAction::StageEditor => {
+                        self.debug_menu = None;
+                        self.open_stage_editor(None);
                     }
                 }
             }
@@ -1853,6 +2103,20 @@ impl App {
                 return;
             }
         }
+        if self.char_editor.is_some() {
+            self.run_dev();
+            if self.char_editor.is_some() {
+                self.char_editor_frame(dt);
+                return;
+            }
+        }
+        if self.stage_editor.is_some() {
+            self.run_dev();
+            if self.stage_editor.is_some() {
+                self.stage_editor_frame(dt);
+                return;
+            }
+        }
         self.update_wiggle();
         self.poll_pads();
         if let Some(g) = &mut self.ghost {
@@ -1875,8 +2139,16 @@ impl App {
         if let (GameState::Play(_), Some(scene), None, false) = (&self.state, self.play.as_mut(), &self.pause, frozen) {
             let l = self.loaded.as_mut().unwrap();
             let skin = if scene.note_style == l.skin.id { &l.skin } else { l.skins.get(&scene.note_style).unwrap_or(&l.skin) };
+            scene.set_pad_connected(self.pads.connected());
             match scene.update(&mut l.gfx, &self.audio, skin) {
                 PlayOutcome::Running => {}
+                PlayOutcome::Restart => {
+                    let (req, practice) = (scene.request.clone(), scene.practice());
+                    self.restarting = true;
+                    self.restart_vwoosh = true;
+                    self.start_song(req, practice);
+                }
+                PlayOutcome::Exit => self.exit_with_stickers(StickerExit::Pause),
                 PlayOutcome::Died => {
                     // PlayState: the song stops and GameOverSubState opens over the stage.
                     self.deaths += 1;
@@ -1896,17 +2168,22 @@ impl App {
                         }
                     }
                     if let Some(l) = &self.loaded {
-                        l.gfx.window().set_title("Rusted Mic");
+                        l.gfx.window().set_title("RM Engine");
                     }
                 }
-                PlayOutcome::Finished if self.editor_stash.as_ref().is_some_and(|e| !e.2) => {
+                // `zoomIntoResultsScreen` first when the results come next (not
+                // between a week's songs, nor from a chart editor playtest).
+                PlayOutcome::Finished if !(self.editor_stash.is_some() || self.char_stash.is_some()) && !scene.zooming_into_results() && !(scene.request.is_story && !scene.request.playlist.is_empty()) => {
+                    scene.zoom_into_results();
+                }
+                PlayOutcome::Finished if self.editor_stash.as_ref().is_some_and(|e| !e.2) || self.char_stash.is_some() => {
                     self.return_to_editor();
                     return;
                 }
                 PlayOutcome::Finished => {
                     let s = &scene.session;
                     // ResultsStateParams from PlayState.endSong.
-                    let info = (format!("{} by {}", scene.song_name, scene.artist), scene.player.clone(), !(s.config.botplay || scene.practice() || self.editor_stash.is_some()));
+                    let info = (format!("{} by {}", scene.song_name, scene.artist), scene.player.clone(), !(s.config.botplay || scene.practice() || (self.editor_stash.is_some() || self.char_stash.is_some())));
                     let result = SongResult {
                         request: scene.request.clone(),
                         score: s.score(),
@@ -1969,7 +2246,7 @@ impl App {
         // The results screen.
         if let (GameState::Results(_), Some(r), false, Some(l)) = (&self.state, self.results.as_mut(), frozen, self.loaded.as_mut()) {
             let exit = r.update(&mut l.gfx, &self.assets, &self.audio, &mut self.music, dt as f64);
-            if exit.is_some() && self.editor_stash.is_some() {
+            if exit.is_some() && self.in_editor_test() {
                 // A playtest's results go back to the editor (an edited chart's score isn't saved).
                 self.close_results();
                 self.return_to_editor();
@@ -2351,7 +2628,7 @@ impl App {
                 self.editor_title = None;
                 self.audio.stop();
                 if let Some(l) = &self.loaded {
-                    l.gfx.window().set_title("Rusted Mic");
+                    l.gfx.window().set_title("RM Engine");
                 }
                 self.open_main_menu();
                 self.fade = Some(Fade::In { start: self.clock });
@@ -2373,8 +2650,162 @@ impl App {
         }
     }
 
+    /// Open the character editor (`open`: a character id to start on).
+    fn open_char_editor(&mut self, open: Option<&str>) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        self.music.stop(&self.audio);
+        self.audio.stop();
+        self.audio.set_paused(false);
+        let ed = crate::char_editor::CharacterEditor::new(&mut l.gfx, &self.assets, open);
+        self.editor_title = None;
+        self.char_editor = Some(ed);
+        self.state = GameState::MainMenu;
+        self.fade = None;
+    }
+
+    /// Open the stage editor (`open`: a stage id to start on).
+    fn open_stage_editor(&mut self, open: Option<&str>) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        self.music.stop(&self.audio);
+        self.audio.stop();
+        self.audio.set_paused(false);
+        let ed = crate::stage_editor::StageEditor::new(&mut l.gfx, &self.assets, open);
+        self.editor_title = None;
+        self.stage_editor = Some(ed);
+        self.state = GameState::MainMenu;
+        self.fade = None;
+    }
+
+    /// One frame of the stage editor.
+    fn stage_editor_frame(&mut self, dt: f32) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(ed) = self.stage_editor.as_mut() else { return };
+        let outcome = ed.update(dt, &mut l.gfx, &self.audio);
+        let title = ed.window_title();
+        if self.editor_title.as_deref() != Some(title.as_str()) {
+            l.gfx.window().set_title(&title);
+            self.editor_title = Some(title);
+        }
+        l.gfx.window().set_cursor(ed.cursor_icon());
+        ed.draw(&mut l.gfx);
+        l.debug.frame(dt.max(1e-4));
+        l.tray.update(&l.gfx, dt, &self.settings);
+        l.shots.update(&l.gfx, dt);
+        if !l.shots.pending {
+            l.tray.draw(&mut l.gfx, &self.settings);
+            l.debug.draw(&mut l.gfx, self.settings.debug_display, self.settings.debug_display_bg as f32 / 100.0);
+            l.shots.draw(&mut l.gfx);
+        }
+        l.gfx.present();
+        if let Some(path) = self.dev_shot.take() {
+            if let Some((w, h, rgba)) = l.gfx.take_capture() {
+                if let Err(e) = image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8) {
+                    log::warn!("eshot {path}: {e}");
+                }
+            }
+        }
+        l.shots.after_present(&mut l.gfx, &self.audio, &self.settings);
+        if let Some(crate::stage_editor::StageOutcome::Quit) = outcome {
+            self.stage_editor = None;
+            self.editor_title = None;
+            self.audio.stop();
+            if let Some(l) = &self.loaded {
+                l.gfx.window().set_title("RM Engine");
+            }
+            self.open_main_menu();
+            self.fade = Some(Fade::In { start: self.clock });
+        }
+    }
+
+    /// One frame of the character editor.
+    fn char_editor_frame(&mut self, dt: f32) {
+        let Some(l) = self.loaded.as_mut() else { return };
+        let Some(ed) = self.char_editor.as_mut() else { return };
+        let outcome = ed.update(dt, &mut l.gfx, &self.registry, &self.audio);
+        let title = ed.window_title();
+        if self.editor_title.as_deref() != Some(title.as_str()) {
+            l.gfx.window().set_title(&title);
+            self.editor_title = Some(title);
+        }
+        l.gfx.window().set_cursor(ed.cursor_icon());
+        ed.draw(&mut l.gfx);
+        l.debug.frame(dt.max(1e-4));
+        l.tray.update(&l.gfx, dt, &self.settings);
+        l.shots.update(&l.gfx, dt);
+        if !l.shots.pending {
+            l.tray.draw(&mut l.gfx, &self.settings);
+            l.debug.draw(&mut l.gfx, self.settings.debug_display, self.settings.debug_display_bg as f32 / 100.0);
+            l.shots.draw(&mut l.gfx);
+        }
+        l.gfx.present();
+        if let Some(path) = self.dev_shot.take() {
+            if let Some((w, h, rgba)) = l.gfx.take_capture() {
+                if let Err(e) = image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8) {
+                    log::warn!("eshot {path}: {e}");
+                }
+            }
+        }
+        l.shots.after_present(&mut l.gfx, &self.audio, &self.settings);
+        match outcome {
+            None => {}
+            Some(crate::char_editor::CharOutcome::Quit) => {
+                self.char_editor = None;
+                self.editor_title = None;
+                self.audio.stop();
+                if let Some(l) = &self.loaded {
+                    l.gfx.window().set_title("RM Engine");
+                }
+                self.open_main_menu();
+                self.fade = Some(Fade::In { start: self.clock });
+            }
+            Some(crate::char_editor::CharOutcome::Test(t)) => {
+                let t = *t;
+                let Some(ed) = self.char_editor.take() else { return };
+                let before = funkin_core::vfs::mods();
+                funkin_core::vfs::set_mods(&self.assets.root, t.layers);
+                crate::play::set_playtest(Some(t.playtest));
+                self.char_stash = Some((ed, self.botplay, before));
+                self.botplay = t.botplay;
+                self.skip_ms = None;
+                self.state = GameState::Freeplay;
+                self.start_song(t.request, false);
+                if self.play.is_none() {
+                    log::error!("character editor: the test song failed to start");
+                    self.return_to_editor();
+                    if let Some(ed) = &mut self.char_editor {
+                        ed.test_failed();
+                    }
+                }
+            }
+        }
+    }
+
     /// Leave a playtest for the editor it came from.
+    /// A chart editor playtest or a character editor test is running.
+    fn in_editor_test(&self) -> bool {
+        self.editor_stash.is_some() || self.char_stash.is_some()
+    }
+
     fn return_to_editor(&mut self) {
+        if let Some((mut ed, botplay, layers)) = self.char_stash.take() {
+            self.close_pause();
+            self.audio.set_paused(false);
+            self.audio.stop();
+            self.ghost = None;
+            if let (Some(scene), Some(l)) = (self.play.take(), self.loaded.as_mut()) {
+                l.gfx.release_textures(scene.tex_mark);
+            }
+            self.editor_title = None;
+            crate::play::set_playtest(None);
+            funkin_core::vfs::set_mods(&self.assets.root, layers);
+            self.botplay = botplay;
+            self.deaths = 0;
+            self.stickers = None;
+            self.state = GameState::MainMenu;
+            ed.resume();
+            self.char_editor = Some(ed);
+            return;
+        }
         let Some((mut ed, botplay, _)) = self.editor_stash.take() else { return };
         self.close_pause();
         self.audio.set_paused(false);
@@ -2398,6 +2829,12 @@ impl App {
     fn focus_changed(&mut self, focused: bool) {
         if !focused {
             if let Some(ed) = &mut self.chart_editor {
+                ed.focus_lost();
+            }
+            if let Some(ed) = &mut self.char_editor {
+                ed.focus_lost();
+            }
+            if let Some(ed) = &mut self.stage_editor {
                 ed.focus_lost();
             }
         }
@@ -2464,7 +2901,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Rusted Mic")
+            .with_title("RM Engine")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
         let gfx = match event_loop.create_window(attrs).map_err(|e| e.to_string()).and_then(|w| Gfx::new(Arc::new(w))) {
             Ok(g) => g,
@@ -2500,6 +2937,13 @@ impl ApplicationHandler for App {
                         let (x, y) = g.to_canvas(position.x as f32, position.y as f32);
                         screen.mouse_moved(x, y);
                     }
+                    crate::setup_screen::SetupAction::None
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    screen.wheel(match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                    });
                     crate::setup_screen::SetupAction::None
                 }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => screen.click(),
@@ -2538,7 +2982,7 @@ impl ApplicationHandler for App {
                     LauncherAction::None
                 }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => screen.click(),
-                WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, repeat: false, .. }, .. } => screen.key(code),
+                WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, repeat, text, .. }, .. } => screen.key(code, text.as_deref(), repeat),
                 WindowEvent::RedrawRequested => {
                     self.launcher_dev(event_loop);
                     self.launcher_frame();
@@ -2555,6 +2999,12 @@ impl ApplicationHandler for App {
                 if let Some(ed) = self.chart_editor.as_mut().or(self.editor_stash.as_mut().map(|e| &mut e.0)) {
                     ed.on_window_close();
                 }
+                if let Some(ed) = self.char_editor.as_mut().or(self.char_stash.as_mut().map(|e| &mut e.0)) {
+                    ed.on_window_close();
+                }
+                if let Some(ed) = &mut self.stage_editor {
+                    ed.on_window_close();
+                }
                 event_loop.exit()
             }
             WindowEvent::Resized(size) => {
@@ -2564,7 +3014,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(f) => self.focus_changed(f),
             WindowEvent::DroppedFile(path) => {
-                if let Some(ed) = &mut self.chart_editor {
+                if let Some(ed) = &mut self.stage_editor {
+                    ed.on_file_drop(path);
+                } else if let Some(ed) = &mut self.char_editor {
+                    ed.on_file_drop(path);
+                } else if let Some(ed) = &mut self.chart_editor {
                     ed.on_file_drop(path, &self.audio);
                 }
             }
@@ -2575,11 +3029,17 @@ impl ApplicationHandler for App {
                 if let Some(ed) = &mut self.chart_editor {
                     ed.on_mouse_move(self.cursor.0, self.cursor.1);
                 }
+                if let Some(ed) = &mut self.char_editor {
+                    ed.on_mouse_move(self.cursor.0, self.cursor.1);
+                }
+                if let Some(ed) = &mut self.stage_editor {
+                    ed.on_mouse_move(self.cursor.0, self.cursor.1);
+                }
                 if let Some(m) = &mut self.mods {
                     m.mouse_moved(self.cursor.0, self.cursor.1);
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } if self.chart_editor.is_some() => {
+            WindowEvent::MouseInput { state, button, .. } if self.chart_editor.is_some() || self.char_editor.is_some() || self.stage_editor.is_some() => {
                 let b = match button {
                     MouseButton::Left => 0,
                     MouseButton::Right => 1,
@@ -2587,6 +3047,12 @@ impl ApplicationHandler for App {
                     _ => 3,
                 };
                 if let Some(ed) = &mut self.chart_editor {
+                    ed.on_mouse_button(b, state == ElementState::Pressed);
+                }
+                if let Some(ed) = &mut self.char_editor {
+                    ed.on_mouse_button(b, state == ElementState::Pressed);
+                }
+                if let Some(ed) = &mut self.stage_editor {
                     ed.on_mouse_button(b, state == ElementState::Pressed);
                 }
             }
@@ -2609,6 +3075,12 @@ impl ApplicationHandler for App {
                     winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
                 if let Some(ed) = &mut self.chart_editor {
+                    ed.on_wheel(notches);
+                }
+                if let Some(ed) = &mut self.char_editor {
+                    ed.on_wheel(notches);
+                }
+                if let Some(ed) = &mut self.stage_editor {
                     ed.on_wheel(notches);
                 }
                 if let (GameState::StoryMenu, Some(s), Some(l), true) = (&self.state, self.story.as_mut(), self.loaded.as_mut(), self.options.is_none()) {

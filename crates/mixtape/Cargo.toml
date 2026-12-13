@@ -1,0 +1,16 @@
+[package]
+name = "mixtape"
+description = "Mixtape (.tape): Rusted Mic's own scripting language. Rust-like, beginner friendly, compiled to bytecode."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mixtape"
+path = "src/main.rs"
+
+[dependencies]

@@ -16,6 +16,18 @@ pub struct Strumline {
     cursor: usize,
     keys_held: [bool; MAX_KEY_COUNT],
     ghost_tap_timer: f64,
+    /// Drum Mode: a hold counts as held while either key of its pair is down.
+    pub drum: bool,
+}
+
+/// Drum Mode's pairs: Down and Up play the drum's centre (0), Left and
+/// Right its rim (1). Lanes past four keep their own.
+pub fn drum_group(lane: usize) -> usize {
+    match lane {
+        1 | 2 => 0,
+        0 | 3 => 1,
+        l => l,
+    }
 }
 
 /// Something that happened to a hold note during [`Strumline::update_holds`].
@@ -43,6 +55,7 @@ impl Strumline {
             cursor: 0,
             keys_held: [false; MAX_KEY_COUNT],
             ghost_tap_timer: 0.0,
+            drum: false,
         }
     }
 
@@ -152,7 +165,13 @@ impl Strumline {
         for i in self.active_range(song_position) {
             let strum = self.notes[i].strum_time();
             let dir = self.notes[i].direction;
-            let held = self.is_key_held(dir);
+            // Drum Mode: a hold is a drumroll or balloon, played out by
+            // hitting, not holding, so letting go never drops it.
+            let held = if self.drum {
+                true
+            } else {
+                self.is_key_held(dir)
+            };
             let is_player = self.is_player;
             let Some(h) = self.notes[i].hold.as_mut() else {
                 continue;

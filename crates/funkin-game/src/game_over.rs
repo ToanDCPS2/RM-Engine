@@ -55,6 +55,12 @@ pub struct DeathCfg {
     pub cam_zoom: Option<f64>,
     /// `getDeathQuote() != null`.
     pub has_quote: bool,
+    /// Psych's `GameOverSubstate.deathSoundName` / `loopSoundName` / `endSoundName`
+    /// (set by a converted mod's Lua): `sounds/` and `music/` keys in place of the
+    /// blue-balled sound and the game over music (which then has no starting part).
+    pub sound: Option<String>,
+    pub loop_music: Option<String>,
+    pub end_music: Option<String>,
 }
 
 struct DeathMusic {
@@ -144,6 +150,15 @@ impl GameOver {
 
     /// `resolveMusicPath`: strip `-suffix` parts until a track exists.
     fn music_path(&self, assets: &Assets, ending: bool) -> Option<PathBuf> {
+        if let Some(key) = if ending { &self.cfg.end_music } else { &self.cfg.loop_music } {
+            if self.is_starting && !ending {
+                return None;
+            }
+            match find(assets, self.level.as_deref(), "music", key) {
+                Some(p) => return Some(p),
+                None => log::warn!("game over music not found: {key}"),
+            }
+        }
         let base = format!(
             "gameplay/gameover/gameOver{}",
             if ending { "End" } else if self.is_starting { "Start" } else { "" }
@@ -200,7 +215,7 @@ impl GameOver {
     /// `playBlueBalledSFX`.
     pub fn blue_balled(&mut self, audio: &Audio, assets: &Assets) {
         self.blueballed = true;
-        let key = format!("gameplay/gameover/fnf_loss_sfx{}", self.cfg.blue_ball_suffix);
+        let key = self.cfg.sound.clone().filter(|k| find(assets, self.level.as_deref(), "sounds", k).is_some()).unwrap_or_else(|| format!("gameplay/gameover/fnf_loss_sfx{}", self.cfg.blue_ball_suffix));
         match find(assets, self.level.as_deref(), "sounds", &key).and_then(|p| Pcm::load_ogg(&p).ok()) {
             Some(p) => audio.play_sfx(Arc::new(p), 1.0),
             None => log::warn!("missing blue ball sound effect: {key}"),

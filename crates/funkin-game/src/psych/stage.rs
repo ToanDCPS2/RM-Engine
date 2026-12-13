@@ -125,10 +125,22 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
         }
     }
     let (mut back, mut front) = (vec![], vec![]);
+    let mut lua_names: Vec<String> = vec![];
     if let Some(src) = lua {
-        let (b, f, skipped) = lua_props(src);
+        // Image sizes, for `getProperty('bg.width')` in the script's arithmetic.
+        let lib = directory.clone();
+        let size = |img: &str, animated: bool| -> Option<(f64, f64)> {
+            if animated {
+                if let Some(f) = sheet(ctx, img, lib.as_deref()).and_then(|s| s.frames.first().map(|f| (f.frame_w as f64, f.frame_h as f64))) {
+                    return Some(f);
+                }
+            }
+            ctx.any_image(img, "png", lib.as_deref()).and_then(|f| png_size(&f)).map(|(w, h)| (w as f64, h as f64))
+        };
+        let (b, f, skipped) = lua_props(src, &size);
         back = b;
         front = f;
+        lua_names = back.iter().chain(front.iter()).map(|p| p.name.clone()).collect();
         if skipped > 0 {
             ctx.note("Stages", format!("{id}.lua: {skipped} calls the converter can't follow (scripts aren't run)"));
         }
@@ -206,6 +218,13 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
     });
     if let Some(d) = directory {
         data["directory"] = json!(d);
+    }
+    // Psych's camera offsets, for Lua scripts (`boyfriendCameraOffset` etc.).
+    data["psychCameraOffsets"] = json!({ "boyfriend": cam[0], "opponent": cam[1], "girlfriend": cam[2] });
+    // The props the stage's Lua script makes: in Psych they join the stage
+    // only at its `addLuaSprite`, which `setObjectOrder` positions count by.
+    if !lua_names.is_empty() {
+        data["psychLuaProps"] = json!(lua_names);
     }
     super::write_json(&ctx.out.join("data/stages").join(format!("{id}.json")), &data)?;
     Ok(pixel)
@@ -452,6 +471,11 @@ fn word_spans(src: &str) -> Vec<(usize, &str)> {
 
 /// Calls `name(args)` in order.
 fn calls(code: &str) -> Vec<(String, Vec<Arg>)> {
+    calls_raw(code).into_iter().map(|(f, a)| (f, a.iter().map(|a| eval(a)).collect())).collect()
+}
+
+/// Calls `name(args)` in order, with each argument's source.
+fn calls_raw(code: &str) -> Vec<(String, Vec<String>)> {
     let mut out = vec![];
     for (at, w) in word_spans(code) {
         let after = &code[at + w.len()..];
@@ -484,7 +508,7 @@ fn calls(code: &str) -> Vec<(String, Vec<Arg>)> {
             prev = c;
         }
         let Some(end) = end else { continue };
-        out.push((w.to_owned(), split_args(&rest[..end]).iter().map(|a| eval(a)).collect()));
+        out.push((w.to_owned(), split_args(&rest[..end])));
     }
     out
 }
@@ -528,6 +552,12 @@ fn split_args(s: &str) -> Vec<String> {
 
 /// A literal, or simple arithmetic on numbers.
 fn eval(a: &str) -> Arg {
+    eval_with(a, &|_| None)
+}
+
+/// A literal, or arithmetic on numbers and the names `name` knows
+/// (variables, `screenWidth`, `getProperty('tag.width')`, ...).
+fn eval_with(a: &str, name: &dyn Fn(&str) -> Option<f64>) -> Arg {
     let a = a.trim();
     if a.len() >= 2 && (a.starts_with('"') && a.ends_with('"') || a.starts_with('\'') && a.ends_with('\'')) {
         return Arg::Str(a[1..a.len() - 1].to_owned());
@@ -537,42 +567,65 @@ fn eval(a: &str) -> Arg {
         "false" => return Arg::Bool(false),
         _ => {}
     }
-    arith(a).map_or(Arg::Other, Arg::Num)
+    arith(a, name).map_or(Arg::Other, Arg::Num)
 }
 
-/// `+ - * /` and parentheses over number literals.
-fn arith(s: &str) -> Option<f64> {
-    fn expr(t: &[char], i: &mut usize) -> Option<f64> {
-        let mut v = term(t, i)?;
+type Names<'a> = &'a dyn Fn(&str) -> Option<f64>;
+
+/// `+ - * /` and parentheses over number literals and names: `x`,
+/// `getProperty('bg.width')` (asked for as `getProperty:bg.width`).
+fn arith(s: &str, names: Names) -> Option<f64> {
+    fn expr(t: &[char], i: &mut usize, n: Names) -> Option<f64> {
+        let mut v = term(t, i, n)?;
         while *i < t.len() && (t[*i] == '+' || t[*i] == '-') {
             let op = t[*i];
             *i += 1;
-            let r = term(t, i)?;
+            let r = term(t, i, n)?;
             v = if op == '+' { v + r } else { v - r };
         }
         Some(v)
     }
-    fn term(t: &[char], i: &mut usize) -> Option<f64> {
-        let mut v = factor(t, i)?;
+    fn term(t: &[char], i: &mut usize, n: Names) -> Option<f64> {
+        let mut v = factor(t, i, n)?;
         while *i < t.len() && (t[*i] == '*' || t[*i] == '/') {
             let op = t[*i];
             *i += 1;
-            let r = factor(t, i)?;
+            let r = factor(t, i, n)?;
             v = if op == '*' { v * r } else { v / r };
         }
         Some(v)
     }
-    fn factor(t: &[char], i: &mut usize) -> Option<f64> {
+    fn factor(t: &[char], i: &mut usize, n: Names) -> Option<f64> {
         match t.get(*i)? {
             '-' => {
                 *i += 1;
-                factor(t, i).map(|v| -v)
+                factor(t, i, n).map(|v| -v)
             }
             '(' => {
                 *i += 1;
-                let v = expr(t, i)?;
+                let v = expr(t, i, n)?;
                 (t.get(*i) == Some(&')')).then(|| *i += 1)?;
                 Some(v)
+            }
+            c if c.is_ascii_alphabetic() || *c == '_' => {
+                let start = *i;
+                while *i < t.len() && (t[*i].is_ascii_alphanumeric() || t[*i] == '_' || t[*i] == '.') {
+                    *i += 1;
+                }
+                let word: String = t[start..*i].iter().collect();
+                if t.get(*i) == Some(&'(') {
+                    // getProperty('key') / getProperty("key")
+                    let close = t[*i..].iter().position(|c| *c == ')')? + *i;
+                    let inner: String = t[*i + 1..close].iter().collect();
+                    *i = close + 1;
+                    let key = inner.trim_matches(|c| c == '\'' || c == '"');
+                    return if word == "getProperty" { n(&format!("getProperty:{key}")) } else { None };
+                }
+                match word.as_str() {
+                    "screenWidth" => Some(1280.0),
+                    "screenHeight" => Some(720.0),
+                    _ => n(&word),
+                }
             }
             _ => {
                 let start = *i;
@@ -585,12 +638,41 @@ fn arith(s: &str) -> Option<f64> {
     }
     let t: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
     let mut i = 0;
-    let v = expr(&t, &mut i)?;
+    let v = expr(&t, &mut i, names)?;
     (i == t.len()).then_some(v)
 }
 
+/// A name in a Lua stage's arithmetic: a numeric variable, or
+/// `getProperty:tag.field` of a sprite made earlier (its hitbox as Psych
+/// has it: the image's size, scaled if `updateHitbox` ran).
+fn lookup(w: &str, vars: &HashMap<String, f64>, sprites: &HashMap<String, Prop>, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> Option<f64> {
+    let Some(key) = w.strip_prefix("getProperty:") else { return vars.get(w).copied() };
+    let (tag, field) = key.split_once('.')?;
+    let p = sprites.get(tag)?;
+    match field {
+        "x" => return Some(p.x),
+        "y" => return Some(p.y),
+        "alpha" => return Some(p.alpha),
+        "scale.x" => return Some(p.scale[0]),
+        "scale.y" => return Some(p.scale[1]),
+        _ => {}
+    }
+    let (fw, fh) = match &p.solid {
+        Some((w, h, _)) => (*w, *h),
+        None => size(&p.image, !p.anims.is_empty())?,
+    };
+    let (sx, sy) = if p.centred_scale { (1.0, 1.0) } else { (p.scale[0].abs(), p.scale[1].abs()) };
+    match field {
+        "width" => Some(fw * sx),
+        "height" => Some(fh * sy),
+        "frameWidth" => Some(fw),
+        "frameHeight" => Some(fh),
+        _ => None,
+    }
+}
+
 /// Props from a Lua stage: (behind the characters, in front, calls skipped).
-fn lua_props(src: &str) -> (Vec<Prop>, Vec<Prop>, usize) {
+fn lua_props(src: &str, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> (Vec<Prop>, Vec<Prop>, usize) {
     let src = strip_comments(src);
     let (main, funcs) = chunks(&src);
     let mut code = main;
@@ -604,7 +686,53 @@ fn lua_props(src: &str) -> (Vec<Prop>, Vec<Prop>, usize) {
     let mut order: Vec<(String, bool)> = vec![];
     let mut skipped = 0;
     let mut graphic_size: HashMap<String, (f64, f64)> = HashMap::new();
-    for (f, args) in calls(&code) {
+    // Numeric `local x = ...` (and `x = ...`) lines, in order.
+    let mut vars: HashMap<String, f64> = HashMap::new();
+    let mut var_at: Vec<(usize, String, String)> = vec![];
+    {
+        let mut at = 0;
+        for line in code.split_inclusive('\n') {
+            let l = line.trim().trim_start_matches("local ").trim_end_matches(';');
+            if let Some((name, value)) = l.split_once('=') {
+                let name = name.trim();
+                let value = value.trim();
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !value.starts_with('=') && !name.ends_with(['~', '<', '>']) {
+                    var_at.push((at, name.to_owned(), value.to_owned()));
+                }
+            }
+            at += line.len();
+        }
+    }
+    let mut var_next = 0;
+    let call_list = calls_raw(&code);
+    // Each call's offset, to take the variables set before it.
+    let mut offsets = vec![];
+    {
+        let spans = word_spans(&code);
+        let mut k = 0;
+        for (f, _) in &call_list {
+            while k < spans.len() && spans[k].1 != f {
+                k += 1;
+            }
+            offsets.push(spans.get(k).map_or(usize::MAX, |s| s.0));
+            k += 1;
+        }
+    }
+    for (ci, (f, raw)) in call_list.into_iter().enumerate() {
+        while var_next < var_at.len() && var_at[var_next].0 <= offsets[ci] {
+            let (_, name, value) = &var_at[var_next];
+            let v = arith(value, &|w: &str| lookup(w, &vars, &sprites, size));
+            match v {
+                Some(v) => {
+                    vars.insert(name.clone(), v);
+                }
+                None => {
+                    vars.remove(name);
+                }
+            }
+            var_next += 1;
+        }
+        let args: Vec<Arg> = raw.iter().map(|a| eval_with(a, &|w: &str| lookup(w, &vars, &sprites, size))).collect();
         let a = |i: usize| args.get(i).cloned().unwrap_or(Arg::Other);
         let tag = a(0).s().map(str::to_owned).unwrap_or_default();
         let sprite = sprites.get_mut(&tag);
@@ -746,13 +874,43 @@ mod tests {
                 if curBeat % 2 == 0 then playAnim('crowd', 'bop', true) end
             end
         "#;
-        let (back, front, _) = lua_props(src);
+        let (back, front, _) = lua_props(src, &|_, _| None);
         assert_eq!(back.len(), 1);
         assert_eq!((back[0].x, back[0].y, back[0].scroll, back[0].alpha), (-600.0, -100.0, [0.9, 0.9], 0.5));
         assert_eq!(front.len(), 1);
         assert_eq!(front[0].dance_every, 2.0);
         assert_eq!(front[0].anims[0].0, "idle");
         assert_eq!(front[0].anims[0].1, "Crowd Bop");
+    }
+
+    #[test]
+    fn stage_arithmetic_reads_sprite_sizes() {
+        // Turnabout's courtroom: later sprites placed from the scaled background's size.
+        let src = r#"
+            local benchY = 44 * 4
+            function onCreate()
+                makeLuaSprite('crBg', 'bg', 0, 0)
+                scaleObject('crBg', 4, 4)
+                makeLuaSprite('crJudge', 'judge', (getProperty('crBg.width')/2)-(128*4), 0 - getProperty('crBg.height'))
+                scaleObject('crJudge', 4, 4)
+                makeLuaSprite('benchR', 'bench', getProperty('crBg.width')-(206*4), 0 + (getProperty('crBg.height')-benchY))
+                makeLuaSprite('mid', 'bench', screenWidth / 2, screenHeight - 20)
+                addLuaSprite('crBg', false)
+                addLuaSprite('crJudge', false)
+                addLuaSprite('benchR', true)
+                addLuaSprite('mid', true)
+            end
+        "#;
+        let size = |img: &str, _: bool| match img {
+            "bg" => Some((1296.0, 192.0)),
+            "judge" => Some((256.0, 192.0)),
+            "bench" => Some((206.0, 44.0)),
+            _ => None,
+        };
+        let (back, front, _) = lua_props(src, &size);
+        assert_eq!((back[1].x, back[1].y), (2080.0, -768.0));
+        assert_eq!((front[0].x, front[0].y), (4360.0, 592.0));
+        assert_eq!((front[1].x, front[1].y), (640.0, 700.0));
     }
 
     #[test]

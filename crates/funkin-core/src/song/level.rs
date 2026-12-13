@@ -25,6 +25,10 @@ pub struct LevelData {
     /// Visual props (characters on the story menu); interpreted by the frontend.
     #[serde(default)]
     pub props: serde_json::Value,
+    /// Psych Engine weeks: no props means no characters (V-Slice keeps the
+    /// last level's showing).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_props: bool,
     #[serde(skip)]
     pub id: String,
 }

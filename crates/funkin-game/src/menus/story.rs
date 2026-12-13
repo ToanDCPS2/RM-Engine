@@ -421,8 +421,12 @@ impl StoryMenu {
     /// build the others.
     fn update_props(&mut self, gfx: &mut Gfx) {
         let wanted = self.levels[self.selected].props.clone();
-        // A level without props leaves the last level's showing.
+        // A level without props leaves the last level's showing (a converted
+        // Psych week shows none).
         if wanted.is_empty() {
+            if self.levels[self.selected].data.clear_props {
+                self.props.clear();
+            }
             return;
         }
         let mut old: Vec<Option<(String, Actor, Option<u32>)>> = std::mem::take(&mut self.props).into_iter().map(Some).collect();

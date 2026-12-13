@@ -55,9 +55,13 @@ struct Placed {
     len_steps: f64,
 }
 
+/// `event_icons` key of Psych Engine's event icon (`psych/images/eventArrow.png`).
+const PSYCH_EVENT_ICON: &str = "#psych";
+
 impl ChartEditor {
     fn event_icon(&self, kind: &str) -> Option<&Atlas> {
-        self.event_icons.get(kind).and_then(|a| a.as_ref()).or_else(|| self.event_icons.get("Default").and_then(|a| a.as_ref()))
+        let psych = || self.psych_event_kinds.contains(kind).then(|| self.event_icons.get(PSYCH_EVENT_ICON).and_then(|a| a.as_ref())).flatten();
+        self.event_icons.get(kind).and_then(|a| a.as_ref()).or_else(psych).or_else(|| self.event_icons.get("Default").and_then(|a| a.as_ref()))
     }
 
     /// Load event icons the chart and the menus use (`ChartEditorEventSprite.buildFrames`).
@@ -66,6 +70,24 @@ impl ChartEditor {
         kinds.push("Default".into());
         kinds.push(self.s.event_kind_to_place.clone());
         kinds.extend(self.schemas.iter().map(|s| s.id.clone()));
+        // Events from converted Psych mods (`value1` / `value2`) without an
+        // icon of their own get Psych's chart editor event icon.
+        for e in self.s.events() {
+            if e.value.get("value1").is_some() || e.value.get("value2").is_some() {
+                self.psych_event_kinds.insert(e.event_kind.clone());
+            }
+        }
+        if !self.event_icons.contains_key(PSYCH_EVENT_ICON) {
+            let spec = "psych:eventArrow";
+            let atlas = funkin_core::vfs::is_file(&self.assets.image_path(spec))
+                .then(|| self.assets.texture(gfx, spec).ok())
+                .flatten()
+                .map(|t| {
+                    let (w, h) = gfx.texture_size(t);
+                    Atlas::single(t, w, h)
+                });
+            self.event_icons.insert(PSYCH_EVENT_ICON.into(), atlas);
+        }
         for k in kinds {
             if self.event_icons.contains_key(&k) {
                 continue;

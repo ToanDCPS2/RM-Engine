@@ -97,6 +97,14 @@ pub fn import_installation(
                     fs::create_dir_all(parent).map_err(io_err(parent))?;
                 }
                 bytes += convert_file(&from, &to).map_err(io_err(&from))?;
+                // The game's scripts become Mixtape, in the same place.
+                let key = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                if key.ends_with(".hxc") {
+                    if let Some((_, tape)) = fs::read(&to).ok().and_then(|d| translate_script(&key, &d)) {
+                        fs::write(to.with_extension("tape"), tape).map_err(io_err(&to))?;
+                        fs::remove_file(&to).map_err(io_err(&to))?;
+                    }
+                }
                 progress(ImportProgress {
                     files_done: i as u64 + 1,
                     files_total: total,
@@ -149,8 +157,12 @@ pub fn import_installation(
 
 /// The copied tree must still contain loadable song data.
 fn post_check(asset_root: &Path, inst: &Installation) -> Result<(), ImportError> {
-    let registry = funkin_core::song::SongRegistry::new(asset_root);
-    if registry.list_song_ids().len() != inst.song_count {
+    // Songs setup leaves out (Spaghetti) aren't expected in the copy.
+    let kept = |root: &Path| {
+        let ids = funkin_core::song::SongRegistry::new(root).list_song_ids();
+        ids.iter().filter(|id| !funkin_core::song::DROPPED_SONGS.contains(&id.to_ascii_lowercase().as_str())).count()
+    };
+    if kept(asset_root) != kept(&inst.asset_root) {
         return Err(ImportError::PostCheck(ValidationError::MissingFolder(
             asset_root.join("data").join("songs"),
         )));
@@ -159,9 +171,9 @@ fn post_check(asset_root: &Path, inst: &Installation) -> Result<(), ImportError>
 }
 
 /// Extensions worth compressing (text); everything else is stored as is.
-const TEXT_EXTENSIONS: &[&str] = &["json", "xml", "txt", "hxc", "hx", "hxs", "frag", "vert", "srt", "csv", "ini", "md", "lua", "fnt"];
+const TEXT_EXTENSIONS: &[&str] = &["json", "xml", "txt", "hxc", "tape", "hx", "hxs", "frag", "vert", "srt", "csv", "ini", "md", "lua", "fnt"];
 
-fn is_text(rel: &Path) -> bool {
+pub(crate) fn is_text(rel: &Path) -> bool {
     rel.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| TEXT_EXTENSIONS.iter().any(|t| t.eq_ignore_ascii_case(e)))
@@ -182,7 +194,11 @@ fn build_pack(inst: &Installation, progress: &mut impl FnMut(ImportProgress)) ->
         let data = fs::read(&from).map_err(io_err(&from))?;
         bytes += data.len() as u64;
         let key: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        w.add(&key.join("/"), &data, is_text(rel)).map_err(io_err(&tmp))?;
+        let key = key.join("/");
+        match translate_script(&key, &data) {
+            Some((tape_key, tape)) => w.add(&tape_key, tape.as_bytes(), true).map_err(io_err(&tmp))?,
+            None => w.add(&key, &data, is_text(rel)).map_err(io_err(&tmp))?,
+        }
         progress(ImportProgress { files_done: i as u64 + 1, files_total: total, bytes_done: bytes });
     }
     match fs::read(&inst.executable) {
@@ -195,14 +211,39 @@ fn build_pack(inst: &Installation, progress: &mut impl FnMut(ImportProgress)) ->
     }
     w.finish().map_err(io_err(&tmp))?;
     progress(ImportProgress { files_done: total, files_total: total, bytes_done: bytes });
+    let dest = install_pack(&tmp, &dest).map_err(io_err(&dest))?;
+    Ok((dest, files.len() as u64, bytes))
+}
+
+/// The game's own `.hxc` script at `key` (under `scripts/`), translated to
+/// Mixtape: the `.tape` that takes its place, at the same path. `None` keeps
+/// the original (it isn't a script, or it didn't translate).
+pub(crate) fn translate_script(key: &str, data: &[u8]) -> Option<(String, String)> {
+    let stem = key.strip_suffix(".hxc")?;
+    if !key.starts_with("scripts/") {
+        return None;
+    }
+    let src = std::str::from_utf8(data).ok()?.trim_start_matches('\u{feff}');
+    match hx2tape::translate(src, key) {
+        Ok(tape) => Some((format!("{stem}.tape"), tape)),
+        Err(e) => {
+            log::warn!("{key} stays a .hxc script: {e}");
+            None
+        }
+    }
+}
+
+/// Swap a finished pack at `tmp` in as `dest` and mount it.
+pub(crate) fn install_pack(tmp: &Path, dest: &Path) -> io::Result<PathBuf> {
+    use funkin_core::vfs;
     // Windows can't replace a file that is open: drop the old mount first.
     vfs::unmount();
     if dest.exists() {
-        fs::remove_file(&dest).map_err(io_err(&dest))?;
+        fs::remove_file(dest)?;
     }
-    fs::rename(&tmp, &dest).map_err(io_err(&dest))?;
-    vfs::mount(&dest).map_err(io_err(&dest))?;
-    Ok((dest, files.len() as u64, bytes))
+    fs::rename(tmp, dest)?;
+    vfs::mount(dest)?;
+    Ok(dest.to_owned())
 }
 
 /// Recursively list files under `root` as relative paths (sorted for determinism).
@@ -216,7 +257,7 @@ fn collect_files(root: &Path) -> io::Result<Vec<PathBuf>> {
             let child = rel.join(entry.file_name());
             if ty.is_dir() {
                 stack.push(child);
-            } else if ty.is_file() {
+            } else if ty.is_file() && !funkin_core::song::is_dropped_asset(&child.to_string_lossy()) {
                 out.push(child);
             }
         }

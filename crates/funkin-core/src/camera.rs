@@ -142,6 +142,15 @@ pub struct GameCamera {
     pub hud_shake_offset: [f64; 2],
     /// `FlxCamera.targetOffset`: added to the follow point.
     pub target_offset: [f64; 2],
+    /// `FlxCamera.followLerp` (per 60 fps frame).
+    pub follow_rate: f64,
+    /// `camGame.angle` (degrees, about the screen centre) and `camGame.x / y`
+    /// (where the view sits on the screen), as scripts set them.
+    pub angle: f64,
+    pub offset: [f64; 2],
+    /// The same for camHUD.
+    pub hud_angle: f64,
+    pub hud_offset: [f64; 2],
     rng: u64,
 }
 
@@ -167,6 +176,11 @@ impl GameCamera {
             hud_shake: None,
             hud_shake_offset: [0.0; 2],
             target_offset: [0.0; 2],
+            follow_rate: DEFAULT_CAMERA_FOLLOW_RATE,
+            angle: 0.0,
+            offset: [0.0; 2],
+            hud_angle: 0.0,
+            hud_offset: [0.0; 2],
             rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -217,6 +231,12 @@ impl GameCamera {
                 ease: ease_name.to_owned(),
             });
         }
+    }
+
+    /// `cancelAllCameraTweens`: stop the follow and zoom tweens where they are.
+    pub fn cancel_tweens(&mut self) {
+        self.follow_tween = None;
+        self.zoom_tween = None;
     }
 
     /// `SetCameraBop`.
@@ -297,7 +317,7 @@ impl GameCamera {
                 self.zoom_tween = None;
             }
         }
-        self.update_follow(elapsed, DEFAULT_CAMERA_FOLLOW_RATE);
+        self.update_follow(elapsed, self.follow_rate);
     }
 
     /// Move towards the follow point: its tween if one is running, else

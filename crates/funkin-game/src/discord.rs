@@ -1,10 +1,10 @@
 //! Discord Rich Presence over Discord's local IPC pipe (`\\.\pipe\discord-ipc-N`),
 //! the same protocol the original's `DiscordClient` (discord-rpc) speaks.
 //!
-//! Discord shows the *application's* name ("Playing Rusted Mic") and its art
+//! Discord shows the *application's* name ("Playing RM Engine") and its art
 //! assets, so presence needs a Discord application id: set `discord_app_id`
 //! in settings.json (or `RUSTED_MIC_DISCORD_APP_ID`). The app's Rich Presence
-//! art should have an image named `logo` (export one with `RustedMic logo
+//! art should have an image named `logo` (export one with `RMEngine logo
 //! --square logo.png`).
 
 use std::io::{Read, Write};
@@ -75,7 +75,7 @@ impl Discord {
                         let activity = want.as_ref().map(|p| {
                             let mut a = json!({
                                 "details": p.details,
-                                "assets": { "large_image": "logo", "large_text": "Rusted Mic" },
+                                "assets": { "large_image": "logo", "large_text": "RM Engine" },
                             });
                             if let Some(s) = &p.state {
                                 a["state"] = json!(s);

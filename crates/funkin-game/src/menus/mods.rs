@@ -1,22 +1,25 @@
 //! The mod menu: Tab on the main menu lists what is in the `mods` folder next
 //! to the executable, with each mod's icon; picking one shows its metadata.
 //!
-//! Two layouts are understood:
-//! * V-Slice / Polymod: `_polymod_meta.json` and `_polymod_icon.png`;
+//! Three kinds are understood:
+//! * RM Engine: `_polymod_meta.json` marked `"rm_engine"` (see `rm_mod`),
+//!   with Mixtape scripts and `_polymod_icon.png`;
+//! * V-Slice / Polymod: `_polymod_meta.json` without that mark;
 //! * Psych Engine: `pack.json` and `pack.png` (a horizontal strip of square
 //!   frames is animated at `iconFramerate`).
 //!
 //! Any other folder is still listed, under its folder name.
 //!
-//! V-Slice mods load unless switched off here (Space, or the switch in the
+//! RM Engine mods load unless switched off here (Space, or the switch in the
 //! details panel), in the load order set here ([ and ], or the buttons in the
 //! details panel; later mods override earlier ones). Both are kept in
 //! `mods.json` next to `settings.json`. Leaving the menu with a different set
 //! of mods (or order) restarts the game, so everything loads with it.
 //!
-//! A Psych Engine mod can be converted (C, or the button in its details):
-//! the converter runs on another thread behind a progress bar, writes a new
-//! V-Slice mod next to it, then asks whether to delete the original.
+//! Only RM Engine mods load. A V-Slice or Psych Engine mod is converted (C,
+//! or the button in its details): the converter runs on another thread
+//! behind a progress bar, writes a new RM Engine mod next to it, then asks
+//! whether to delete the original.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,7 +98,7 @@ fn save_order(order: Vec<String>) {
     write_mod_list(&l);
 }
 
-/// The V-Slice mods to layer over the assets, in load order (by folder name),
+/// The RM Engine mods to layer over the assets, in load order (by folder name),
 /// leaving out those switched off in the menu.
 /// `RUSTED_MIC_MODS=a,b` picks folders by name instead; `none` loads nothing.
 pub fn enabled_mod_dirs() -> Vec<PathBuf> {
@@ -106,7 +109,7 @@ pub fn enabled_mod_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.join("_polymod_meta.json").is_file())
+        .filter(|p| crate::rm_mod::is_rm_mod(p))
         .filter(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             only.as_ref().is_none_or(|o| o.contains(&name)) && !disabled.iter().any(|d| d.to_lowercase() == name)
@@ -117,7 +120,7 @@ pub fn enabled_mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Every mod folder in the menu's order (V-Slice mods first, in load order).
+/// Every mod folder in the menu's order (RM Engine mods first, in load order).
 pub fn list_in_order() -> Vec<ModInfo> {
     let mut mods = scan(&mods_dir());
     sort_for_menu(&mut mods, &read_mod_list().order);
@@ -134,33 +137,60 @@ pub fn set_enabled(folder: &str, on: bool) {
     save_disabled(&d);
 }
 
-/// Save the V-Slice load order (folder names, first loads first).
+/// Save the load order (folder names, first loads first).
 pub fn set_load_order(order: Vec<String>) {
     save_order(order);
 }
 
-/// The menu's order: V-Slice mods in load order, then the rest by title.
+/// The menu's order: RM Engine mods in load order, then the rest by title.
 fn sort_for_menu(mods: &mut [ModInfo], order: &[String]) {
     mods.sort_by_key(|m| {
-        let v = m.kind == ModKind::VSlice;
+        let v = m.kind == ModKind::Rm;
         (!v, if v { order_pos(order, &m.folder) } else { 0 }, if v { m.folder.to_lowercase() } else { m.title.to_lowercase() })
     });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModKind {
+    /// An RM Engine mod: the only kind that loads.
+    Rm,
+    /// A V-Slice (Polymod) mod: its scripts are HScript, so it's converted first.
     VSlice,
     Psych,
     Unknown,
 }
 
 impl ModKind {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
+            ModKind::Rm => "RM Engine",
             ModKind::VSlice => "V-Slice",
             ModKind::Psych => "Psych Engine",
             ModKind::Unknown => "Unknown format",
         }
+    }
+
+    /// The menu's accent for a mod of this kind with no colour of its own:
+    /// RM Engine mods have theirs (between orange and rust).
+    pub fn accent(self) -> Color {
+        match self {
+            ModKind::Rm => RM_ACCENT,
+            _ => ACCENT,
+        }
+    }
+
+    /// Can it be converted into an RM Engine mod?
+    pub fn convertible(self) -> bool {
+        matches!(self, ModKind::VSlice | ModKind::Psych)
+    }
+}
+
+/// Convert the mod at `src` (V-Slice or Psych) into a new RM Engine mod next to it.
+pub fn convert(kind: ModKind, src: &Path, assets_root: &Path, progress: &Progress) -> Result<Outcome, String> {
+    match kind {
+        ModKind::VSlice => crate::rm_mod::convert_vslice(src, progress),
+        ModKind::Psych => crate::psych::convert_mod(src, assets_root, progress),
+        _ => Err("this folder isn't a mod RM Engine can convert".into()),
     }
 }
 
@@ -233,7 +263,7 @@ pub fn read_mod(dir: &Path) -> ModInfo {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let nonempty = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if let Some(text) = read("_polymod_meta.json") {
-        m.kind = ModKind::VSlice;
+        m.kind = if crate::rm_mod::is_rm_mod(dir) { ModKind::Rm } else { ModKind::VSlice };
         match serde_json::from_str::<PolymodMeta>(&text) {
             Ok(p) => {
                 if let Some(t) = nonempty(p.title) {
@@ -286,13 +316,15 @@ pub fn scan(dir: &Path) -> Vec<ModInfo> {
 
 const PAD: f32 = 32.0;
 const TOP: f32 = 120.0;
-const BOTTOM: f32 = 52.0;
+const BOTTOM: f32 = 76.0;
 const CELL_W: f32 = 176.0;
 const CELL_H: f32 = 212.0;
 const ICON: f32 = 144.0;
 /// The details panel's left edge.
 const PANEL_X: f32 = 676.0;
 const ACCENT: Color = [0.55, 0.36, 1.0, 1.0];
+/// RM Engine mods' colour: halfway between orange (#FF8C00) and rust (#B7410E).
+const RM_ACCENT: Color = [0.86, 0.4, 0.03, 1.0];
 
 /// A conversion running on another thread.
 struct Job {
@@ -407,19 +439,19 @@ impl ModMenu {
         self.changed = true;
     }
 
-    /// Start converting a Psych mod.
+    /// Start converting a V-Slice or Psych mod.
     fn start_convert(&mut self, i: usize, audio: &Audio) {
-        let Some(m) = self.mods.get(i).filter(|m| m.kind == ModKind::Psych) else {
+        let Some(m) = self.mods.get(i).filter(|m| m.kind.convertible()) else {
             self.play(audio, &self.cancel_sfx.clone(), 0.6);
             return;
         };
         let src = self.dir.join(&m.folder);
         let progress = Arc::new(Progress::default());
-        let (p, from, base) = (progress.clone(), src.clone(), self.assets_root.clone());
-        let handle = std::thread::Builder::new().name("psych-convert".into()).spawn(move || crate::psych::convert_mod(&from, &base, &p));
+        let (p, from, base, kind) = (progress.clone(), src.clone(), self.assets_root.clone(), m.kind);
+        let handle = std::thread::Builder::new().name("mod-convert".into()).spawn(move || convert(kind, &from, &base, &p));
         match handle {
             Ok(h) => {
-                log::info!("converting Psych mod {}", src.display());
+                log::info!("converting {} mod {}", kind.label(), src.display());
                 self.job = Some(Job { progress, handle: Some(h), title: m.title.clone(), src });
                 self.play(audio, &self.confirm_sfx.clone(), 0.7);
             }
@@ -444,7 +476,7 @@ impl ModMenu {
             Some(Prompt::Delete { outcome, src, title, .. }) => {
                 if yes {
                     match std::fs::remove_dir_all(&src) {
-                        Ok(()) => log::info!("deleted Psych mod {}", src.display()),
+                        Ok(()) => log::info!("deleted the original mod {}", src.display()),
                         Err(e) => self.prompt = Some(Prompt::Message(format!("Couldn't delete \"{title}\": {e}"))),
                     }
                 }
@@ -480,9 +512,9 @@ impl ModMenu {
         self.changed && enabled_mod_dirs() != self.loaded
     }
 
-    /// How many mods can load (V-Slice ones, listed first).
+    /// How many mods can load (RM Engine ones, listed first).
     fn loadable(&self) -> usize {
-        self.mods.iter().take_while(|m| m.kind == ModKind::VSlice).count()
+        self.mods.iter().take_while(|m| m.kind == ModKind::Rm).count()
     }
 
     /// Move a mod one place earlier (`-1`) or later (`1`) in the load order.
@@ -513,13 +545,13 @@ impl ModMenu {
     }
 
     fn enabled(&self, i: usize) -> bool {
-        self.mods[i].kind == ModKind::VSlice && !self.disabled.contains(&self.mods[i].folder)
+        self.mods[i].kind == ModKind::Rm && !self.disabled.contains(&self.mods[i].folder)
     }
 
-    /// Switch a mod on or off (V-Slice mods only; the others can't load).
+    /// Switch a mod on or off (RM Engine mods only; the others can't load).
     fn toggle(&mut self, i: usize, audio: &Audio) {
         let Some(m) = self.mods.get(i) else { return };
-        if m.kind != ModKind::VSlice {
+        if m.kind != ModKind::Rm {
             self.play(audio, &self.cancel_sfx.clone(), 0.6);
             return;
         }
@@ -605,7 +637,7 @@ impl ModMenu {
             return MenuAction::None;
         }
         let n = self.mods.len();
-        if code == KeyCode::KeyC && n > 0 && self.mods[self.selected].kind == ModKind::Psych {
+        if code == KeyCode::KeyC && n > 0 && self.mods[self.selected].kind.convertible() {
             self.start_convert(self.selected, audio);
             return MenuAction::None;
         }
@@ -671,14 +703,14 @@ impl ModMenu {
         if let Some(i) = self.open {
             let [rx, ry, rw, rh] = self.switch_rect();
             if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
-                if self.mods[i].kind == ModKind::Psych {
+                if self.mods[i].kind.convertible() {
                     self.start_convert(i, audio);
                 } else {
                     self.toggle(i, audio);
                 }
                 return;
             }
-            if self.mods[i].kind == ModKind::VSlice {
+            if self.mods[i].kind == ModKind::Rm {
                 for (k, [rx, ry, rw, rh]) in self.order_rects().into_iter().enumerate() {
                     if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
                         self.shift(i, if k == 0 { -1 } else { 1 }, audio);
@@ -757,7 +789,7 @@ impl ModMenu {
                 gfx.image(icon.tex, [f as f32 * fw, 0.0, fw, fh], x + (size - w) / 2.0, y + (size - h) / 2.0, w, h, [1.0, 1.0, 1.0, a]);
             }
             None => {
-                let c = m.color.unwrap_or(ACCENT);
+                let c = m.color.unwrap_or(m.kind.accent());
                 gfx.rect(x, y, size, size, [c[0] * 0.35, c[1] * 0.35, c[2] * 0.35, a]);
                 // No icon: the title's first letter.
                 let letter: String = m.title.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
@@ -813,7 +845,7 @@ impl ModMenu {
                 continue;
             }
             let m = &self.mods[i];
-            let accent = m.color.unwrap_or(ACCENT);
+            let accent = m.color.unwrap_or(m.kind.accent());
             let ix = cx + (CELL_W - ICON) / 2.0;
             let (sel, hov) = (i == self.selected, self.hover == Some(i));
             if sel || hov || self.open == Some(i) {
@@ -824,13 +856,13 @@ impl ModMenu {
             gfx.rect(ix, cy, ICON, ICON, [0.0, 0.0, 0.0, 0.35 * a]);
             let on = self.enabled(i);
             self.draw_icon(gfx, font, i, ix, cy, ICON, if on { a } else { 0.35 * a });
-            if m.kind == ModKind::Psych {
-                let label = "PSYCH";
+            if m.kind.convertible() {
+                let label = if m.kind == ModKind::Psych { "PSYCH" } else { "V-SLICE" };
                 let bw = font.width(gfx, label, 14.0) + 12.0;
-                gfx.rect(ix + ICON - bw - 4.0, cy + 4.0, bw, 20.0, [0.78, 0.42, 0.12, a]);
+                gfx.rect(ix + ICON - bw - 4.0, cy + 4.0, bw, 20.0, [0.42, 0.28, 0.78, a]);
                 font.draw(gfx, label, ix + ICON - bw + 2.0, cy + 6.0, 14.0, white);
             }
-            if m.kind == ModKind::VSlice {
+            if m.kind == ModKind::Rm {
                 // Its place in the load order.
                 let num = format!("#{}", i + 1);
                 let nw = font.width(gfx, &num, 14.0) + 12.0;
@@ -857,15 +889,19 @@ impl ModMenu {
             self.draw_details(gfx, font, i, a);
         }
 
-        let psych = self.mods.get(self.selected).is_some_and(|m| m.kind == ModKind::Psych);
+        let psych = self.mods.get(self.selected).is_some_and(|m| m.kind.convertible());
         let hint = match (self.open.is_some(), psych) {
-            (true, true) => "Arrows / click: pick    C: convert to V-Slice    Esc: hide details    Tab: back",
+            (true, true) => "Arrows / click: pick    C: convert to RM Engine    Esc: hide details    Tab: back",
             (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    L: launcher    Esc: hide details    Tab: back",
-            (false, true) => "Arrows: move    Enter / click: details    C: convert to V-Slice    Esc / Tab: back",
+            (false, true) => "Arrows: move    Enter / click: details    C: convert to RM Engine    Esc / Tab: back",
             (false, false) => "Arrows: move    Enter / click: details    Space: on/off    [ ]: load order    L: launcher    Esc / Tab: back",
         };
         let w = font.width(gfx, hint, 18.0);
         font.draw(gfx, hint, (VIEW_W - w) / 2.0, VIEW_H - 36.0, 18.0, [0.6, 0.6, 0.68, a]);
+        // Disclaimer: mod support is a work in progress.
+        let note = "Mod support is still in active development: some mods may not work right yet.";
+        let w = font.width(gfx, note, 17.0);
+        font.draw(gfx, note, (VIEW_W - w) / 2.0, VIEW_H - 64.0, 17.0, [1.0, 0.82, 0.35, 0.9 * a]);
         if self.needs_restart() {
             let msg = "The game restarts when you leave this menu, to load the new mod set.";
             let w = font.width(gfx, msg, 18.0);
@@ -907,11 +943,12 @@ impl ModMenu {
             Some(Prompt::Delete { outcome, title, yes, .. }) => {
                 let folder = outcome.dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 centred(gfx, &format!("\"{title}\" converted"), py + 22.0, 28.0, white);
-                centred(gfx, &format!("{} songs, {} characters, {} stages, {} weeks, in \"{folder}\".", outcome.songs, outcome.characters, outcome.stages, outcome.weeks), py + 66.0, 18.0, dim);
+                let scripts = if outcome.scripts > 0 { format!("{} scripts, ", outcome.scripts) } else { String::new() };
+                centred(gfx, &format!("{scripts}{} songs, {} characters, {} stages, {} weeks, in \"{folder}\".", outcome.songs, outcome.characters, outcome.stages, outcome.weeks), py + 66.0, 18.0, dim);
                 if !outcome.notes.is_empty() {
                     centred(gfx, &format!("{} notes on what was left out are in its conversion-report.txt.", outcome.notes.len()), py + 90.0, 16.0, [0.55, 0.55, 0.62, a]);
                 }
-                centred(gfx, "Delete the original Psych mod? Its folder is removed for good.", py + 126.0, 20.0, [1.0, 0.82, 0.35, a]);
+                centred(gfx, &format!("Delete the original {} mod? Its folder is removed for good.", outcome.from), py + 126.0, 20.0, [1.0, 0.82, 0.35, a]);
                 for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
                     let on = (k == 0) == *yes;
                     let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep both  (N)" };
@@ -944,7 +981,7 @@ impl ModMenu {
 
     fn draw_details(&self, gfx: &mut Gfx, font: &TtfFont, i: usize, a: f32) {
         let m = &self.mods[i];
-        let accent = m.color.unwrap_or(ACCENT);
+        let accent = m.color.unwrap_or(m.kind.accent());
         let (x, y, w, h) = (PANEL_X, TOP - 10.0, VIEW_W - PAD - PANEL_X, VIEW_H - BOTTOM - TOP + 4.0);
         gfx.rect(x, y, w, h, [0.09, 0.08, 0.13, 0.96 * a]);
         gfx.rect(x, y, 6.0, h, [accent[0], accent[1], accent[2], a]);
@@ -976,10 +1013,10 @@ impl ModMenu {
         // The on/off switch.
         let [sx, sy, sw, sh] = self.switch_rect();
         let (label, c) = match (m.kind, self.enabled(i)) {
-            (ModKind::VSlice, true) => ("Enabled  (Space to switch off)", [0.16, 0.6, 0.3, a]),
-            (ModKind::VSlice, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
-            (ModKind::Psych, _) => ("Convert to a V-Slice mod  (C)", [0.42, 0.28, 0.78, a]),
-            _ => ("Can't be loaded (not a V-Slice mod)", [0.4, 0.18, 0.2, a]),
+            (ModKind::Rm, true) => ("Enabled  (Space to switch off)", [0.16, 0.6, 0.3, a]),
+            (ModKind::Rm, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
+            (ModKind::VSlice | ModKind::Psych, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
+            _ => ("Can't be loaded (not a mod RM Engine knows)", [0.4, 0.18, 0.2, a]),
         };
         gfx.rect(sx, sy, sw, sh, c);
         font.draw(gfx, label, sx + 12.0, sy + (sh - font.line_height(18.0)) / 2.0, 18.0, white);
@@ -987,7 +1024,7 @@ impl ModMenu {
         // Load order buttons.
         let mut cy = sy + sh + 14.0;
         let mut facts: Vec<(&str, String)> = Vec::new();
-        if m.kind == ModKind::VSlice {
+        if m.kind == ModKind::Rm {
             let n = self.loadable();
             for (k, [bx, by, bw, bh]) in self.order_rects().into_iter().enumerate() {
                 let (label, live) = if k == 0 { ("< Load earlier  [", i > 0) } else { ("Load later  ] >", i + 1 < n) };
@@ -1137,7 +1174,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("rusted-mic-mods-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("rm-engine-mods-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1153,8 +1190,13 @@ mod tests {
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("pack.json"), r#"{"name":"Psych One","description":"Yo","color":[255,0,0],"iconFramerate":5}"#).unwrap();
         std::fs::create_dir_all(root.join("plain")).unwrap();
+        let r = root.join("rm");
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(r.join("_polymod_meta.json"), r#"{"title":"Rm Mod","rm_engine":"0.4.0"}"#).unwrap();
         let mods = scan(&root);
-        assert_eq!(mods.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["plain", "Psych One", "Test Mod"]);
+        assert_eq!(mods.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["plain", "Psych One", "Rm Mod", "Test Mod"]);
+        assert_eq!(mods[2].kind, ModKind::Rm);
+        let mods: Vec<_> = mods.into_iter().filter(|m| m.kind != ModKind::Rm).collect();
         let t = &mods[2];
         assert_eq!(t.kind, ModKind::VSlice);
         assert_eq!(t.version.as_deref(), Some("1.2.0"));
@@ -1184,8 +1226,8 @@ mod tests {
             icon_path: None,
             icon_fps: 0.0,
         };
-        let mut mods = vec![m("b", ModKind::VSlice), m("psych", ModKind::Psych), m("c", ModKind::VSlice), m("a", ModKind::VSlice)];
-        // "c" first, then the unlisted V-Slice mods by folder, then those that can't load.
+        let mut mods = vec![m("b", ModKind::Rm), m("psych", ModKind::Psych), m("c", ModKind::Rm), m("a", ModKind::Rm)];
+        // "c" first, then the unlisted RM Engine mods by folder, then those that can't load.
         sort_for_menu(&mut mods, &["C".into()]);
         assert_eq!(mods.iter().map(|m| m.folder.as_str()).collect::<Vec<_>>(), ["c", "a", "b", "psych"]);
     }
