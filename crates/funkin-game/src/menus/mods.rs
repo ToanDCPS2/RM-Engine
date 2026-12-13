@@ -157,6 +157,8 @@ pub enum ModKind {
     /// A V-Slice (Polymod) mod: its scripts are HScript, so it's converted first.
     VSlice,
     Psych,
+    /// A Codename Engine mod (XML characters and stages, HScript).
+    Codename,
     Unknown,
 }
 
@@ -166,6 +168,7 @@ impl ModKind {
             ModKind::Rm => "RM Engine",
             ModKind::VSlice => "V-Slice",
             ModKind::Psych => "Psych Engine",
+            ModKind::Codename => "Codename Engine",
             ModKind::Unknown => "Unknown format",
         }
     }
@@ -181,7 +184,7 @@ impl ModKind {
 
     /// Can it be converted into an RM Engine mod?
     pub fn convertible(self) -> bool {
-        matches!(self, ModKind::VSlice | ModKind::Psych)
+        matches!(self, ModKind::VSlice | ModKind::Psych | ModKind::Codename)
     }
 }
 
@@ -190,6 +193,7 @@ pub fn convert(kind: ModKind, src: &Path, assets_root: &Path, progress: &Progres
     match kind {
         ModKind::VSlice => crate::rm_mod::convert_vslice(src, progress),
         ModKind::Psych => crate::psych::convert_mod(src, assets_root, progress),
+        ModKind::Codename => crate::codename::convert_mod(src, assets_root, progress),
         _ => Err("this folder isn't a mod RM Engine can convert".into()),
     }
 }
@@ -298,6 +302,14 @@ pub fn read_mod(dir: &Path) -> ModInfo {
             Err(e) => log::warn!("{}: pack.json: {e}", dir.display()),
         }
         m.icon_path = Some(dir.join("pack.png")).filter(|p| p.is_file());
+    } else if crate::codename::is_codename_mod(dir) {
+        m.kind = ModKind::Codename;
+        let (name, desc) = crate::codename::modpack(dir);
+        if let Some(t) = name {
+            m.title = t;
+        }
+        m.description = desc.unwrap_or_default();
+        m.icon_path = ["icon.png", "pack.png"].iter().map(|n| dir.join(n)).find(|p| p.is_file());
     } else if crate::psych::is_psych_mod(dir) {
         // Psych mods without a pack.json.
         m.kind = ModKind::Psych;
@@ -857,7 +869,11 @@ impl ModMenu {
             let on = self.enabled(i);
             self.draw_icon(gfx, font, i, ix, cy, ICON, if on { a } else { 0.35 * a });
             if m.kind.convertible() {
-                let label = if m.kind == ModKind::Psych { "PSYCH" } else { "V-SLICE" };
+                let label = match m.kind {
+                    ModKind::Psych => "PSYCH",
+                    ModKind::Codename => "CODENAME",
+                    _ => "V-SLICE",
+                };
                 let bw = font.width(gfx, label, 14.0) + 12.0;
                 gfx.rect(ix + ICON - bw - 4.0, cy + 4.0, bw, 20.0, [0.42, 0.28, 0.78, a]);
                 font.draw(gfx, label, ix + ICON - bw + 2.0, cy + 6.0, 14.0, white);
@@ -1015,7 +1031,7 @@ impl ModMenu {
         let (label, c) = match (m.kind, self.enabled(i)) {
             (ModKind::Rm, true) => ("Enabled  (Space to switch off)", [0.16, 0.6, 0.3, a]),
             (ModKind::Rm, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
-            (ModKind::VSlice | ModKind::Psych, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
+            (ModKind::VSlice | ModKind::Psych | ModKind::Codename, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
             _ => ("Can't be loaded (not a mod RM Engine knows)", [0.4, 0.18, 0.2, a]),
         };
         gfx.rect(sx, sy, sw, sh, c);

@@ -182,6 +182,44 @@ fn strip_comments(src: &str) -> String {
 
 /// Translate a Flixel fragment shader. `post`: a `RuntimePostEffectShader`
 /// (adds `screenCoord` helpers and the camera/frame uniforms).
+/// Names Flixel's header declares, which ours defines.
+const HEADER_NAMES: &[&str] = &[
+    "openfl_Alphav", "openfl_ColorMultiplierv", "openfl_ColorOffsetv", "openfl_TextureCoordv", "openfl_HasColorTransform", "openfl_TextureSize", "bitmap", "hasTransform", "hasColorTransform",
+];
+
+static RE_HEADER_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?m)^[ \t]*(?:varying|attribute|uniform)[ \t]+\w+[ \t]+({})[ \t]*;[^\n]*", HEADER_NAMES.join("|"))).unwrap()
+});
+
+/// Take out a pasted copy of Flixel's header: its `varying` / `uniform`
+/// declarations and its `flixel_texture2D(sampler2D ...)`.
+fn strip_inlined_header(s: &str) -> String {
+    if !s.contains("varying") || !s.contains("openfl_") {
+        return s.to_owned();
+    }
+    let mut s = RE_HEADER_DECL.replace_all(s, "").into_owned();
+    let re = Regex::new(r"vec4[ \t\n]+flixel_texture2D[ \t\n]*\([ \t\n]*sampler2D").unwrap();
+    if let Some(m) = re.find(&s) {
+        if let Some(open) = s[m.end()..].find('{').map(|i| m.end() + i) {
+            let mut depth = 0;
+            for (i, c) in s[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            s.replace_range(m.start()..open + i + 1, "");
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    s
+}
+
 pub fn translate(src: &str, post: bool) -> Translated {
     let mut s = strip_comments(&src.replace("\r\n", "\n"));
     s = RE_VERSION.replace_all(&s, "").into_owned();
@@ -193,6 +231,10 @@ pub fn translate(src: &str, post: bool) -> Translated {
         s = Regex::new(&format!(r"\b{}\b", regex::escape(&a))).unwrap().replace_all(&s, "uniform").into_owned();
     }
     s = RE_PRAGMA_BODY.replace_all(&s, "gl_FragColor = flixel_texture2D(bitmap, openfl_TextureCoordv);").into_owned();
+    // A shader with Flixel's header pasted in (no `#pragma header`): ours replaces it.
+    if !RE_PRAGMA_HEADER.is_match(&s) {
+        s = strip_inlined_header(&s);
+    }
     // The header goes where `#pragma header` was (or the top).
     let had_header = RE_PRAGMA_HEADER.is_match(&s);
     s = RE_PRAGMA_HEADER.replace(&s, "\u{1}HEADER\u{1}").into_owned();
@@ -378,6 +420,13 @@ mod tests {
         if let Err(e) = reflect(&t.source) {
             panic!("{name}:\n{e}\n--- translated ---\n{}", t.source);
         }
+    }
+
+    #[test]
+    fn a_pasted_flixel_header_is_replaced() {
+        let src = "varying float openfl_Alphav;\nvarying vec2 openfl_TextureCoordv;\nuniform sampler2D bitmap;\nuniform bool hasTransform;\nvec4 flixel_texture2D(sampler2D bitmap, vec2 coord)\n{\n  vec4 color = texture2D(bitmap, coord);\n  if (!hasTransform) { return color; }\n  return color * openfl_Alphav;\n}\nuniform float amt;\nvoid main() {\n  gl_FragColor = flixel_texture2D(bitmap, openfl_TextureCoordv) * amt;\n}\n";
+        let t = translate(src, false);
+        reflect(&t.source).unwrap_or_else(|e| panic!("{e}\n{}", t.source));
     }
 
     #[test]

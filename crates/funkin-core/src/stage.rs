@@ -98,6 +98,11 @@ pub struct CharacterData {
     /// Game over camera settings (`CharacterDeathData`).
     #[serde(default)]
     pub death: Option<DeathData>,
+    /// RM Engine: a Codename Engine character's texture atlas, placed the way
+    /// Codename places it (from the converter): `stage` (`applyStageMatrix`, its
+    /// default) or `bounds`; empty for other characters.
+    #[serde(default)]
+    pub codename_atlas: String,
     #[serde(skip)]
     pub id: String,
 }

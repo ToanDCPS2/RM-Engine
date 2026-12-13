@@ -2341,6 +2341,15 @@ impl PlayScene {
                 self.scripts.draw_fade(gfx, 0);
                 self.scripts.draw_flx_fade(gfx, 0);
                 gfx.set_transform(Affine::IDENTITY);
+                // camGame narrowed by a script (`camGame.width = 800`): black outside it.
+                if let Some([x, y, cw, ch]) = self.scripts.state.game_view {
+                    let (x, y, cw, ch) = (x as f32, y as f32, cw as f32, ch as f32);
+                    let black = [0.0, 0.0, 0.0, 1.0];
+                    gfx.rect(0.0, 0.0, x.max(0.0), VIEW_H, black);
+                    gfx.rect(x + cw, 0.0, (VIEW_W - x - cw).max(0.0), VIEW_H, black);
+                    gfx.rect(0.0, 0.0, VIEW_W, y.max(0.0), black);
+                    gfx.rect(0.0, y + ch, VIEW_W, (VIEW_H - y - ch).max(0.0), black);
+                }
                 for c in w.extra_cams_around_game(false) {
                     self.draw_cam(gfx, w, c, skin);
                 }
@@ -2417,6 +2426,24 @@ impl PlayScene {
 
     /// A script FlxCamera: strumlines moved onto it (in world space), then its sprites.
     fn draw_cam(&self, gfx: &mut Gfx, w: &World, cam: u64, skin: &NoteSkin) {
+        // A camera smaller than the screen shows only inside its rectangle.
+        let clip = w.extra_cam_rect(cam);
+        if let Some([x, y, cw, ch]) = clip {
+            gfx.set_transform(Affine::IDENTITY);
+            gfx.mask(crate::gfx::MaskOp::Begin);
+            gfx.rect(x, y, cw, ch, [1.0; 4]);
+            gfx.mask(crate::gfx::MaskOp::Content);
+        }
+        self.draw_cam_content(gfx, w, cam, skin);
+        if let Some([x, y, cw, ch]) = clip {
+            gfx.set_transform(Affine::IDENTITY);
+            gfx.mask(crate::gfx::MaskOp::End);
+            gfx.rect(x, y, cw, ch, [1.0; 4]);
+            gfx.mask(crate::gfx::MaskOp::Done);
+        }
+    }
+
+    fn draw_cam_content(&self, gfx: &mut Gfx, w: &World, cam: u64, skin: &NoteSkin) {
         if let Some((m, alpha)) = w.extra_cam_view(cam) {
             for side in [1, 0] {
                 if self.scripts.state.strum[side].cam == cam {

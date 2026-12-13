@@ -93,8 +93,12 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
     }
     let empty = Sheet { frames: vec![], packer: false };
     let main_sheet = sheets.first().filter(|(k, _)| *k == main).map(|(_, s)| s).unwrap_or(&empty);
+    // A Codename atlas: its frame size and how it's placed (codename::character).
+    let cne_atlas = j.get("_atlas_size").map(|v| pair(Some(v), [0.0, 0.0]));
     let render_type = if animate {
-        ctx.note("Characters", format!("{id}: texture atlas character; positions may be off"));
+        if cne_atlas.is_none() {
+            ctx.note("Characters", format!("{id}: texture atlas character; positions may be off"));
+        }
         "animateatlas"
     } else if sheets.len() > 1 {
         "multisparrow"
@@ -111,7 +115,10 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
     let role = role.unwrap_or(if player { Role::Player } else { Role::Opponent });
     let k = SLOT_SHIFT[role as usize];
     // Psych's hitbox: the atlas's first frame, scaled (`setGraphicSize` + `updateHitbox`).
-    let (fw0, fh0) = main_sheet.frames.first().map_or((0.0, 0.0), |f| (f.frame_w as f64, f.frame_h as f64));
+    let (fw0, fh0) = match cne_atlas {
+        Some([w, h]) => (w, h),
+        None => main_sheet.frames.first().map_or((0.0, 0.0), |f| (f.frame_w as f64, f.frame_h as f64)),
+    };
 
     let anims: Vec<&Value> = j.get("animations").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
     let anim_name = |a: &Value| a.get("anim").map(text).unwrap_or_default();
@@ -119,8 +126,9 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
     // Ours: the idle's first frame (danceLeft for a dancer).
     let hitbox_anim = if has("danceLeft") { "danceLeft" } else { "idle" };
     let mut hit = (fw0, fh0);
+    let cne_hit = cne_atlas.is_some();
     let atlas_of = |prefix: &str| sheets.iter().find(|(_, sh)| sh.frames.iter().any(|f| f.name.starts_with(prefix)));
-    if let Some(a) = anims.iter().find(|a| anim_name(a) == hitbox_anim) {
+    if let Some(a) = anims.iter().find(|a| anim_name(a) == hitbox_anim).filter(|_| !cne_hit) {
         let prefix = a.get("name").map(text).unwrap_or_default();
         if let Some((_, sh)) = atlas_of(&prefix) {
             if let Some(f) = first_frame(&sh.frames, &prefix, &indices(a.get("indices"))) {
@@ -196,6 +204,9 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
         "animations": out_anims,
     });
     let mut data = data;
+    if let Some(m) = j.get("_codename_atlas") {
+        data["codenameAtlas"] = m.clone();
+    }
     if let Some(d) = death {
         data["death"] = d;
     }

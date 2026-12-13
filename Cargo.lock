@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-assets"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "bzip2",
  "cab",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-core"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "log",
  "semver",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-script"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "log",
  "mixtape",
@@ -1644,7 +1644,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hx2tape"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "funkin-script",
  "mixtape",
@@ -2101,7 +2101,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lua2tape"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "mixtape",
 ]
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "mixtape"
-version = "0.5.1-b"
+version = "0.5.4"
 
 [[package]]
 name = "moxcms"
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "rm-engine"
-version = "0.5.1-b"
+version = "0.5.4"
 dependencies = [
  "arboard",
  "bytemuck",

@@ -1942,7 +1942,10 @@ impl Freeplay {
         }
 
         if let Some(at) = self.confirm_at {
-            if self.time - at >= 1.0 {
+            if self.time - at >= 1.0 && self.pending_play.is_none() {
+                // The song didn't start (`cancel_start`): take input again.
+                self.confirm_at = None;
+            } else if self.time - at >= 1.0 {
                 if let Some(req) = self.pending_play.take() {
                     music.stop(audio);
                     self.close_scripts(audio);

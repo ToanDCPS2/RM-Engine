@@ -1013,6 +1013,9 @@ pub struct HostState {
     pub hud_hidden: bool,
     /// `camGame.visible = false`: the stage is not drawn.
     pub game_hidden: bool,
+    /// `camGame`'s `x, y, width, height` once a script sets one: outside it
+    /// the game is black (Flixel shows only the camera's rectangle).
+    pub game_view: Option<[f64; 4]>,
     /// 1 - `camHUD.alpha`.
     pub hud_fade: f32,
     /// The camera flash requested by `camGame.flash` (colour, seconds).
@@ -1104,6 +1107,15 @@ fn parse_color(s: &str) -> Option<i64> {
         "blue" => Some(0xFF0000FF),
         "yellow" => Some(0xFFFFFF00),
         "transparent" => Some(0),
+        // The rest of Flixel's named colours.
+        "gray" => Some(0xFF808080),
+        "lime" => Some(0xFF00FF00),
+        "orange" => Some(0xFFFFA500),
+        "purple" => Some(0xFF800080),
+        "brown" => Some(0xFF8B4513),
+        "pink" => Some(0xFFFFC0CB),
+        "magenta" => Some(0xFFFF00FF),
+        "cyan" => Some(0xFF00FFFF),
         _ => None,
     };
     if named.is_some() {
@@ -1267,6 +1279,10 @@ const PSYCH_LUA_CLASS: &str = include_str!("psych/PsychLua.tape");
 /// the scripts extending them.
 const PSYCH_LUA: &str = "PsychLua";
 const PSYCH_HSCRIPT: &str = "PsychHScript";
+/// The base of Codename Engine HScript translated to Mixtape (codename/hscript.rs):
+/// a module only through the scripts extending it, on only in their own song.
+const CODENAME_CLASS: &str = include_str!("codename/CodenameScript.tape");
+const CODENAME_SCRIPT: &str = "CodenameScript";
 
 const CHAR_BASES: [&str; 7] = ["SparrowCharacter", "MultiSparrowCharacter", "AnimateAtlasCharacter", "MultiAnimateAtlasCharacter", "PackerCharacter", "BaseCharacter", "MultiAtlasCharacter"];
 
@@ -1275,6 +1291,9 @@ impl Scripts {
     pub fn load(gfx: &mut Gfx, assets: &Assets, audio: &Audio, world: Option<&mut World>, mut state: HostState, tex_scope: usize) -> Self {
         let mut interp = Interp::new();
         if let Err(e) = interp.load_tape(PSYCH_LUA_CLASS, "engine/PsychLua.tape") {
+            log::warn!("script: {e}");
+        }
+        if let Err(e) = interp.load_tape(CODENAME_CLASS, "engine/CodenameScript.tape") {
             log::warn!("script: {e}");
         }
         load_all(&mut interp, assets);
@@ -1418,7 +1437,7 @@ impl Scripts {
         let mut mods: Vec<(i64, String, Value, bool)> = Vec::new();
         let assets = self.assets.clone();
         for cls in self.interp.classes_extending("Module") {
-            if &*cls.name == PSYCH_LUA || &*cls.name == PSYCH_HSCRIPT {
+            if &*cls.name == PSYCH_LUA || &*cls.name == PSYCH_HSCRIPT || &*cls.name == CODENAME_SCRIPT {
                 continue;
             }
             let mut ctx = Ctx { gfx: gfx.as_deref_mut(), tex_scope: self.tex_scope, world: world.as_deref_mut(), audio, assets: &assets, state: &mut self.state };
@@ -6997,6 +7016,8 @@ impl Host for Ctx<'_> {
                     "visible" => Some(Value::Bool(s.note_visible.get(&idx).copied().unwrap_or(true))),
                     "angle" if !hold => Some(Value::Float(s.note_angle.get(&idx).copied().unwrap_or(0.0) as f64)),
                     "yOffset" => Some(Value::Float(0.0)),
+                    // Codename's sustain pieces are notes of their own; here a hold is.
+                    "isSustainNote" => Some(Value::Bool(hold)),
                     "alive" | "exists" => Some(Value::Bool(true)),
                     "direction" | "noteDirection" => Some(Value::Int(v.dir as i64)),
                     // A note scrolled away (or hit) keeps its chart data.
@@ -7223,6 +7244,8 @@ impl Host for Ctx<'_> {
                     "visible" => Value::Bool(c.visible),
                     "width" => Value::Float(c.cam.view_w),
                     "height" => Value::Float(c.cam.view_h),
+                    "x" => Value::Float(c.pos[0]),
+                    "y" => Value::Float(c.pos[1]),
                     "angle" => Value::Float(0.0),
                     "scroll" => Value::Host(HostRef { kind: K_CAMPT, id: obj.id }),
                     "targetOffset" => Value::Host(HostRef { kind: K_CAMPT, id: obj.id | 1 << 8 }),
@@ -7232,6 +7255,15 @@ impl Host for Ctx<'_> {
             }
             K_CAMERA => match field {
                 "targetOffset" => Some(Value::Host(HostRef { kind: K_CAMPT, id: obj.id | 1 << 8 })),
+                "x" | "y" | "width" | "height" if obj.id == 0 && self.state.game_view.is_some() => {
+                    let v = self.state.game_view.unwrap_or([0.0, 0.0, 1280.0, 720.0]);
+                    Some(Value::Float(match field {
+                        "x" => v[0],
+                        "y" => v[1],
+                        "width" => v[2],
+                        _ => v[3],
+                    }))
+                }
                 "angle" | "x" | "y" if obj.id < 2 => {
                     let c = self.world.as_deref().map(|w| &w.camera);
                     Some(Value::Float(c.map_or(0.0, |c| match (obj.id, field) {
@@ -8004,6 +8036,11 @@ impl Host for Ctx<'_> {
                     "visible" => c.visible = v.truthy(),
                     "targetOffset" => c.cam.target_offset = point.unwrap_or([0.0; 2]),
                     "scroll" => c.cam.scroll = point.unwrap_or(c.cam.scroll),
+                    // The camera's rectangle on screen (Flixel's `x, y, width, height`).
+                    "x" => c.pos[0] = v.f(),
+                    "y" => c.pos[1] = v.f(),
+                    "width" if v.f() > 0.0 => c.cam.view_w = v.f(),
+                    "height" if v.f() > 0.0 => c.cam.view_h = v.f(),
                     _ => {}
                 }
                 true
@@ -8017,6 +8054,12 @@ impl Host for Ctx<'_> {
                             w.camera.follow_rate = funkin_core::camera::DEFAULT_CAMERA_FOLLOW_RATE * v.f();
                         }
                     }
+                    // `FlxCamera.followLerp` (Codename and V-Slice scripts).
+                    (0, "followLerp") => {
+                        if let Some(w) = self.world.as_deref_mut() {
+                            w.camera.follow_rate = v.f();
+                        }
+                    }
                     (0, "targetOffset") => {
                         let p = match &v {
                             Value::Host(h) if h.kind == K_CAMPT => self.cam_point(h.id & 0xFF, h.id >> 8),
@@ -8024,6 +8067,19 @@ impl Host for Ctx<'_> {
                         };
                         if let (Some(p), Some(w)) = (p, self.world.as_deref_mut()) {
                             w.camera.target_offset = p;
+                        }
+                    }
+                    // camGame's rectangle: what it shows moves with its middle,
+                    // and outside it is black (play.rs). `x` alone moves it as before.
+                    (0, "x" | "y" | "width" | "height") => {
+                        let mut r = self.state.game_view.unwrap_or([0.0, 0.0, 1280.0, 720.0]);
+                        let i = ["x", "y", "width", "height"].iter().position(|f| *f == field).unwrap_or(0);
+                        if i < 2 || v.f() > 0.0 {
+                            r[i] = v.f();
+                        }
+                        self.state.game_view = Some(r);
+                        if let Some(w) = self.world.as_deref_mut() {
+                            w.camera.offset = [r[0] + (r[2] - 1280.0) / 2.0, r[1] + (r[3] - 720.0) / 2.0];
                         }
                     }
                     (0 | 1, "angle" | "x" | "y") => {
@@ -9544,9 +9600,10 @@ impl Host for Ctx<'_> {
     }
 
     fn construct_base(&mut self, interp: &mut Interp, base: &str, _this: &Rc<Instance>, args: Vec<Value>) -> Result<Value, String> {
-        if base == "PsychWrap" {
-            // Psych HScript's stand-ins (`psych/PsychLua.tape`): over an engine
-            // object made already, the first argument.
+        if base == "PsychWrap" || base == "CneWrap" {
+            // Psych and Codename HScript's stand-ins (`psych/PsychLua.tape`,
+            // `codename/CodenameScript.tape`): over an engine object made
+            // already, the first argument.
             return Ok(arg(&args, 0));
         }
         if DJ_BASES.contains(&base) {

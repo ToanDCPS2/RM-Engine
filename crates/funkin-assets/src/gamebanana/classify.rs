@@ -1,4 +1,4 @@
-//! What's in a download: one or more mod folders (V-Slice or Psych), or
+//! What's in a download: one or more mod folders (V-Slice, Psych or Codename), or
 //! something RM Engine can't install (a game build with the mod compiled in,
 //! a "download it from Google Drive" note, loose scripts...).
 //!
@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Engine {
     VSlice,
     Psych,
+    Codename,
 }
 
 impl Engine {
@@ -18,6 +19,7 @@ impl Engine {
         match self {
             Engine::VSlice => "V-Slice",
             Engine::Psych => "Psych Engine",
+            Engine::Codename => "Codename Engine",
         }
     }
 }
@@ -53,8 +55,6 @@ pub enum Verdict {
     Mobile,
     /// Loose scripts or charts, not a mod folder.
     Scripts,
-    /// A Codename Engine mod.
-    Codename,
     /// Just another archive inside: extract that one.
     Nested(String),
     Empty,
@@ -73,7 +73,11 @@ impl Verdict {
                 let kinds: BTreeSet<&str> = roots.iter().map(|r| r.engine.label()).collect();
                 let kinds: Vec<&str> = kinds.into_iter().collect();
                 let what = if roots.len() == 1 { format!("{} mod", kinds.join(" / ")) } else { format!("{} {} mods", roots.len(), kinds.join(" / ")) };
-                let convert = ", converted to an RM Engine mod when installed";
+                let convert = if roots.iter().all(|r| r.engine == Engine::Codename) {
+                    ", installed as it is (convert it in the mods menu)"
+                } else {
+                    ", converted to an RM Engine mod when installed"
+                };
                 let inside = if roots.iter().any(|r| r.dir.to_ascii_lowercase().split('/').any(|c| c == "mods")) { " (taken out of a game build)" } else { "" };
                 format!("{what}{inside}{convert}")
             }
@@ -82,7 +86,6 @@ impl Verdict {
             Verdict::ReplacesAssets => "Files that replace a game's own assets folder: not a mod folder RM Engine can install".into(),
             Verdict::Mobile => "A phone build (Android / iOS): nothing to install on a computer".into(),
             Verdict::Scripts => "Loose scripts or charts, not a mod folder: nothing to install on its own".into(),
-            Verdict::Codename => "A Codename Engine mod: RM Engine can't convert those yet".into(),
             Verdict::Nested(n) => format!("An archive inside an archive ({n}), unpacked when installed"),
             Verdict::Empty => "The download is empty".into(),
             Verdict::Unknown => "RM Engine doesn't recognise what's in this download".into(),
@@ -155,9 +158,30 @@ pub fn classify<S: AsRef<str>>(paths: &[S]) -> Verdict {
         add(&mut roots, dir, *engine);
     }
 
-    let codename = lower.iter().any(|l| l.split('/').collect::<Vec<_>>().windows(3).any(|w| w[0] == "songs" && w[2] == "charts"));
-    if roots.is_empty() && codename {
-        return Verdict::Codename;
+    // Codename mods: a folder with `songs/<song>/charts/`, or XML characters,
+    // stages or weeks in `data/` (not a game build's own `assets/`).
+    let mut cne: Vec<String> = Vec::new();
+    for l in &lower {
+        let parts: Vec<&str> = l.split('/').collect();
+        let n = parts.len();
+        for k in 0..n {
+            let song_chart = parts[k] == "songs" && k + 3 < n && parts[k + 2] == "charts";
+            let xml_data = parts[k] == "data"
+                && ((k + 3 == n && ["characters", "stages"].contains(&parts[k + 1]) && parts[n - 1].ends_with(".xml"))
+                    || (k + 4 == n && parts[k + 1] == "weeks" && parts[k + 2] == "weeks" && parts[n - 1].ends_with(".xml")));
+            if song_chart || xml_data {
+                let dir = parts[..k].join("/");
+                if !dir.split('/').any(|c| ["assets", "export", "source", "art"].contains(&c)) && !cne.contains(&dir) {
+                    cne.push(dir);
+                }
+                break;
+            }
+        }
+    }
+    cne.sort_by_key(|d| d.matches('/').count() + usize::from(!d.is_empty()));
+    for d in cne {
+        let dir = files.iter().zip(&lower).find(|(_, l)| under(l, &d)).map(|(f, _)| f[..d.len()].to_owned()).unwrap_or(d);
+        add(&mut roots, &dir, Engine::Codename);
     }
 
     // Psych mods without a pack.json: a folder holding Psych's folders.
@@ -312,7 +336,12 @@ mod tests {
         assert_eq!(classify(&["assets/shared/images/characters/bf.png", "assets/shared/images/characters/bf.xml"]), Verdict::ReplacesAssets);
         assert_eq!(classify(&["My Mod.zip", "readme.txt"]), Verdict::Nested("My Mod.zip".into()));
         assert_eq!(classify(&["game.apk"]), Verdict::Mobile);
-        assert_eq!(classify(&["songs/tutorial/charts/hard.json", "data/stages/x.xml"]), Verdict::Codename);
+        assert_eq!(classify(&["songs/tutorial/charts/hard.json", "data/stages/x.xml"]), Verdict::Mods(vec![ModRoot { dir: String::new(), engine: Engine::Codename }]));
+        // A Codename build: its own assets/ isn't the mod; mods/<name> is.
+        let v = classify(&["CodenameEngine.exe", "assets/songs/bopeebo/charts/hard.json", "assets/data/characters/bf.xml", "mods/Funny Mod/songs/Silly/charts/hard.json", "mods/Funny Mod/data/stages/room.xml", "mods/readme.txt"]);
+        assert_eq!(mods(v), vec![("mods/Funny Mod".into(), Engine::Codename)]);
+        // XML characters alone are enough.
+        assert_eq!(mods(classify(&["Pack/data/characters/guy.xml", "Pack/images/characters/guy.png"])), vec![("Pack".into(), Engine::Codename)]);
         assert_eq!(classify::<&str>(&[]), Verdict::Empty);
         assert_eq!(classify(&["__MACOSX/._x", ".DS_Store"]), Verdict::Empty);
     }

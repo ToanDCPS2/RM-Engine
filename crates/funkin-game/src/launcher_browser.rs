@@ -1,5 +1,5 @@
-//! The launcher's "Mod browser" tab: GameBanana's Psych Engine and V-Slice
-//! mod sections, searchable, with a details pop-up (screenshots, description,
+//! The launcher's "Mod browser" tab: GameBanana's Psych Engine, V-Slice and
+//! Codename Engine mod sections, searchable, with a details pop-up (screenshots, description,
 //! credits, files, an "Open on GameBanana" button) and Install, which
 //! downloads, converts and installs the mod (see [`crate::install`]).
 //! A Favourites tab keeps the mods the player starred (saved in the data
@@ -22,11 +22,11 @@ use winit::keyboard::KeyCode;
 use super::*;
 use crate::install::{self, Install, Installed, Outcome};
 
-/// The two sections: (GameBanana category, tab name).
-const SECTIONS: [(u32, &str); 2] = [(gb::PSYCH_CATEGORY, "Psych Engine"), (gb::VSLICE_CATEGORY, "V-Slice")];
-/// The tabs: the two sections, then the player's favourites.
-const TABS: [&str; 3] = [SECTIONS[0].1, SECTIONS[1].1, "Favourites"];
-const FAVS: usize = 2;
+/// The sections: (GameBanana category, tab name).
+const SECTIONS: [(u32, &str); 3] = [(gb::PSYCH_CATEGORY, "Psych Engine"), (gb::VSLICE_CATEGORY, "V-Slice"), (gb::CODENAME_CATEGORY, "Codename")];
+/// The tabs: the sections, then the player's favourites.
+const TABS: [&str; 4] = [SECTIONS[0].1, SECTIONS[1].1, SECTIONS[2].1, "Favourites"];
+const FAVS: usize = 3;
 /// Where the favourites are kept, in the data folder.
 pub(super) const FAV_FILE: &str = "gamebanana_favourites.json";
 /// The footer: a line of text, then the link box.
@@ -523,7 +523,7 @@ impl Detail {
 
 pub(super) struct Browser {
     section: usize,
-    sections: [Section; 3],
+    sections: [Section; 4],
     /// Typing goes to the link box (else to the search).
     link_focus: bool,
     link: String,
@@ -556,7 +556,12 @@ impl Browser {
         let _ = std::fs::remove_dir_all(install::staging_root());
         let b = Browser {
             section: 0,
-            sections: [Section::new(SECTIONS[0].0, SECTIONS[0].1), Section::new(SECTIONS[1].0, SECTIONS[1].1), Section::favourites(load_favourites())],
+            sections: [
+                Section::new(SECTIONS[0].0, SECTIONS[0].1),
+                Section::new(SECTIONS[1].0, SECTIONS[1].1),
+                Section::new(SECTIONS[2].0, SECTIONS[2].1),
+                Section::favourites(load_favourites()),
+            ],
             link_focus: false,
             link: String::new(),
             link_msg: None,
@@ -597,19 +602,19 @@ impl Browser {
     // --- Layout. ---
 
     fn section_rect(i: usize) -> [f32; 4] {
-        [PANEL_X + 12.0 + i as f32 * 132.0, TOP + 10.0, 124.0, 32.0]
+        [PANEL_X + 12.0 + i as f32 * 124.0, TOP + 10.0, 118.0, 32.0]
     }
 
     fn search_rect() -> [f32; 4] {
-        [PANEL_X + 412.0, TOP + 10.0, 300.0, 32.0]
+        [PANEL_X + 512.0, TOP + 10.0, 240.0, 32.0]
     }
 
     fn sort_rect() -> [f32; 4] {
-        [PANEL_X + 724.0, TOP + 10.0, 180.0, 32.0]
+        [PANEL_X + 764.0, TOP + 10.0, 160.0, 32.0]
     }
 
     fn kind_rect() -> [f32; 4] {
-        [PANEL_X + 916.0, TOP + 10.0, 288.0, 32.0]
+        [PANEL_X + 936.0, TOP + 10.0, 268.0, 32.0]
     }
 
     fn list_rect() -> [f32; 4] {

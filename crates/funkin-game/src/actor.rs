@@ -225,6 +225,10 @@ pub struct Actor {
     /// `atlasSettings.applyStageMatrix`: an Animate atlas is drawn as placed in
     /// Animate (its stage instance's matrix) instead of from its bounds' corner.
     pub apply_stage_matrix: bool,
+    /// A Codename Engine character's atlas (cne-flixel-animate): its whole timeline's
+    /// bounds are its hitbox and it flips across them; `Some(true)` with
+    /// `applyStageMatrix` (drawn at its own origin), `Some(false)` from the bounds' corner.
+    pub cne_atlas: Option<bool>,
     /// Shows a character's frozen frame instead of its own graphic.
     pub ghost: Option<Ghost>,
 }
@@ -340,6 +344,7 @@ impl Actor {
             size_override: None,
             finish_seen: None,
             apply_stage_matrix: false,
+            cne_atlas: None,
             ghost: None,
         }
     }
@@ -935,7 +940,8 @@ impl Actor {
                     let f = &self.sparrows[*atlas].frames[frames[0]];
                     self.hitbox = [f.frame_w, f.frame_h];
                 }
-                Seq::Animate { bounds: b, .. } => {
+                Seq::Animate { bounds: b, atlas, .. } => {
+                    let b = if self.cne_atlas.is_some() { self.animates[*atlas].1 } else { *b };
                     self.hitbox = [b[2] - b[0], b[3] - b[1]];
                 }
             }
@@ -1011,6 +1017,20 @@ impl Actor {
     /// `applyStageMatrix` as the game's flixel-animate (c5e3393) does it: the
     /// atlas's stage matrix goes on after the sprite's scale and rotation, not
     /// before. Returned as the transform to put after [`Self::matrix`].
+    /// cne-flixel-animate's `drawAnimate`: from the whole timeline's corner, mirrored
+    /// across it; with `applyStageMatrix` (`stage`, not post) then through the stage
+    /// instance's matrix and the corner back (scaled by that matrix).
+    fn cne_pre(stage: Option<Affine>, b: crate::gfx::animate::Bounds, flip: bool) -> Affine {
+        let mut pre = match stage {
+            Some(st) => Affine::translate(b[0] * st.0[0], b[1] * st.0[3]).then(&st),
+            None => Affine::IDENTITY,
+        };
+        if flip {
+            pre = pre.then(&Affine([-1.0, 0.0, 0.0, 1.0, b[2] - b[0], 0.0]));
+        }
+        pre.then(&Affine::translate(-b[0], -b[1]))
+    }
+
     fn stage_pre(&self, stage: Affine) -> Affine {
         let [hw, hh] = self.hitbox;
         let origin = self.origin.unwrap_or([hw / 2.0, hh / 2.0]);
@@ -1320,7 +1340,9 @@ impl Actor {
                     if let Some(a) = self.sparrows.first() {
                         a.draw_xfy(gfx, 0, &m, self.flip_x, self.flip_y, color);
                     } else if let Some((a, b)) = self.animates.first() {
-                        let pre = if self.apply_stage_matrix { self.stage_pre(a.stage) } else { Affine::translate(-b[0], -b[1]) };
+                        let pre = if let Some(stage) = self.cne_atlas {
+                            Self::cne_pre(stage.then_some(a.stage), *b, self.flip_x)
+                        } else if self.apply_stage_matrix { self.stage_pre(a.stage) } else { Affine::translate(-b[0], -b[1]) };
                         a.draw(gfx, a.whole().tl, self.raw_frame(), &m.then(&pre), color);
                     }
                     return;
@@ -1331,10 +1353,12 @@ impl Actor {
                 match &d.seq {
                     Seq::Sparrow { atlas, frames } => self.sparrows[*atlas].draw_xfy(gfx, frames[fi], &m, flip, self.flip_y, color),
                     Seq::Animate { atlas, range, indices, bounds: b } => {
-                        let (atlas, _) = &self.animates[*atlas];
+                        let (atlas, whole) = &self.animates[*atlas];
                         let f = range.start + if indices.is_empty() { fi as u32 } else { indices[fi] };
                         // flixel-animate draws relative to the timeline bounds.
-                        let pre = if self.apply_stage_matrix {
+                        let pre = if let Some(stage) = self.cne_atlas {
+                            Self::cne_pre(stage.then_some(atlas.stage), *whole, flip)
+                        } else if self.apply_stage_matrix {
                             self.stage_pre(atlas.stage)
                         } else if flip {
                             Affine([-1.0, 0.0, 0.0, 1.0, b[2], -b[1]])

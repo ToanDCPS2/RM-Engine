@@ -746,16 +746,32 @@ pub fn install(vm: &mut Vm) {
         ctx.print(&s.join(" "));
         Ok(Value::None)
     });
-    // Bit operations on whole numbers.
+    // Bit operations on whole numbers. A bool counts as 1 or 0 (`a | b` on two
+    // bools in translated Haxe), and two bools give a bool back.
     fn bits(name: &'static str, args: &[Value]) -> R<(i64, i64)> {
+        let whole = |v: &Value| match v {
+            Value::Int(i) => Some(*i),
+            Value::Bool(b) => Some(*b as i64),
+            _ => None,
+        };
         match args {
-            [Value::Int(a), Value::Int(b)] => Ok((*a, *b)),
+            [a, b] => match (whole(a), whole(b)) {
+                (Some(x), Some(y)) => Ok((x, y)),
+                _ => Err(Error::msg(format!("`{name}` takes two whole numbers"))),
+            },
             _ => Err(Error::msg(format!("`{name}` takes two whole numbers"))),
         }
     }
-    vm.register_fn("bit_and", |_, a| bits("bit_and", a).map(|(x, y)| Value::Int(x & y)));
-    vm.register_fn("bit_or", |_, a| bits("bit_or", a).map(|(x, y)| Value::Int(x | y)));
-    vm.register_fn("bit_xor", |_, a| bits("bit_xor", a).map(|(x, y)| Value::Int(x ^ y)));
+    fn logic(args: &[Value], r: i64) -> Value {
+        if matches!(args, [Value::Bool(_), Value::Bool(_)]) {
+            Value::Bool(r != 0)
+        } else {
+            Value::Int(r)
+        }
+    }
+    vm.register_fn("bit_and", |_, a| bits("bit_and", a).map(|(x, y)| logic(a, x & y)));
+    vm.register_fn("bit_or", |_, a| bits("bit_or", a).map(|(x, y)| logic(a, x | y)));
+    vm.register_fn("bit_xor", |_, a| bits("bit_xor", a).map(|(x, y)| logic(a, x ^ y)));
     vm.register_fn("bit_shl", |_, a| bits("bit_shl", a).map(|(x, y)| Value::Int(x.wrapping_shl(y as u32))));
     vm.register_fn("bit_shr", |_, a| bits("bit_shr", a).map(|(x, y)| Value::Int(x.wrapping_shr(y as u32))));
     // `is_a(x, "Name")`: is `x` that type? (An engine also answers for its own classes.)

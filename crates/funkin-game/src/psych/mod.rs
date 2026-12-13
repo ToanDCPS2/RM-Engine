@@ -15,13 +15,13 @@
 //! Psych would put them, and a converted character's `position`, scale and
 //! hitbox are baked into its animation offsets against that shift.
 
-mod chart;
+pub(crate) mod chart;
 pub(crate) mod character;
 pub(crate) mod hscript;
 mod lua;
-mod menus;
+pub(crate) mod menus;
 mod settings;
-mod stage;
+pub(crate) mod stage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -147,14 +147,14 @@ pub(crate) fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_text(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_text(path: &Path, text: &str) -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(p) = to.parent() {
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
@@ -162,7 +162,7 @@ fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Every file under `dir`, as paths relative to it ('/'-separated).
-fn walk(dir: &Path) -> Vec<String> {
+pub(crate) fn walk(dir: &Path) -> Vec<String> {
     fn go(base: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         let mut entries: Vec<_> = rd.flatten().collect();
@@ -181,7 +181,7 @@ fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
-fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -245,7 +245,7 @@ impl Ctx<'_> {
 }
 
 /// Psych's built-in characters, by the V-Slice id that plays them.
-fn base_alias(id: &str) -> Option<&'static str> {
+pub(crate) fn base_alias(id: &str) -> Option<&'static str> {
     Some(match id {
         "bf" | "boyfriend" => "bf",
         "gf" | "girlfriend" => "gf",

@@ -365,6 +365,17 @@ impl App {
                             req.level_id = Some(level.id);
                         }
                     }
+                    // `play <song>` on a song without that difficulty: "normal" if it has
+                    // it, else its first (a Codename song with only "hard").
+                    if let Ok(song) = self.registry.load_song(&req.song_id) {
+                        if song.variation_for_difficulty(&req.difficulty, Some(&req.variation)).is_none() {
+                            let all: Vec<String> = song.variations.values().flat_map(|v| v.metadata.play_data.difficulties.clone()).collect();
+                            if let Some(d) = all.iter().find(|d| *d == "normal").or(all.first()) {
+                                log::warn!("{} has no {} chart; playing {d}", req.song_id, req.difficulty);
+                                req.difficulty = d.clone();
+                            }
+                        }
+                    }
                     if let Ok(spec) = std::env::var("RUSTED_MIC_DEBUG_RESULTS") {
                         self.debug_results(req, &spec);
                     } else {
@@ -729,6 +740,17 @@ impl App {
             Err(e) => {
                 l.gfx.release_textures(scope);
                 log::error!("could not start {}: {e}", req.song_id);
+                // Back to the menu it came from, not a black screen.
+                match self.state {
+                    GameState::StoryMenu => {
+                        if let Some(s) = self.story.as_mut() {
+                            s.cancel_start();
+                        }
+                    }
+                    GameState::Freeplay if self.freeplay.is_some() => {}
+                    GameState::Play(_) => {}
+                    _ => self.open_title(false),
+                }
             }
         }
     }

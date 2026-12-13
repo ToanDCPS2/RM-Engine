@@ -23,7 +23,7 @@ charts with the original judgement, scoring, menus and options.
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.5.1b, a pre-release. See *What's new in 0.5.1b* below.
+- **Version:** 0.5.4, an experimental pre-release. See *What's new in 0.5.4* below.
 - **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
@@ -37,6 +37,10 @@ charts with the original judgement, scoring, menus and options.
 - **Psych Engine** by [Shadow Mario](https://github.com/ShadowMario/FNF-PsychEngine)
   and its contributors: the Psych Engine HUD, the dialogue box and the Lua
   and HScript API converted Psych mods use are based on its code (Apache 2.0).
+- **Codename Engine** by the [Codename Crew](https://github.com/CodenameCrew/CodenameEngine)
+  and its contributors: the Codename mod converter and the Codename script
+  layer follow its code (chart, character, stage and week formats, character
+  and atlas placement, and its HScript API).
 - **Forever Engine** by [Yoshubs (crowplexus)](https://github.com/CrowPlexus/Forever-Engine-Legacy)
   and its contributors: the Forever Engine HUD is based on its code.
 - **Leather Engine** by [Leather128](https://github.com/Leather128/LeatherEngine)
@@ -114,6 +118,62 @@ way (see *Mods*).
   gamepads (tested through the game's own input path, not yet with a
   physical controller).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## What's new in 0.5.4
+
+An **experimental** pre-release: RM Engine can now convert and play
+**Codename Engine** mods. Codename support is new and only tested on a
+handful of mods, so expect script-heavy mods to look wrong in places.
+
+### Codename Engine mods
+
+- **Converter:** a Codename mod (a folder with `data/characters/*.xml`,
+  `data/stages/*.xml` or `songs/<song>/charts/`) shows as CODENAME in the
+  mods menu and launcher and converts like a Psych mod (**C**, or
+  `RMEngine convert <folder>`). It writes `<Mod> (RM Engine)` with
+  `conversion-report.txt`. Converted:
+  - **Songs:** charts (format 1.6), every difficulty, multiple strum lines,
+    per-strum-line positions and scroll speed, and events with a base-game
+    equivalent (camera moves, BPM changes, alt animations, and more).
+  - **Characters:** XML characters, Sparrow sheets and **Adobe Animate
+    texture atlases** (including Better Texture Atlas exports), placed and
+    offset the way Codename does it (atlas animations play by symbol).
+  - **Stages:** XML stages, with sprites, solids, boxes, ratios, zoom and
+    character positions; stage names are matched whatever their case.
+  - **Story weeks:** week XMLs, their difficulty lists, week title images and
+    story-menu characters (the mod's own `data/weeks/characters/*.xml`, or the
+    base game's).
+  - **Icons:** health icons in both Codename layouts (`icons/<name>.png` and
+    `icons/<name>/icon.png`, with its pixel-art setting), plus freeplay pixel
+    icons made from them, as for Psych mods.
+  - **Menu replacements:** title logo, title girlfriend, "Press Enter" text,
+    intro text, menu backgrounds, main menu buttons and menu music (with its
+    `.ini` BPM). Custom scripted menus (`data/states`) aren't supported.
+- **Scripts:** Codename HScript (`.hx`) is translated to Mixtape and runs, on
+  a Codename layer (`CodenameScript.tape`) that is only active in a
+  converted Codename song or stage, so V-Slice and Psych mods are untouched.
+  Covered: song scripts, stage scripts, the mod's `data/global.hx` defaults,
+  the script callbacks (`create`, `update`, `beatHit`, `onCameraMove`, note
+  hits and the rest), the camera (follow point, zoom, `followLerp`, angle,
+  `focusOn`, shaders), extra cameras and sprites, tweens, `FlxColor`,
+  `Conductor`, `Options`, `CoolUtil` and `Paths`. A script that uses
+  something the layer doesn't have yet stays off rather than half-running;
+  the report lists what it needs.
+- **Mod browser:** a **Codename** tab lists GameBanana's Codename mods; they
+  install into the mods folder ready to convert.
+
+### Fixes
+
+- Story mode: a week with no "normal" chart (only "hard", say) no longer
+  hangs on a black screen. The menu picks a difficulty the week has, and a
+  song that fails to start returns you to the menu (story or freeplay).
+  `RMEngine play <song>` also picks a difficulty the song has.
+- Texture atlases whose transforms are stored as `"Matrix"` lists drew as
+  nothing; they draw now.
+- Psych HScript: a one-line function whose body is an `if` block no longer
+  swallows the function after it.
+- Shaders that paste Flixel's header instead of `#pragma header` compile.
+- Mixtape: `a | b` on two booleans works.
 
 ## What's new in 0.5.1b
 
@@ -763,8 +823,8 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RMEngine-0.5.1b-windows-x64.zip` (`RMEngine.exe`).
-   - Linux: `RMEngine-0.5.1b-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
+   - Windows: `RMEngine-0.5.4-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.5.4-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).
@@ -799,7 +859,7 @@ one level too deep (`mods/<Mod Name>/<Mod Name>/...`).
 - **Only RM Engine mods load.** An RM Engine mod is laid out like a V-Slice
   (Polymod) mod, but its scripts are Mixtape (`.tape`) and its
   `_polymod_meta.json` says `"rm_engine"`. The mods menu and the launcher
-  label each mod RM Engine, V-Slice or Psych Engine.
+  label each mod RM Engine, V-Slice, Psych Engine or Codename Engine.
 - **V-Slice mods are converted** into RM Engine mods: the **Convert** button
   on its row in the launcher (or **Convert all**), or **C** in the mods menu.
   That makes `<Mod> (RM Engine)` next to the original: every file copied,
@@ -819,6 +879,10 @@ one level too deep (`mods/<Mod Name>/<Mod Name>/...`).
   uses that RM Engine doesn't have yet. Psych support is still in active
   development: many script-heavy mods don't look right yet. Converting again makes a new copy (`<Mod> (RM Engine 2)`) and leaves
   the earlier one alone.
+- **Codename Engine mods** are converted the same way, with their HScript
+  translated to Mixtape (see *What's new in 0.5.4*). Codename support is
+  experimental: in-level scripts (song, stage and HUD) are the goal; custom
+  scripted menus aren't supported.
 - The launcher's **Mod browser** tab finds mods on GameBanana and installs
   them (downloaded, unpacked, converted and put in the mods folder).
 - `RUSTED_MIC_MODS=FolderA,FolderB` loads only those folders and ignores the

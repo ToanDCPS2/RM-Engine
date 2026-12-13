@@ -21,7 +21,7 @@ pub fn week_difficulties(w: &Value) -> Vec<String> {
 }
 
 /// Psych's built-in story menu characters, by V-Slice prop.
-fn base_menu_prop(ctx: &Ctx, name: &str) -> Option<Value> {
+pub(crate) fn base_menu_prop(ctx: &Ctx, name: &str) -> Option<Value> {
     let vs = match name {
         "dad" | "bf" | "gf" | "spooky" | "pico" | "mom" | "parents-xmas" | "senpai" | "tankman" => name,
         _ => return None,

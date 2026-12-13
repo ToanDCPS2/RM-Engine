@@ -45,6 +45,7 @@ mod pad;
 mod pause;
 mod results;
 mod play;
+mod codename;
 mod psych;
 mod psych_dialogue;
 mod save;
@@ -149,7 +150,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("songs") => list_songs(&asset_root(args)?),
-        // `RMEngine convert <mod folder>...`: convert V-Slice and Psych Engine mods
+        // `RMEngine convert <mod folder>...`: convert V-Slice, Psych and Codename Engine mods
         // into RM Engine mods (a new folder next to each; the original is kept).
         Some("convert") => {
             let dirs: Vec<&str> = pos.iter().skip(1).copied().collect();
@@ -161,15 +162,16 @@ fn run(args: &[String]) -> Result<(), String> {
             for d in dirs {
                 let src = PathBuf::from(d);
                 let kind = crate::menus::mods::read_mod(&src).kind;
-                if kind == crate::menus::mods::ModKind::Psych && base.is_none() {
+                if matches!(kind, crate::menus::mods::ModKind::Psych | crate::menus::mods::ModKind::Codename) && base.is_none() {
                     base = Some(base_asset_root(args)?);
                 }
                 let result = match kind {
                     crate::menus::mods::ModKind::VSlice => crate::rm_mod::convert_vslice(&src, &crate::psych::Progress::default()),
                     // A Psych mod's conversion reads the base game's files (its characters and stages).
                     crate::menus::mods::ModKind::Psych => crate::psych::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
+                    crate::menus::mods::ModKind::Codename => crate::codename::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
                     _ => {
-                        eprintln!("{d}: not a V-Slice or Psych Engine mod ({})", kind.label());
+                        eprintln!("{d}: not a V-Slice, Psych Engine or Codename Engine mod ({})", kind.label());
                         failed += 1;
                         continue;
                     }
@@ -183,6 +185,14 @@ fn run(args: &[String]) -> Result<(), String> {
                         o.stages,
                         o.weeks,
                         o.scripts
+                    ),
+                    Ok(o) if o.from == "Codename Engine" => println!(
+                        "{d} -> {} ({} songs, {} characters, {} stages, {} weeks; see conversion-report.txt)",
+                        o.dir.display(),
+                        o.songs,
+                        o.characters,
+                        o.stages,
+                        o.weeks
                     ),
                     Ok(o) => println!("{d} -> {} ({} scripts, {} left as .hxc)", o.dir.display(), o.scripts, o.notes.len()),
                     Err(e) => {

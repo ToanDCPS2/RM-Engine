@@ -29,6 +29,8 @@ pub const GAME_ID: u32 = 8694;
 pub const PSYCH_CATEGORY: u32 = 28367;
 /// "Base Game Mod Folders" (V-Slice only, says the category).
 pub const VSLICE_CATEGORY: u32 = 29202;
+/// "Codename Mod Folders".
+pub const CODENAME_CATEGORY: u32 = 34764;
 const API: &str = "https://gamebanana.com/apiv11/";
 /// The site's page for a mod.
 pub fn mod_page(id: u64) -> String {

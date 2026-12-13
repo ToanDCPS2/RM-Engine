@@ -246,6 +246,11 @@ fn parse_matrix(v: &Value) -> Affine {
         return Affine([n("m00"), n("m01"), n("m10"), n("m11"), n("m30"), n("m31")]);
     }
     if let Some(m) = get(v, &["Matrix"]) {
+        // Better Texture Atlas writes it as a list: [a, b, c, d, tx, ty].
+        if let Some(a) = m.as_array() {
+            let n = |i: usize| a.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            return Affine([n(0), n(1), n(2), n(3), n(4), n(5)]);
+        }
         let n = |k: &str| m.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
         return Affine([n("a"), n("b"), n("c"), n("d"), n("tx"), n("ty")]);
     }
@@ -355,6 +360,17 @@ fn parse_timeline(tl: &Value) -> Timeline {
 impl AnimateAtlas {
     /// Load the atlas in folder `dir`.
     pub fn load(gfx: &mut Gfx, dir: &Path, smooth: bool) -> Result<Self, String> {
+        Self::load_with(dir, &mut |image: &Path| gfx.load_texture_filtered(image, smooth))
+    }
+
+    /// The whole main timeline's bounds ([x0, y0, x1, y1], unscaled), read without
+    /// a GPU: what flixel-animate takes as the sprite's frame size.
+    pub fn whole_bounds(dir: &Path) -> Result<Bounds, String> {
+        let a = Self::load_with(dir, &mut |_: &Path| Ok(TexId::from_index(0)))?;
+        Ok(a.bounds(TimelineRef::Main))
+    }
+
+    fn load_with(dir: &Path, texture: &mut dyn FnMut(&Path) -> Result<TexId, String>) -> Result<Self, String> {
         let anim = read_json(&dir.join("Animation.json"))?;
 
         // Spritemaps.
@@ -376,7 +392,7 @@ impl AnimateAtlas {
                 .and_then(|x| x.as_str())
                 .map(|s| dir.join(s))
                 .unwrap_or_else(|| map.with_extension("png"));
-            let tex = gfx.load_texture_filtered(&image, smooth)?;
+            let tex = texture(&image)?;
             let list = v.get("ATLAS").and_then(|a| a.get("SPRITES")).and_then(|s| s.as_array());
             for s in list.into_iter().flatten() {
                 let s = s.get("SPRITE").unwrap_or(s);
@@ -808,5 +824,18 @@ impl AnimateAtlas {
         } else {
             b
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_forms() {
+        let list: Value = serde_json::from_str(r#"{"Matrix": [1, 0, 0, 2, -12, 14.5]}"#).unwrap();
+        assert_eq!(parse_matrix(&list).0, [1.0, 0.0, 0.0, 2.0, -12.0, 14.5]);
+        let obj: Value = serde_json::from_str(r#"{"Matrix": {"a": 1, "b": 0, "c": 0, "d": 2, "tx": 3, "ty": 4}}"#).unwrap();
+        assert_eq!(parse_matrix(&obj).0, [1.0, 0.0, 0.0, 2.0, 3.0, 4.0]);
     }
 }

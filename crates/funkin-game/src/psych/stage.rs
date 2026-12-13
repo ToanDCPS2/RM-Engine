@@ -255,6 +255,9 @@ fn json_prop(o: &Value, i: usize, ty: &str) -> Prop {
         ));
     }
     p.first_anim = o.get("firstAnimation").map(text).filter(|a| !a.is_empty()).or_else(|| p.anims.first().map(|a| a.0.clone()));
+    // From the Codename converter (`codename::stage`), which builds this JSON.
+    p.centred_scale = o.get("_centredScale").and_then(Value::as_bool).unwrap_or(false);
+    p.dance_every = o.get("_danceEvery").and_then(num).unwrap_or(0.0);
     p
 }
 

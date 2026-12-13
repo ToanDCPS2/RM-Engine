@@ -41,12 +41,23 @@ fn dir_upper(d: NoteDirection) -> &'static str {
     ["LEFT", "DOWN", "UP", "RIGHT"][d.index() % 4]
 }
 
+/// A character's `codenameAtlas`: `Some(true)` through its stage matrix,
+/// `Some(false)` from its bounds' corner, `None` for other characters.
+fn cne_atlas_mode(mode: &str) -> Option<bool> {
+    match mode {
+        "stage" => Some(true),
+        "bounds" => Some(false),
+        _ => None,
+    }
+}
+
 /// `CharacterDataParser.fetchCharacter(id)`: a character on its own, not in a
 /// stage slot (scripts place it), scaled and flipped by its data and in its idle.
 pub fn character_actor(gfx: &mut Gfx, assets: &Assets, id: &str) -> Result<Actor, String> {
     let data = load_character(&assets.root, id).map_err(|e| e.to_string())?;
     let mut actor = Actor::animated(gfx, assets, id, &data.render_type, &data.asset_path, None, &data.animations, !data.is_pixel)?;
     actor.should_bop = false;
+    actor.cne_atlas = cne_atlas_mode(&data.codename_atlas);
     actor.char_dance = true;
     actor.set_swf_mode(true);
     actor.dance_every = data.dance_every;
@@ -90,6 +101,7 @@ impl Character {
             !data.is_pixel,
         )?;
         actor.should_bop = false;
+        actor.cne_atlas = cne_atlas_mode(&data.codename_atlas);
         actor.set_swf_mode(true);
         actor.dance_every = data.dance_every;
         actor.global_offsets = [data.offsets[0] as f32, data.offsets[1] as f32];
@@ -299,6 +311,8 @@ struct Trail {
 /// `camGame`'s), optionally following the game's follow point.
 pub(crate) struct ExtraCam {
     pub cam: GameCamera,
+    /// Its rectangle's corner on screen (`x, y`).
+    pub pos: [f64; 2],
     /// `follow(point, LOCKON, lerp)`: track `camGame`'s follow point.
     pub follow: Option<f64>,
     pub alpha: f32,
@@ -307,7 +321,7 @@ pub(crate) struct ExtraCam {
 
 impl ExtraCam {
     pub fn new(w: f64, h: f64, zoom: f64) -> Self {
-        Self { cam: GameCamera::new(zoom, w, h), follow: None, alpha: 1.0, visible: true }
+        Self { cam: GameCamera::new(zoom, w, h), pos: [0.0, 0.0], follow: None, alpha: 1.0, visible: true }
     }
 }
 
@@ -932,7 +946,15 @@ impl World {
         }
         let o = c.cam.world_to_screen(0.0, 0.0, [1.0, 1.0]);
         let e = c.cam.world_to_screen(1.0, 1.0, [1.0, 1.0]);
-        Some((crate::gfx::Affine([(e[0] - o[0]) as f32, 0.0, 0.0, (e[1] - o[1]) as f32, o[0] as f32, o[1] as f32]), c.alpha))
+        Some((crate::gfx::Affine([(e[0] - o[0]) as f32, 0.0, 0.0, (e[1] - o[1]) as f32, (o[0] + c.pos[0]) as f32, (o[1] + c.pos[1]) as f32]), c.alpha))
+    }
+
+    /// Script camera `id`'s rectangle on screen, when it isn't the whole
+    /// screen (Flixel shows a camera only inside it).
+    pub fn extra_cam_rect(&self, id: u64) -> Option<[f32; 4]> {
+        let c = self.extra_cams.get(id.checked_sub(3)? as usize)?;
+        let r = [c.pos[0] as f32, c.pos[1] as f32, c.cam.view_w as f32, c.cam.view_h as f32];
+        (r != [0.0, 0.0, 1280.0, 720.0]).then_some(r)
     }
 
     pub fn draw_extra_cam(&self, gfx: &mut Gfx, id: u64) {
@@ -942,8 +964,15 @@ impl World {
         }
         let prev = gfx.alpha_mul;
         gfx.alpha_mul *= c.alpha;
+        let moved = c.pos != [0.0, 0.0];
+        if moved {
+            gfx.set_transform(crate::gfx::Affine::translate(c.pos[0] as f32, c.pos[1] as f32));
+        }
         for (_, i) in self.props_on(id) {
             self.props[i].draw(gfx, &c.cam);
+        }
+        if moved {
+            gfx.set_transform(crate::gfx::Affine::IDENTITY);
         }
         gfx.alpha_mul = prev;
     }

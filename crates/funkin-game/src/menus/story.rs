@@ -380,6 +380,13 @@ impl StoryMenu {
             let h = self.levels[k - 1].title_h();
             self.levels[k].target_y = self.levels[k - 1].target_y + h + 20.0;
         }
+        // A level without the selected difficulty (a Codename week with only "hard"):
+        // "normal" if it has it, else its first.
+        let diffs = &self.levels[self.selected].diffs;
+        if !diffs.is_empty() && !diffs.contains(&self.diff) {
+            self.diff = diffs.iter().find(|d| *d == DEFAULT_DIFFICULTY).unwrap_or(&diffs[0]).clone();
+            self.diff_at = self.time;
+        }
         self.update_text();
         // updateBackground.
         if prev != self.selected {
@@ -395,6 +402,12 @@ impl StoryMenu {
             }
         }
         self.update_props(gfx);
+    }
+
+    /// The song didn't start: take input again.
+    pub fn cancel_start(&mut self) {
+        self.exiting = false;
+        self.selected_at = None;
     }
 
     /// `changeDifficulty`.

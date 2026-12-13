@@ -68,7 +68,7 @@ const SHIMS: &[(&str, &str)] = &[
 const NOTE_CALLBACKS: &[&str] = &["goodNoteHit", "goodNoteHitPre", "opponentNoteHit", "opponentNoteHitPre", "noteMiss", "onSpawnNote"];
 
 #[derive(Debug)]
-enum Item {
+pub(crate) enum Item {
     Import(String),
     /// (name, tokens from `function` to the end, parameter count)
     Func(String, std::ops::Range<usize>, usize),
@@ -76,11 +76,11 @@ enum Item {
     Stmt(std::ops::Range<usize>),
 }
 
-fn is(t: &Token, op: &str) -> bool {
+pub(crate) fn is(t: &Token, op: &str) -> bool {
     matches!(&t.tok, Tok::Op(o) if *o == op)
 }
 
-fn ident(t: &Token) -> Option<&str> {
+pub(crate) fn ident(t: &Token) -> Option<&str> {
     if let Tok::Ident(s) = &t.tok {
         Some(s)
     } else {
@@ -89,7 +89,7 @@ fn ident(t: &Token) -> Option<&str> {
 }
 
 /// The index just past the bracket matching the one at `i`.
-fn matching(toks: &[Token], i: usize) -> usize {
+pub(crate) fn matching(toks: &[Token], i: usize) -> usize {
     let mut depth = 0;
     let mut j = i;
     while j < toks.len() {
@@ -135,7 +135,7 @@ fn statement_end(toks: &[Token], mut i: usize, comma: bool) -> usize {
     i
 }
 
-fn split(toks: &[Token]) -> Vec<Item> {
+pub(crate) fn split(toks: &[Token]) -> Vec<Item> {
     let mut out = vec![];
     let mut i = 0;
     while i < toks.len() && !matches!(toks[i].tok, Tok::Eof) {
@@ -179,12 +179,37 @@ fn split(toks: &[Token]) -> Vec<Item> {
                         }
                     }
                 }
-                // The body: a block, or an expression up to `;`.
+                // The body: a block, or an expression up to `;`
+                // (`function f() FlxTween.tween(x, {alpha: 0}, 1);`), after
+                // the return type if it has one.
                 let mut j = close;
-                while j < toks.len() && !is(&toks[j], "{") && !is(&toks[j], ";") && ident(&toks[j]) != Some("return") {
+                if toks.get(j).is_some_and(|t| is(t, ":")) {
                     j += 1;
+                    let mut angle = 0;
+                    while j < toks.len() {
+                        let t = &toks[j];
+                        if is(t, "<") {
+                            angle += 1;
+                        } else if is(t, ">") {
+                            angle -= 1;
+                        } else if is(t, ">>") {
+                            angle -= 2;
+                        } else if angle <= 0 && !(ident(t).is_some() || is(t, ".")) {
+                            break;
+                        }
+                        j += 1;
+                        if angle <= 0 && j < toks.len() && ident(&toks[j - 1]).is_some() && ident(&toks[j]).is_some() {
+                            break;
+                        }
+                    }
                 }
-                let end = if j < toks.len() && is(&toks[j], "{") { matching(toks, j) } else { (statement_end(toks, j, false) + 1).min(toks.len()) };
+                let end = if j < toks.len() && is(&toks[j], "{") {
+                    matching(toks, j)
+                } else {
+                    // Up to and with its `;`; a body ending in a block (`if (x) {...}`) has none.
+                    let e = statement_end(toks, j, false);
+                    if toks.get(e).is_some_and(|t| is(t, ";")) { e + 1 } else { e.min(toks.len()) }
+                };
                 out.push(Item::Func(name, i..end, params));
                 i = end;
             }
@@ -237,7 +262,7 @@ fn split(toks: &[Token]) -> Vec<Item> {
 }
 
 /// Source text for tokens `r`, with names renamed.
-fn text(src: &str, toks: &[Token], r: std::ops::Range<usize>, rename: &dyn Fn(&str) -> Option<String>) -> String {
+pub(crate) fn text(src: &str, toks: &[Token], r: std::ops::Range<usize>, rename: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut line = toks.get(r.start).map_or(0, |t| t.line);
     for k in r {
@@ -295,7 +320,7 @@ fn scope_parts(scope: &Scope) -> (&'static str, String) {
     }
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
