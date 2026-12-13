@@ -241,6 +241,16 @@ impl Affine {
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
     }
+    /// The inverse transform (identity if `self` is singular).
+    pub fn inverse(&self) -> Affine {
+        let [a, b, c, d, tx, ty] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-12 {
+            return Self::IDENTITY;
+        }
+        let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
+        Affine([ia, ib, ic, id, -(ia * tx + ic * ty), -(ib * tx + id * ty)])
+    }
 }
 
 pub struct Gfx {

@@ -319,6 +319,10 @@ class PsychLua: Module {
             }
             return false;
         }
+        if self.luaScope == "global" {
+            // A mod's `scripts/`: its own songs only, unless it runs globally.
+            return PsychRuntime::globalOn(self.luaFile, "" + ps.currentSong.id);
+        }
         true
     }
 

@@ -2,6 +2,8 @@
 //! mod sections, searchable, with a details pop-up (screenshots, description,
 //! credits, files, an "Open on GameBanana" button) and Install, which
 //! downloads, converts and installs the mod (see [`crate::install`]).
+//! A Favourites tab keeps the mods the player starred (saved in the data
+//! folder), and a link box opens a mod straight from its GameBanana link.
 //!
 //! Network work runs on threads; results come back through channels polled
 //! in [`Browser::update`]. Nothing the player typed or owns is sent anywhere
@@ -14,7 +16,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use funkin_assets::gamebanana::{self as gb, classify::Verdict, Category, GbError, ModProfile, ModSummary, Page};
+use funkin_assets::gamebanana::{self as gb, classify::Verdict, Category, GbError, Image, ModProfile, ModSummary, Page};
 use winit::keyboard::KeyCode;
 
 use super::*;
@@ -22,6 +24,14 @@ use crate::install::{self, Install, Installed, Outcome};
 
 /// The two sections: (GameBanana category, tab name).
 const SECTIONS: [(u32, &str); 2] = [(gb::PSYCH_CATEGORY, "Psych Engine"), (gb::VSLICE_CATEGORY, "V-Slice")];
+/// The tabs: the two sections, then the player's favourites.
+const TABS: [&str; 3] = [SECTIONS[0].1, SECTIONS[1].1, "Favourites"];
+const FAVS: usize = 2;
+/// Where the favourites are kept, in the data folder.
+pub(super) const FAV_FILE: &str = "gamebanana_favourites.json";
+/// The footer: a line of text, then the link box.
+const FOOT_H: f32 = 84.0;
+const GOLD: Color = [0.96, 0.78, 0.30, 1.0];
 const PER_PAGE: u32 = 20;
 const PANEL_X: f32 = MODS_X;
 const PANEL_W: f32 = VIEW_W - 2.0 * MODS_X;
@@ -45,6 +55,9 @@ const BAD: Color = [0.95, 0.45, 0.40, 1.0];
 pub(super) enum BHit {
     Section(usize),
     Search,
+    Link,
+    OpenLink,
+    Favourite,
     Sort,
     Kind,
     Card(usize),
@@ -150,9 +163,17 @@ struct Section {
     error: Option<String>,
     scroll: f32,
     started: bool,
+    /// The favourites: `all` is the whole list, filtered into `mods` by the
+    /// search, with nothing fetched.
+    local: bool,
+    all: Vec<ModSummary>,
 }
 
 impl Section {
+    fn favourites(all: Vec<ModSummary>) -> Self {
+        Section { local: true, all, ..Section::new(0, TABS[FAVS]) }
+    }
+
     fn new(category: u32, name: &'static str) -> Self {
         Section {
             category,
@@ -172,6 +193,8 @@ impl Section {
             error: None,
             scroll: 0.0,
             started: false,
+            local: false,
+            all: Vec::new(),
         }
     }
 
@@ -189,6 +212,13 @@ impl Section {
         self.scroll = 0.0;
         self.applied = self.query.trim().to_owned();
         self.loading = None;
+        if self.local {
+            let q = self.applied.to_lowercase();
+            self.mods = self.all.iter().filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q)).cloned().collect();
+            self.complete = true;
+            self.total = self.mods.len() as u64;
+            return;
+        }
         self.load_more();
         if self.kinds.is_empty() && self.kinds_rx.is_none() {
             let (tx, rx) = channel();
@@ -201,7 +231,7 @@ impl Section {
     }
 
     fn load_more(&mut self) {
-        if self.loading.is_some() || self.complete || self.error.is_some() {
+        if self.local || self.loading.is_some() || self.complete || self.error.is_some() {
             return;
         }
         let (tx, rx) = channel();
@@ -339,7 +369,30 @@ impl Detail {
         }
     }
 
+    /// From a link: only the id is known until the profile arrives.
+    fn open_id(id: u64) -> Self {
+        Detail::open(ModSummary { id, has_files: true, ..ModSummary::default() })
+    }
+
     fn set_profile(&mut self, p: ModProfile) {
+        // The list's summary, brought up to date (and filled in, for a mod
+        // opened from a link): favourites keep this.
+        let s = &mut self.summary;
+        s.name = p.name.clone();
+        s.submitter = p.submitter.clone();
+        if s.category.is_empty() {
+            s.category = p.category.clone();
+        }
+        s.version = p.version.clone();
+        s.likes = p.likes;
+        s.views = p.views;
+        s.added = p.added;
+        s.modified = p.updated.max(p.added);
+        if let Some(i) = p.images.first() {
+            s.image = Some(i.clone());
+        }
+        s.hidden = p.hidden;
+        s.has_files = !p.files.is_empty();
         let mut body = Vec::new();
         if !p.summary.trim().is_empty() {
             body.push((p.summary.trim().to_owned(), Style::Head));
@@ -413,6 +466,10 @@ impl Detail {
     /// verdict when it can.
     fn verdict(&self) -> (String, Color, bool) {
         let Some(p) = &self.profile else { return (String::new(), DIM, false) };
+        if p.game_id != 0 && p.game_id != gb::GAME_ID as u64 {
+            let game = if p.game_name.is_empty() { "another game".to_owned() } else { p.game_name.clone() };
+            return (format!("This mod is for {game}, not Friday Night Funkin'."), BAD, false);
+        }
         let Some(f) = self.file() else { return ("This mod has no files to download on GameBanana.".into(), WARN, false) };
         if f.flagged() {
             return (format!("GameBanana's virus scan flagged this file ({}).", f.analysis_text), BAD, false);
@@ -466,7 +523,12 @@ impl Detail {
 
 pub(super) struct Browser {
     section: usize,
-    sections: [Section; 2],
+    sections: [Section; 3],
+    /// Typing goes to the link box (else to the search).
+    link_focus: bool,
+    link: String,
+    /// Why the last link didn't open.
+    link_msg: Option<String>,
     detail: Option<Detail>,
     thumbs: Thumbs,
     installed: HashMap<u64, Installed>,
@@ -494,7 +556,10 @@ impl Browser {
         let _ = std::fs::remove_dir_all(install::staging_root());
         let b = Browser {
             section: 0,
-            sections: [Section::new(SECTIONS[0].0, SECTIONS[0].1), Section::new(SECTIONS[1].0, SECTIONS[1].1)],
+            sections: [Section::new(SECTIONS[0].0, SECTIONS[0].1), Section::new(SECTIONS[1].0, SECTIONS[1].1), Section::favourites(load_favourites())],
+            link_focus: false,
+            link: String::new(),
+            link_msg: None,
             detail: None,
             thumbs: Thumbs::new(scope),
             installed: install::installed(),
@@ -532,23 +597,38 @@ impl Browser {
     // --- Layout. ---
 
     fn section_rect(i: usize) -> [f32; 4] {
-        [PANEL_X + 12.0 + i as f32 * 150.0, TOP + 10.0, 142.0, 32.0]
+        [PANEL_X + 12.0 + i as f32 * 132.0, TOP + 10.0, 124.0, 32.0]
     }
 
     fn search_rect() -> [f32; 4] {
-        [PANEL_X + 324.0, TOP + 10.0, 360.0, 32.0]
+        [PANEL_X + 412.0, TOP + 10.0, 300.0, 32.0]
     }
 
     fn sort_rect() -> [f32; 4] {
-        [PANEL_X + 696.0, TOP + 10.0, 200.0, 32.0]
+        [PANEL_X + 724.0, TOP + 10.0, 180.0, 32.0]
     }
 
     fn kind_rect() -> [f32; 4] {
-        [PANEL_X + 908.0, TOP + 10.0, 296.0, 32.0]
+        [PANEL_X + 916.0, TOP + 10.0, 288.0, 32.0]
     }
 
     fn list_rect() -> [f32; 4] {
-        [PANEL_X + 8.0, TOP + HEAD, PANEL_W - 16.0, PANEL_H - HEAD - NOTE_H]
+        [PANEL_X + 8.0, TOP + HEAD, PANEL_W - 16.0, PANEL_H - HEAD - FOOT_H]
+    }
+
+    /// The footer's link box and its Open button.
+    fn link_box() -> [f32; 4] {
+        [PANEL_X + 176.0, TOP + PANEL_H - 44.0, 760.0, 32.0]
+    }
+
+    fn open_rect() -> [f32; 4] {
+        [PANEL_X + 948.0, TOP + PANEL_H - 44.0, 120.0, 32.0]
+    }
+
+    /// The pop-up's Favourite button, beside "Open on GameBanana".
+    fn fav_rect() -> [f32; 4] {
+        let (page, _, _) = Self::buttons();
+        [page[0] + page[2] + 12.0, page[1], 190.0, page[3]]
     }
 
     fn card_w() -> f32 {
@@ -604,6 +684,9 @@ impl Browser {
             if rect_in(page, m) {
                 return Some(BHit::OpenPage);
             }
+            if rect_in(Self::fav_rect(), m) && d.profile.is_some() {
+                return Some(BHit::Favourite);
+            }
             if d.run.is_some() {
                 return rect_in(install, m).then_some(BHit::Cancel).or(Some(BHit::Inside));
             }
@@ -643,7 +726,7 @@ impl Browser {
             }
             return Some(BHit::Inside);
         }
-        for i in 0..SECTIONS.len() {
+        for i in 0..TABS.len() {
             if rect_in(Self::section_rect(i), m) {
                 return Some(BHit::Section(i));
             }
@@ -651,13 +734,19 @@ impl Browser {
         if rect_in(Self::search_rect(), m) {
             return Some(BHit::Search);
         }
-        if rect_in(Self::sort_rect(), m) {
-            return Some(BHit::Sort);
+        if rect_in(Self::link_box(), m) {
+            return Some(BHit::Link);
         }
-        if rect_in(Self::kind_rect(), m) {
-            return Some(BHit::Kind);
+        if rect_in(Self::open_rect(), m) {
+            return Some(BHit::OpenLink);
         }
         let s = self.cur();
+        if !s.local && rect_in(Self::sort_rect(), m) {
+            return Some(BHit::Sort);
+        }
+        if !s.local && rect_in(Self::kind_rect(), m) {
+            return Some(BHit::Kind);
+        }
         if s.error.is_some() && rect_in(Self::retry_rect(), m) {
             return Some(BHit::Retry);
         }
@@ -679,7 +768,15 @@ impl Browser {
                     self.cur_mut().reload();
                 }
             }
-            BHit::Search | BHit::Inside => {}
+            BHit::Inside => {}
+            BHit::Search => self.link_focus = false,
+            BHit::Link => self.link_focus = true,
+            BHit::OpenLink => {
+                self.link_focus = true;
+                let text = self.link.clone();
+                self.open_link(&text);
+            }
+            BHit::Favourite => self.toggle_favourite(),
             BHit::Sort => {
                 let s = self.cur_mut();
                 s.sort = (s.sort + 1) % gb::SORTS.len();
@@ -753,6 +850,46 @@ impl Browser {
         }
     }
 
+    /// Open the mod a pasted link points to (or say why not).
+    fn open_link(&mut self, text: &str) -> bool {
+        match gb::parse_mod_link(text) {
+            Ok(id) => {
+                self.link_msg = None;
+                self.link.clear();
+                self.detail = Some(Detail::open_id(id));
+                true
+            }
+            Err(e) => {
+                self.link_msg = Some(e);
+                false
+            }
+        }
+    }
+
+    pub(super) fn is_favourite(&self, id: u64) -> bool {
+        self.sections[FAVS].all.iter().any(|m| m.id == id)
+    }
+
+    /// Star or unstar the open mod.
+    fn toggle_favourite(&mut self) {
+        let Some(d) = &self.detail else { return };
+        let m = d.summary.clone();
+        let favs = &mut self.sections[FAVS];
+        if let Some(i) = favs.all.iter().position(|x| x.id == m.id) {
+            favs.all.remove(i);
+            self.notice = Some("Removed from favourites".into());
+        } else {
+            favs.all.insert(0, m);
+            self.notice = Some("Added to favourites".into());
+        }
+        save_favourites(&favs.all);
+        if favs.started {
+            let scroll = favs.scroll;
+            favs.reload();
+            favs.scroll = scroll.min((favs.content_h() - Self::list_rect()[3] + 8.0).max(0.0));
+        }
+    }
+
     fn start_install(&mut self) {
         let root = self.assets_root.clone();
         let Some(d) = self.detail.as_mut() else { return };
@@ -805,6 +942,54 @@ impl Browser {
             }
             return true;
         }
+        if self.link_focus {
+            match code {
+                KeyCode::Escape if !self.link.is_empty() => {
+                    self.link.clear();
+                    self.link_msg = None;
+                }
+                KeyCode::Escape => self.link_focus = false,
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    let text = self.link.clone();
+                    self.open_link(&text);
+                }
+                KeyCode::Backspace => {
+                    self.link.pop();
+                    self.link_msg = None;
+                }
+                KeyCode::Tab => self.click(BHit::Section((self.section + 1) % TABS.len())),
+                _ => {
+                    let Some(text) = text else { return false };
+                    for c in text.chars() {
+                        match c {
+                            '\u{16}' => {
+                                if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                                    self.link.extend(t.trim().chars().filter(|c| !c.is_control()));
+                                }
+                            }
+                            '\u{7f}' => self.link.clear(),
+                            c if !c.is_control() => self.link.push(c),
+                            _ => {}
+                        }
+                    }
+                    if self.link.chars().count() > 300 {
+                        self.link = self.link.chars().take(300).collect();
+                    }
+                    self.link_msg = None;
+                }
+            }
+            return true;
+        }
+        // A link pasted into the search opens too.
+        if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) && self.cur().query.to_lowercase().contains("gamebanana.com") {
+            let q = self.cur().query.clone();
+            if self.open_link(&q) {
+                let s = self.cur_mut();
+                s.query.clear();
+                s.typed_at = None;
+            }
+            return true;
+        }
         let s = self.cur_mut();
         match code {
             KeyCode::Escape if !s.query.is_empty() => {
@@ -834,7 +1019,7 @@ impl Browser {
                 return true;
             }
             KeyCode::Tab => {
-                self.click(BHit::Section((self.section + 1) % SECTIONS.len()));
+                self.click(BHit::Section((self.section + 1) % TABS.len()));
                 return true;
             }
             _ => {}
@@ -886,7 +1071,7 @@ impl Browser {
                 let q = s.query.trim().to_owned();
                 if time - t > 0.45 {
                     s.typed_at = None;
-                    if q != s.applied && (q.chars().count() >= 2 || q.is_empty()) {
+                    if q != s.applied && (q.chars().count() >= 2 || q.is_empty()) && !q.to_lowercase().contains("gamebanana.com") {
                         s.reload();
                     }
                 }
@@ -981,49 +1166,43 @@ impl Browser {
         let s = self.cur();
         gfx.rect(PANEL_X, TOP, PANEL_W, PANEL_H, PANEL);
         outline(gfx, [PANEL_X, TOP, PANEL_W, PANEL_H], 1.0, [1.0, 1.0, 1.0, 0.08]);
-        for (i, (_, name)) in SECTIONS.iter().enumerate() {
+        for (i, name) in TABS.iter().enumerate() {
             let r = Self::section_rect(i);
-            ui.button(gfx, r, name, 16.0, hot == Some(BHit::Section(i)), i == self.section);
+            let name = if i == FAVS && !self.sections[FAVS].all.is_empty() { format!("{name} ({})", self.sections[FAVS].all.len()) } else { (*name).to_owned() };
+            ui.button(gfx, r, &name, 15.0, hot == Some(BHit::Section(i)), i == self.section);
         }
-        // The search box (always takes what's typed in this tab).
-        let r = Self::search_rect();
-        gfx.rect(r[0], r[1], r[2], r[3], [0.03, 0.03, 0.03, 1.0]);
-        outline(gfx, r, 2.0, if hot == Some(BHit::Search) || !s.query.is_empty() { RUST } else { [0.35, 0.32, 0.30, 1.0] });
-        let ty = r[1] + (r[3] - ui.font(false).map_or(17.0, |f| f.line_height(17.0))) / 2.0;
-        if s.query.is_empty() {
-            ui.text(gfx, false, "Search by name…", r[0] + 20.0, ty, 17.0, FAINT);
+        // The search box (takes what's typed unless the link box has it).
+        let placeholder = if s.local { "Search favourites…" } else { "Search by name…" };
+        self.text_box(ui, gfx, Self::search_rect(), &s.query, placeholder, !self.link_focus, hot == Some(BHit::Search));
+        if s.local {
+            let n = s.all.len();
+            let t = match n {
+                0 => String::new(),
+                1 => "1 favourite, kept on this PC".to_owned(),
+                n => format!("{n} favourites, kept on this PC"),
+            };
+            let r = Self::sort_rect();
+            ui.text(gfx, false, &t, r[0] + 4.0, r[1] + 8.0, 15.0, FAINT);
+        } else {
+            let sort = format!("Sort: {}", gb::SORTS[s.sort].1);
+            ui.button(gfx, Self::sort_rect(), &sort, 15.0, hot == Some(BHit::Sort), false);
+            let kind = match s.kind.checked_sub(1).and_then(|k| s.kinds.get(k)) {
+                Some(c) => format!("Type: {}", c.name.replace(" (Psych)", "").replace(" (Base)", "")),
+                None => "Type: All".to_owned(),
+            };
+            let kind = ui.fit(gfx, true, &kind, 15.0, Self::kind_rect()[2] - 16.0);
+            ui.button(gfx, Self::kind_rect(), &kind, 15.0, hot == Some(BHit::Kind), false);
         }
-        let shown = {
-            let w = ui.width(gfx, false, &s.query, 17.0);
-            if w > r[2] - 30.0 {
-                // Keep the end in view.
-                let mut q: String = s.query.clone();
-                while !q.is_empty() && ui.width(gfx, false, &q, 17.0) > r[2] - 40.0 {
-                    q.remove(0);
-                }
-                format!("…{q}")
-            } else {
-                s.query.clone()
-            }
-        };
-        let w = ui.text(gfx, false, &shown, r[0] + 12.0, ty, 17.0, STEEL);
-        if (self.time * 2.0) as i64 % 2 == 0 && self.detail.is_none() {
-            gfx.rect(r[0] + 13.0 + w, r[1] + 7.0, 2.0, r[3] - 14.0, STEEL);
-        }
-        let sort = format!("Sort: {}", gb::SORTS[s.sort].1);
-        ui.button(gfx, Self::sort_rect(), &sort, 15.0, hot == Some(BHit::Sort), false);
-        let kind = match s.kind.checked_sub(1).and_then(|k| s.kinds.get(k)) {
-            Some(c) => format!("Type: {}", c.name.replace(" (Psych)", "").replace(" (Base)", "")),
-            None => "Type: All".to_owned(),
-        };
-        let kind = ui.fit(gfx, true, &kind, 15.0, Self::kind_rect()[2] - 16.0);
-        ui.button(gfx, Self::kind_rect(), &kind, 15.0, hot == Some(BHit::Kind), false);
         gfx.rect(PANEL_X + 12.0, TOP + HEAD - 2.0, PANEL_W - 24.0, 1.0, [1.0, 1.0, 1.0, 0.1]);
 
         let l = Self::list_rect();
         if s.mods.is_empty() {
             let msg = if let Some(e) = &s.error {
                 e.clone()
+            } else if s.local && s.applied.is_empty() {
+                "No favourites yet. Open a mod and press \"Favourite\" to keep it here.".to_owned()
+            } else if s.local {
+                format!("No favourites with \"{}\" in their name.", s.applied)
             } else if s.loading.is_some() || !s.started {
                 format!("Loading {} mods from GameBanana…", s.name)
             } else if s.applied.is_empty() {
@@ -1046,20 +1225,60 @@ impl Browser {
                 self.draw_card(ui, gfx, m, r, hot == Some(BHit::Card(i)));
             }
         });
-        // The footer line: where it's from, and how many.
-        let y = TOP + PANEL_H - NOTE_H + 8.0;
-        ui.text(gfx, false, "Mods from GameBanana.com (RM Engine isn't affiliated with it). Click a mod for its details and Install.", PANEL_X + 16.0, y, 14.0, FAINT);
+        // The footer line: where it's from, and how many (or why a link
+        // didn't open).
+        let y = TOP + PANEL_H - FOOT_H + 8.0;
+        match &self.link_msg {
+            Some(m) => {
+                let m = ui.fit(gfx, false, m, 14.0, PANEL_W - 440.0);
+                ui.text(gfx, false, &m, PANEL_X + 16.0, y, 14.0, BAD);
+            }
+            None => {
+                ui.text(gfx, false, "Mods from GameBanana.com (RM Engine isn't affiliated with it). Click a mod for its details and Install.", PANEL_X + 16.0, y, 14.0, FAINT);
+            }
+        }
+        // The link box.
+        let lb = Self::link_box();
+        ui.text(gfx, false, "GameBanana link:", PANEL_X + 16.0, lb[1] + 7.0, 16.0, DIM);
+        self.text_box(ui, gfx, lb, &self.link, "Paste a mod's link, e.g. https://gamebanana.com/mods/123456", self.link_focus, hot == Some(BHit::Link));
+        ui.button(gfx, Self::open_rect(), "Open", 16.0, hot == Some(BHit::OpenLink), !self.link.trim().is_empty());
         let status = if let (Some(e), false) = (&s.error, s.mods.is_empty()) {
             ui.fit(gfx, false, e, 14.0, 380.0)
         } else if s.loading.is_some() && !s.mods.is_empty() {
             "Loading more…".to_owned()
-        } else if s.started && s.total > 0 {
+        } else if s.started && s.total > 0 && !s.local {
             format!("{} of {} mods", s.mods.len(), s.total)
         } else {
             String::new()
         };
         let w = ui.width(gfx, false, &status, 14.0);
         ui.text(gfx, false, &status, PANEL_X + PANEL_W - 16.0 - w, y, 14.0, if s.error.is_some() && !s.mods.is_empty() { BAD } else { FAINT });
+    }
+
+    /// A one-line text box: the end of the text stays in view, and the caret
+    /// blinks while it has the typing.
+    #[allow(clippy::too_many_arguments)]
+    fn text_box(&self, ui: &Launcher, gfx: &mut Gfx, r: [f32; 4], text: &str, placeholder: &str, focused: bool, hot: bool) {
+        gfx.rect(r[0], r[1], r[2], r[3], [0.03, 0.03, 0.03, 1.0]);
+        outline(gfx, r, 2.0, if hot || focused { RUST } else { [0.35, 0.32, 0.30, 1.0] });
+        let ty = r[1] + (r[3] - ui.font(false).map_or(17.0, |f| f.line_height(17.0))) / 2.0;
+        if text.is_empty() {
+            let p = ui.fit(gfx, false, placeholder, 17.0, r[2] - 32.0);
+            ui.text(gfx, false, &p, r[0] + 20.0, ty, 17.0, FAINT);
+        }
+        let shown = if ui.width(gfx, false, text, 17.0) > r[2] - 30.0 {
+            let mut q: String = text.to_owned();
+            while !q.is_empty() && ui.width(gfx, false, &q, 17.0) > r[2] - 40.0 {
+                q.remove(0);
+            }
+            format!("…{q}")
+        } else {
+            text.to_owned()
+        };
+        let w = ui.text(gfx, false, &shown, r[0] + 12.0, ty, 17.0, STEEL);
+        if focused && (self.time * 2.0) as i64 % 2 == 0 && self.detail.is_none() {
+            gfx.rect(r[0] + 13.0 + w, r[1] + 7.0, 2.0, r[3] - 14.0, STEEL);
+        }
     }
 
     /// An image cropped to fill `r` (or a placeholder).
@@ -1094,6 +1313,10 @@ impl Browser {
     fn draw_card(&self, ui: &Launcher, gfx: &mut Gfx, m: &ModSummary, r: [f32; 4], hot: bool) {
         gfx.rect(r[0], r[1], r[2], r[3], if hot { [0.16, 0.13, 0.12, 0.95] } else { [0.10, 0.09, 0.09, 0.9] });
         outline(gfx, r, 1.0, if hot { [0.93, 0.5, 0.2, 0.7] } else { [1.0, 1.0, 1.0, 0.07] });
+        if self.is_favourite(m.id) {
+            // A gold edge on the favourites.
+            gfx.rect(r[0], r[1], 3.0, r[3], GOLD);
+        }
         let t = [r[0] + 5.0, r[1] + 5.0, THUMB_W, THUMB_H];
         if m.hidden {
             gfx.rect(t[0], t[1], t[2], t[3], [0.18, 0.08, 0.07, 1.0]);
@@ -1226,6 +1449,14 @@ impl Browser {
         // Buttons.
         let (page, close, install) = Self::buttons();
         ui.button(gfx, page, "Open on GameBanana", 17.0, hot == Some(BHit::OpenPage), false);
+        if p.is_some() {
+            let fav = self.is_favourite(d.summary.id);
+            let f = Self::fav_rect();
+            ui.button(gfx, f, if fav { "Favourited" } else { "Favourite" }, 17.0, hot == Some(BHit::Favourite), false);
+            if fav {
+                outline(gfx, f, 2.0, GOLD);
+            }
+        }
         if d.run.is_some() {
             ui.button(gfx, install, "Cancel", 18.0, hot == Some(BHit::Cancel), false);
             return;
@@ -1442,5 +1673,70 @@ impl Browser {
                 para(ui, gfx, &mut y, "Nothing was added to your mods folder.", DIM, false, 1);
             }
         }
+    }
+}
+
+/// The favourites file: one entry per mod, what its card shows.
+fn favourites_path() -> PathBuf {
+    crate::settings::data_dir().join(FAV_FILE)
+}
+
+fn load_favourites() -> Vec<ModSummary> {
+    let Ok(text) = std::fs::read_to_string(favourites_path()) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        log::warn!("{FAV_FILE}: not valid JSON; starting with no favourites");
+        return Vec::new();
+    };
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+    let num_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let opt = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_owned);
+    let mut out: Vec<ModSummary> = Vec::new();
+    for m in v.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let id = num_of(m, "id");
+        if id == 0 || out.iter().any(|x| x.id == id) {
+            continue;
+        }
+        out.push(ModSummary {
+            id,
+            name: str_of(m, "name"),
+            submitter: str_of(m, "submitter"),
+            category: str_of(m, "category"),
+            version: str_of(m, "version"),
+            likes: num_of(m, "likes"),
+            views: num_of(m, "views"),
+            added: num_of(m, "added"),
+            modified: num_of(m, "modified"),
+            image: m.get("image").filter(|i| i.is_object()).map(|i| Image { small: opt(i, "small"), thumb: opt(i, "thumb"), large: opt(i, "large"), full: opt(i, "full"), caption: String::new() }),
+            hidden: m.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
+            has_files: m.get("has_files").and_then(|x| x.as_bool()).unwrap_or(true),
+        });
+    }
+    out
+}
+
+fn save_favourites(favs: &[ModSummary]) {
+    let list: Vec<serde_json::Value> = favs
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "name": m.name,
+                "submitter": m.submitter,
+                "category": m.category,
+                "version": m.version,
+                "likes": m.likes,
+                "views": m.views,
+                "added": m.added,
+                "modified": m.modified,
+                "image": m.image.as_ref().map(|i| serde_json::json!({ "small": i.small, "thumb": i.thumb, "large": i.large, "full": i.full })),
+                "hidden": m.hidden,
+                "has_files": m.has_files,
+            })
+        })
+        .collect();
+    let path = favourites_path();
+    let text = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into());
+    if let Err(e) = std::fs::create_dir_all(crate::settings::data_dir()).and_then(|_| std::fs::write(&path, text)) {
+        log::warn!("{}: {e}", path.display());
     }
 }

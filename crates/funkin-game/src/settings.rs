@@ -12,6 +12,28 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
+/// The HUDs a strumline offset can be set for (Options > Strumline Position).
+pub const HUD_NAMES: [&str; 4] = ["Base Game", "Psych Engine", "Leather Engine", "Forever Engine"];
+
+/// New: where one HUD's strumlines sit, moved from their usual place (px,
+/// x right and y down): each strumline as a whole, and each lane on top.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrumOffsets {
+    /// [player, opponent]: the whole strumline.
+    pub side: [[f32; 2]; 2],
+    /// [player, opponent][lane]: one receptor and its notes.
+    pub lanes: [[[f32; 2]; 4]; 2],
+}
+
+impl StrumOffsets {
+    /// Where lane `lane` of strumline `side` (0 player, 1 opponent) moves to.
+    pub fn lane(&self, side: usize, lane: usize) -> [f32; 2] {
+        let (s, l) = (self.side[side.min(1)], self.lanes[side.min(1)].get(lane).copied().unwrap_or([0.0; 2]));
+        [s[0] + l[0], s[1] + l[1]]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DebugDisplay {
     Off,
@@ -47,6 +69,8 @@ pub struct Settings {
     /// the song title and engine mark, its strumlines and popups). Not with
     /// another engine's HUD.
     pub forever_hud: bool,
+    /// New: each HUD's strumline offsets, in [`HUD_NAMES`] order.
+    pub strum_offsets: [StrumOffsets; 4],
     /// New: notes come toward you down tilted 3D highways, one per strumline
     /// (only the player's, centred, with middlescroll). Forces downscroll.
     pub note_highway: bool,
@@ -81,7 +105,6 @@ pub struct Settings {
     pub screenshot_hide_mouse: bool,
     pub screenshot_fancy_preview: bool,
     pub screenshot_preview_on_save: bool,
-    pub discord_rpc: bool,
     /// Global input/audio offset in ms (`Preferences.globalOffset`).
     pub global_offset: i32,
     /// Master volume, 0..=10 steps of 10% (`FlxG.sound.volume`).
@@ -91,8 +114,6 @@ pub struct Settings {
     /// Gamepad bindings by save id (`Controls` holds them while running).
     #[serde(rename = "gamepadControls")]
     pub gamepad_controls: Option<BTreeMap<String, Vec<String>>>,
-    /// Discord application id for Rich Presence (see `discord.rs`).
-    pub discord_app_id: String,
     /// New: open the launcher (mods and settings) before the game.
     pub show_launcher: bool,
 }
@@ -108,6 +129,7 @@ impl Default for Settings {
             psych_hud: false,
             leather_hud: false,
             forever_hud: false,
+            strum_offsets: [StrumOffsets::default(); 4],
             note_highway: false,
             highway_angled_notes: false,
             drum_mode: false,
@@ -129,13 +151,11 @@ impl Default for Settings {
             screenshot_hide_mouse: true,
             screenshot_fancy_preview: true,
             screenshot_preview_on_save: true,
-            discord_rpc: true,
             global_offset: 0,
             volume: 10,
             muted: false,
             controls: Controls::default(),
             gamepad_controls: None,
-            discord_app_id: String::new(),
             show_launcher: true,
         }
     }
@@ -166,6 +186,19 @@ pub fn settings_path() -> PathBuf {
 }
 
 impl Settings {
+    /// Which of [`HUD_NAMES`] is on.
+    pub fn hud_index(&self) -> usize {
+        if self.psych_hud {
+            1
+        } else if self.leather_hud {
+            2
+        } else if self.forever_hud {
+            3
+        } else {
+            0
+        }
+    }
+
     pub fn load() -> Self {
         let p = settings_path();
         match std::fs::read_to_string(&p) {

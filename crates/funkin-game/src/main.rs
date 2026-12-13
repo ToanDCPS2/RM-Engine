@@ -40,7 +40,6 @@ mod launcher;
 
 /// The Funkin' release this port is based on.
 pub const BASED_ON: &str = "0.8.6";
-mod discord;
 mod overlay;
 mod pad;
 mod pause;
@@ -131,7 +130,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("logo") => {
             // Writes the procedurally painted logo to a PNG (for previewing).
-            // `--square` gives a 1024×1024 icon (Discord's Rich Presence art);
+            // `--square` gives a 1024×1024 icon;
             // both have a transparent background.
             let out = positional(args).into_iter().filter(|a| *a != "--square").nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rm-engine-logo.png"));
             if args.iter().any(|a| a == "--square") {

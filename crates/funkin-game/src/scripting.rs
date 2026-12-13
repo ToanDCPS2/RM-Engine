@@ -4705,6 +4705,29 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // `PsychRuntime.globalOn(scriptId, songId)`: is a Psych mod's
+            // `scripts/` script on in this song? As in Psych, only in its own
+            // mod's songs, unless the mod's `pack.json` said `runsGlobally`.
+            ("PsychRuntime", "globalOn") => {
+                let file = arg(&a, 0).to_string();
+                let song = arg(&a, 1).to_string();
+                let root = self.assets.root().to_path_buf();
+                let rel = file.trim_start_matches("psych-lua:").trim_start_matches("psych-hx:");
+                let tapes = [format!("scripts/psych/{}.tape", rel.strip_suffix(".lua").unwrap_or(rel)), format!("scripts/psych/{rel}.tape")];
+                match tapes.iter().find_map(|t| funkin_core::vfs::from_mod(&root.join(t))) {
+                    // Not from a mod folder: as before.
+                    None => Value::Bool(true),
+                    Some(script_mod) => {
+                        let song_mod = funkin_core::vfs::from_mod(&root.join(format!("data/songs/{song}/{song}-metadata.json")));
+                        let global = std::fs::read_to_string(script_mod.join("_polymod_meta.json"))
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                            .and_then(|m| m.get("psych_runs_globally").and_then(|v| v.as_bool()))
+                            .unwrap_or(false);
+                        Value::Bool(global || song_mod.as_deref() == Some(script_mod.as_path()))
+                    }
+                }
+            }
             // Phone notch / cutout bars: nothing to do on desktop.
             ("FullScreenScaleMode", "addCutouts" | "removeCutouts") => Value::Null,
             ("NoteStyleRegistry", "fetchEntry") => self.note_style_ref(&arg(&a, 0).to_string()),
@@ -5484,13 +5507,14 @@ impl Ctx<'_> {
         if field == "animation" || field == "anim" {
             return Some(Value::Host(HostRef { kind: K_ANIM, id }));
         }
-        if field == "scale" || field == "scrollFactor" || field == "offset" || field == "velocity" || field == "origin" || field == "acceleration" {
+        if field == "scale" || field == "scrollFactor" || field == "offset" || field == "velocity" || field == "origin" || field == "acceleration" || field == "drag" {
             let which = match field {
                 "scale" => 0,
                 "scrollFactor" => 1,
                 "offset" => 2,
                 "origin" => 4,
                 "acceleration" => 5,
+                "drag" => 6,
                 _ => 3,
             };
             return Some(Value::Host(HostRef { kind: K_POINT, id: id | (which << 40) }));
@@ -5580,6 +5604,8 @@ impl Ctx<'_> {
             "alpha" => Value::Float(a.alpha as f64),
             "visible" => Value::Bool(a.visible),
             "angle" => Value::Float(a.angle as f64),
+            "angularVelocity" => Value::Float(a.angular_velocity as f64),
+            "angularDrag" => Value::Float(a.angular_drag as f64),
             "flipX" => Value::Bool(a.flip_x),
             "zIndex" => Value::Int(a.z_index as i64),
             "color" => Value::Int(color_to_int([a.color[0], a.color[1], a.color[2], 1.0])),
@@ -5590,6 +5616,12 @@ impl Ctx<'_> {
             "characterOrigin" => Value::object(vec![("x", Value::Float(a.size()[0] as f64 / 2.0)), ("y", Value::Float(a.size()[1] as f64))]),
             "frameWidth" => Value::Float(a.frame_size()[0] as f64),
             "frameHeight" => Value::Float(a.frame_size()[1] as f64),
+            // The current `FlxFrame`: its size and trim offset.
+            "frame" => {
+                let ([ox, oy], [w, h]) = (a.frame_offset(), a.frame_size());
+                let pt = |x: f32, y: f32| Value::object(vec![("x", Value::Float(x as f64)), ("y", Value::Float(y as f64))]);
+                Value::object(vec![("offset", pt(ox, oy)), ("sourceSize", pt(w, h)), ("frameWidth", Value::Float(w as f64)), ("frameHeight", Value::Float(h as f64))])
+            }
             "name" if id & CHAR != 0 => Value::str(["bf", "dad", "gf"][(id & 0xFF) as usize % 3]),
             "name" => Value::str(&a.name),
             "characterId" => Value::from(char_id.unwrap_or_default()),
@@ -5794,6 +5826,8 @@ impl Ctx<'_> {
             "alpha" => a.alpha = v.f().clamp(0.0, 1.0) as f32,
             "visible" => a.visible = v.truthy(),
             "angle" => a.angle = v.f() as f32,
+            "angularVelocity" => a.angular_velocity = v.f() as f32,
+            "angularDrag" => a.angular_drag = v.f() as f32,
             "flipX" => a.flip_x = v.truthy(),
             "zIndex" => a.z_index = v.i() as i32,
             // The port draws every prop in stage space already.
@@ -6683,6 +6717,12 @@ fn obj_random() -> Value {
 
 impl Host for Ctx<'_> {
     fn global(&mut self, _interp: &mut Interp, name: &str, _path: Option<&str>) -> Option<Value> {
+        // BaseFreeplayDJ's periods, which DJ scripts read as bare names.
+        match name {
+            "IDLE_EGG_PERIOD" => return Some(Value::Float(self.state.fdj.egg_period)),
+            "IDLE_CARTOON_PERIOD" => return Some(Value::Float(self.state.fdj.cartoon_period)),
+            _ => {}
+        }
         if let Some(i) = CLASSES.iter().position(|c| *c == name) {
             return Some(Value::Host(HostRef { kind: K_CLASS, id: i as u64 }));
         }
@@ -6730,6 +6770,7 @@ impl Host for Ctx<'_> {
                     2 => a.flx_offset(),
                     4 => a.flx_origin(),
                     5 => a.acceleration,
+                    6 => a.drag,
                     _ => a.velocity,
                 };
                 match field {
@@ -7722,6 +7763,7 @@ impl Host for Ctx<'_> {
                     0 => &mut a.scale,
                     1 => &mut a.scroll,
                     5 => &mut a.acceleration,
+                    6 => &mut a.drag,
                     _ => &mut a.velocity,
                 };
                 match field {

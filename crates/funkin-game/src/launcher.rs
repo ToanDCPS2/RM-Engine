@@ -43,7 +43,7 @@ const DANGER_HI: Color = [0.80, 0.24, 0.20, 1.0];
 /// favourites, settings and controls, the mod list and mod options, and the
 /// chart editor's preferences and backups. The game files (`install.json`,
 /// the packed and extracted assets, fonts) are kept, so setup isn't redone.
-const SAVED_DATA: [&str; 8] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "chart_editor.json", "character_editor.json", "backups"];
+const SAVED_DATA: [&str; 9] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "chart_editor.json", "character_editor.json", "backups", browser::FAV_FILE];
 
 /// Erase [`SAVED_DATA`]; the names that couldn't be removed.
 fn erase_saved_data() -> Vec<String> {

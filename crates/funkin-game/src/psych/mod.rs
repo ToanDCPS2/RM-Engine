@@ -525,7 +525,9 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     menus::pixel_icons(ctx, &converted_songs);
     progress.tick();
 
-    // Polymod metadata.
+    // Polymod metadata. (`runsGlobally`: the mod's `scripts/` run in every
+    // song, not only its own.)
+    let runs_globally = pack.as_ref().and_then(|p| p.get("runsGlobally")).and_then(|v| v.as_bool()).unwrap_or(false);
     let desc = pack.and_then(|p| p.get("description")).map(text).unwrap_or_default();
     let mut meta = serde_json::json!({
         "title": ctx.title.clone(),
@@ -533,6 +535,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         "api_version": crate::setup_screen::BASED_ON,
         "mod_version": "1.0.0",
         "license": "",
+        "psych_runs_globally": runs_globally,
     });
     crate::rm_mod::mark(&mut meta);
     write_json(&ctx.out.join("_polymod_meta.json"), &meta)?;

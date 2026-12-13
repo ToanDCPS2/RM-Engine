@@ -141,6 +141,8 @@ pub struct PlayPrefs {
     pub forever_health_bar: bool,
     /// Forever Engine's strumline placement.
     pub forever_strums: bool,
+    /// Options > Strumline Position, for the HUD that's on.
+    pub strum_offsets: crate::settings::StrumOffsets,
     /// Notes drawn down tilted 3D highways (see [`Gfx::set_warp`]): one per
     /// strumline, or only the player's with middlescroll.
     pub note_highway: bool,
@@ -1558,13 +1560,14 @@ impl PlayScene {
         let psych = self.prefs.psych_hud && !skin.popup_pixel;
         // screenCenter() comes before the 0.7 scale, so on the full height.
         // Forever Engine (`generateRating`): a 500x163 frame centred, then at
-        // 55% across - 40 and 60 px up, drawn at 0.7 around its middle.
+        // 55% across - 40 and 60 px up, sized to 0.7 with `updateHitbox`, so
+        // that spot is the scaled frame's top-left (350x114).
         let forever = self.prefs.forever_hud && !skin.popup_pixel;
         let (scale, x, y) = if psych {
             (0.7, VIEW_W * 0.35 - 40.0 + off[0], (VIEW_H - skin.rating_sizes[idx].1) / 2.0 - 60.0 + off[1])
         } else if forever {
             let (sw, sh) = skin.rating_sizes[idx];
-            let (cx, cy) = (VIEW_W * 0.55 - 40.0 + 250.0, (VIEW_H - 163.0) / 2.0 - 60.0 + 81.5);
+            let (cx, cy) = (VIEW_W * 0.55 - 40.0 + 500.0 * 0.35, (VIEW_H - 163.0) / 2.0 - 60.0 + 163.0 * 0.35);
             (0.7, cx - sw * 0.35 + off[0], cy - sh * 0.35 + off[1])
         } else {
             (scale, VIEW_W * 0.474 - w / 2.0 + off[0] + so[0], VIEW_H * 0.45 - 60.0 - h / 2.0 + off[1] + so[1])
@@ -2892,7 +2895,10 @@ impl PlayScene {
             a[side] *= ss.alpha;
             a
         };
-        let [ox, oy] = ss.off;
+        // Options > Strumline Position: the whole strumline, then each lane.
+        let user = self.prefs.strum_offsets;
+        let [ox, oy] = [ss.off[0] + user.side[side][0], ss.off[1] + user.side[side][1]];
+        let user_lane = |lane: usize| user.lanes[side].get(lane).copied().unwrap_or([0.0; 2]);
         let sign = if self.prefs.downscroll { -1.0 } else { 1.0 };
         let ghost = self.ghost.is_some();
         let ghost_dy = self.ghost.map_or(0.0, |t| sign * vwoosh_out(t));
@@ -2971,6 +2977,8 @@ impl PlayScene {
                     continue;
                 }
                 let mut lo = ss.lane_off[lane];
+                let ul = user_lane(lane);
+                lo = [lo[0] + ul[0], lo[1] + ul[1]];
                 let mut la = sa * ss.lane_alpha[lane] * ss.part_alpha[crate::scripting::SG_STRUMS];
                 if !self.restart {
                     let (fa, fy) = arrow_fade(self.scene_time, lane);
@@ -3015,7 +3023,8 @@ impl PlayScene {
                 let hold_w = hold_tex_w * (ln.hold_u[lane][1] - ln.hold_u[lane][0]) * ln.hold_scale;
                 let Some(cx) = xs[side][lane] else { continue };
                 let [fx, fy] = if ss.notes_follow { ss.lane_off[lane] } else { [0.0, 0.0] };
-                let (cx, sy) = (cx + fx, sy + fy);
+                let ul = user_lane(lane);
+                let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
                 let dist = |t: f64| ((t - pos) as f32) * px_per_ms;
                 let vw = match self.vwoosh_cut {
                     Some(cut) if n.strum_time() <= cut => sign * vwoosh_in(self.scene_time - (VWOOSH_DELAY_MS / 1000.0) as f32),
@@ -3101,7 +3110,8 @@ impl PlayScene {
                 let Some(f) = anim.frame_at(t, ANIM_FPS, looped) else { continue };
                 // Strumline.playNoteHoldCover (the cover's top-left).
                 let [fx, fy] = if ss.notes_follow { ss.lane_off[lane] } else { [0.0, 0.0] };
-                let (cx, sy) = (cx + fx, sy + fy);
+                let ul = user_lane(lane);
+                let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
                 let s = skin.cover_scale;
                 let w = atlas.frames[0].frame_w * s;
                 let x = lane_x(cx) + STRUMLINE_SIZE / 2.0 - w / 2.0 + skin.cover_off[0] * s - 12.0;
@@ -3132,7 +3142,8 @@ impl PlayScene {
                 }
                 let Some(f) = anim.frame_at(t, p.fps, false) else { continue };
                 let [fx, fy] = if ss.notes_follow { ss.lane_off[p.lane % ss.lane_off.len()] } else { [0.0, 0.0] };
-                let (cx, sy) = (cx + fx, sy + fy);
+                let ul = user_lane(p.lane);
+                let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
                 // x/y as playNoteSplash sets them; drawn less `offset` (30% of the
                 // hitbox), scaled about the frame's centre.
                 let x = lane_x(cx) + RECEPTOR_INITIAL_OFFSET + sp.offsets[0] * s;

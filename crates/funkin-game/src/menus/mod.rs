@@ -13,6 +13,7 @@ pub mod main_menu;
 pub mod options;
 pub mod players;
 pub mod story;
+mod strum_pos;
 pub mod title;
 pub mod unlock;
 

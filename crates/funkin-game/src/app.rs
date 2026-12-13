@@ -14,7 +14,6 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::assets::Assets;
 use crate::audio::Audio;
-use crate::discord::{unix_now, Discord, Presence};
 use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Gfx, WHITE};
 use crate::menus::char_select::CharSelect;
@@ -169,9 +168,6 @@ pub struct App {
     unlock: Option<crate::menus::unlock::UnlockScreen>,
     unlock_queue: Vec<(String, String)>,
     settings: Settings,
-    discord: Discord,
-    /// When the current song started (Discord's elapsed time).
-    play_started: u64,
     /// The window lost focus with "Pause on Unfocus" on.
     unfocused: bool,
     /// Unpause the audio when focus comes back.
@@ -240,7 +236,6 @@ pub fn run(
     crate::scripting::set_prefs(&settings);
     let audio = Audio::new()?;
     audio.set_master(settings.master_gain());
-    let discord = Discord::new(&settings.discord_app_id);
     let mut app = App {
         #[cfg(feature = "importer")]
         setup: None,
@@ -314,8 +309,6 @@ pub fn run(
         unlock: None,
         unlock_queue: Vec::new(),
         settings,
-        discord,
-        play_started: 0,
         unfocused: false,
         resume_on_focus: false,
         shift: false,
@@ -329,7 +322,6 @@ pub fn run(
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
-    app.discord.set(None);
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -633,9 +625,6 @@ impl App {
         if let Some(m) = &mut self.main_menu {
             m.flashing_lights = self.settings.flashing_lights;
         }
-        if !self.settings.discord_rpc {
-            self.discord.set(None);
-        }
     }
 
     fn play_prefs(&self) -> PlayPrefs {
@@ -652,6 +641,7 @@ impl App {
             forever_hud: s.forever_hud,
             forever_health_bar: s.forever_hud,
             forever_strums: s.forever_hud,
+            strum_offsets: s.strum_offsets[s.hud_index()],
             note_highway: s.note_highway,
             angled_notes: s.highway_angled_notes,
             drum: s.drum_mode && !s.note_highway,
@@ -681,6 +671,9 @@ impl App {
         let vwoosh = std::mem::take(&mut self.restart_vwoosh) && prefs.restart;
         self.music.stop(&self.audio);
         self.close_pause();
+        // Stop the old song before unpausing: loading the new one takes a
+        // moment, and the paused song would play on meanwhile.
+        self.audio.stop();
         self.audio.set_paused(false);
         // Restarting the same song keeps the death counter.
         if self.play.as_ref().map(|p| &p.request.song_id) != Some(&req.song_id) && !matches!(self.state, GameState::GameOver(_)) {
@@ -720,7 +713,6 @@ impl App {
                 self.play = Some(scene);
                 self.freeplay = None;
                 self.story = None;
-                self.play_started = unix_now();
                 if !matches!(self.state, GameState::Play(_)) {
                     if !matches!(self.state, GameState::Freeplay | GameState::StoryMenu) {
                         self.state = GameState::Freeplay;
@@ -2067,27 +2059,6 @@ impl App {
         self.act(action);
     }
 
-    /// What Discord shows (`DiscordClient.setPresence`).
-    fn update_presence(&mut self) {
-        if !self.settings.discord_rpc {
-            return;
-        }
-        let p = match (&self.state, &self.play) {
-            (GameState::Play(_), Some(scene)) => Presence {
-                details: format!("{} [{}]", scene.song_name, title_case(&scene.request.difficulty)),
-                state: Some(if self.pause.is_some() { "Paused".to_owned() } else { scene.artist.clone() }),
-                start: self.pause.is_none().then_some(self.play_started),
-            },
-            (GameState::GameOver(req), _) => Presence { details: "Game Over".into(), state: Some(req.song_id.replace('-', " ")), start: None },
-            (GameState::Freeplay, _) => Presence { details: "In the Menus".into(), state: Some("Freeplay".into()), start: None },
-            _ if self.options.is_some() => Presence { details: "In the Menus".into(), state: Some("Options".into()), start: None },
-            _ if self.credits.is_some() => Presence { details: "In the Menus".into(), state: Some("Credits".into()), start: None },
-            _ if self.mods.is_some() => Presence { details: "In the Menus".into(), state: Some("Mods".into()), start: None },
-            _ => Presence { details: "In the Menus".into(), state: None, start: None },
-        };
-        self.discord.set(Some(p));
-    }
-
     fn frame(&mut self) {
         let now = Instant::now();
         let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).min(0.1);
@@ -2124,7 +2095,6 @@ impl App {
                 self.ghost = None;
             }
         }
-        self.update_presence();
         if let Some((left, _, _)) = &mut self.lights_off {
             *left -= dt;
             if *left <= 0.0 {
@@ -2875,17 +2845,6 @@ pub(crate) fn add_tallies(a: &mut Tallies, b: &Tallies) {
     a.max_combo = a.max_combo.max(b.max_combo);
     a.total_notes_hit += b.total_notes_hit;
     a.total_notes += b.total_notes;
-}
-
-fn title_case(s: &str) -> String {
-    s.replace('-', " ")
-        .split(' ')
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 impl ApplicationHandler for App {

@@ -35,6 +35,34 @@ pub fn mod_page(id: u64) -> String {
     format!("https://gamebanana.com/mods/{id}")
 }
 
+/// The mod id in a GameBanana link someone pasted (`gamebanana.com/mods/123`,
+/// with or without `https://` and `www.`, a `/mods/download/123` page, or the
+/// bare number), or why it isn't one, in words for the player.
+pub fn parse_mod_link(text: &str) -> Result<u64, String> {
+    let t = text.trim().trim_matches(['<', '>', '"', '\'']);
+    if t.is_empty() {
+        return Err("Paste a GameBanana mod link first.".into());
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return t.parse().ok().filter(|&id| id > 0).ok_or_else(|| "That isn't a mod number.".into());
+    }
+    let lower = t.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")).unwrap_or(&lower);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let Some(path) = rest.strip_prefix("gamebanana.com/").or_else(|| (rest == "gamebanana.com").then_some("")) else {
+        return Err("That isn't a GameBanana link (it should start with gamebanana.com/mods/).".into());
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let num = |s: &str| s.parse::<u64>().ok().filter(|&id| id > 0);
+    match segs.as_slice() {
+        ["mods", "download", id, ..] | ["mods", id, ..] => num(id).ok_or_else(|| "That GameBanana link has no mod number in it.".into()),
+        ["dl", ..] | ["mmdl", ..] => Err("That's a file's download link. Paste the mod's page link instead (gamebanana.com/mods/…).".into()),
+        [] => Err("That's GameBanana's front page. Paste a mod's page link (gamebanana.com/mods/…).".into()),
+        [kind, ..] => Err(format!("That link is to a GameBanana {} page, not a mod.", kind.trim_end_matches('s'))),
+    }
+}
+
 /// The list orders the API accepts: (alias, what the button says).
 pub const SORTS: [(&str, &str); 6] = [
     ("Generic_MostLiked", "Most liked"),
@@ -364,6 +392,9 @@ pub struct ModProfile {
     /// Videos (YouTube links).
     pub media: Vec<String>,
     pub hidden: bool,
+    /// The game it's for (`GAME_ID` for Friday Night Funkin'; 0 = not said).
+    pub game_id: u64,
+    pub game_name: String,
 }
 
 impl ModProfile {
@@ -416,6 +447,8 @@ pub fn profile(id: u64) -> Result<ModProfile, GbError> {
         added: n(&v, "_tsDateAdded"),
         updated: n(&v, "_tsDateUpdated"),
         tags: arr(&v, "_aTags").iter().map(|t| (s(t, "_sTitle"), s(t, "_sValue"))).collect(),
+        game_id: v.get("_aGame").map(|g| n(g, "_idRow")).unwrap_or(0),
+        game_name: v.get("_aGame").map(|g| s(g, "_sName")).unwrap_or_default(),
         images: images(&v),
         credits,
         files,
@@ -512,5 +545,23 @@ mod tests {
         assert_eq!(m.likes, 1110);
         assert_eq!(m.submitter, "FatzFries");
         assert_eq!(m.image.unwrap().url_for(200.0), Some("https://images.gamebanana.com/img/ss/mods/220-90_a.jpg"));
+    }
+
+    #[test]
+    fn mod_links() {
+        assert_eq!(parse_mod_link("https://gamebanana.com/mods/123456"), Ok(123456));
+        assert_eq!(parse_mod_link("gamebanana.com/mods/42"), Ok(42));
+        assert_eq!(parse_mod_link("  http://www.GameBanana.com/mods/7?tab=files#x "), Ok(7));
+        assert_eq!(parse_mod_link("https://gamebanana.com/mods/download/99#FileInfo_1"), Ok(99));
+        assert_eq!(parse_mod_link("https://gamebanana.com/mods/55/"), Ok(55));
+        assert_eq!(parse_mod_link("<https://gamebanana.com/mods/8>"), Ok(8));
+        assert_eq!(parse_mod_link("31337"), Ok(31337));
+        assert!(parse_mod_link("").is_err());
+        assert!(parse_mod_link("0").is_err());
+        assert!(parse_mod_link("https://example.com/mods/1").is_err());
+        assert!(parse_mod_link("https://gamebanana.com/dl/123").is_err());
+        assert!(parse_mod_link("https://gamebanana.com/wips/123").unwrap_err().contains("wip page"));
+        assert!(parse_mod_link("https://gamebanana.com/mods/cats").is_err());
+        assert!(parse_mod_link("https://gamebanana.com").is_err());
     }
 }

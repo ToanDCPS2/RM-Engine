@@ -39,6 +39,8 @@ enum Page {
     ModList,
     /// One mod's options.
     ModPrefs,
+    /// New: STRUMLINE POSITION.
+    StrumPos,
 }
 
 /// The preference categories (each a page off the main list).
@@ -60,7 +62,7 @@ pub(crate) fn category(name: &str) -> Cat {
         "Naughtyness" | "Downscroll" | "Camera Zooms" | "Subtitles" | "Strumline Background" => Cat::Gameplay,
         "Antialiasing" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
         "Volume" | "Mute" => Cat::Audio,
-        "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" | "Discord RPC" => Cat::System,
+        "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" => Cat::System,
         _ => Cat::Engine,
     }
 }
@@ -207,7 +209,6 @@ pub(crate) fn prefs() -> Vec<Pref> {
         Pref { name: "Hide Mouse", desc: "When enabled, the mouse is hidden while taking a screenshot.", kind: Check(|s| s.screenshot_hide_mouse, |s, v| s.screenshot_hide_mouse = v) },
         Pref { name: "Fancy Preview", desc: "When enabled, a preview is shown after taking a screenshot.", kind: Check(|s| s.screenshot_fancy_preview, |s, v| s.screenshot_fancy_preview = v) },
         Pref { name: "Preview on Save", desc: "When enabled, the preview is only shown after a screenshot is saved.", kind: Check(|s| s.screenshot_preview_on_save, |s, v| s.screenshot_preview_on_save = v) },
-        Pref { name: "Discord RPC", desc: "Toggles Discord RPC.", kind: Check(|s| s.discord_rpc, |s, v| s.discord_rpc = v) },
         Pref {
             name: "Volume",
             desc: "The game's master volume (the - and + keys change it too).",
@@ -506,6 +507,7 @@ pub struct Options {
     /// Clear-save-data prompt: selected button (0 = Delete, 1 = Cancel).
     prompt: Option<usize>,
     off: Offsets,
+    strum: super::strum_pos::StrumPos,
     /// Switch to the offsets page once the menu music has faded (scene time).
     to_offsets_at: Option<f32>,
     drums: Option<Arc<Track>>,
@@ -586,7 +588,6 @@ impl Options {
         });
         let pref_list = Vec::new();
         let checked_at = Vec::new();
-        let _ = settings;
         // The controls page's rows as `ControlsMenu` places them (no device bar).
         let mut rows_y = Vec::new();
         let mut y = if pad { 120.0 } else { 30.0 };
@@ -634,6 +635,7 @@ impl Options {
             popup: false,
             prompt: None,
             off: Offsets::default(),
+            strum: super::strum_pos::StrumPos::new(settings),
             to_offsets_at: None,
             drums: None,
             checkbox,
@@ -649,7 +651,9 @@ impl Options {
 
     /// The main list: the categories, MODS (when a mod adds options), then the rest.
     fn main_items(&self) -> Vec<&'static str> {
-        let mut v: Vec<&'static str> = CATS.iter().map(|c| c.0).collect();
+        // STRUMLINE POSITION leads to its own screen, so it's first.
+        let mut v: Vec<&'static str> = vec!["STRUMLINE POSITION"];
+        v.extend(CATS.iter().map(|c| c.0));
         if self.mods.is_some() {
             v.push("MODS");
         }
@@ -822,6 +826,9 @@ impl Options {
             }
             return MenuAction::None;
         }
+        if matches!(raw, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+            self.strum.shift = true;
+        }
         let Some(code) = menu else { return MenuAction::None };
         if self.busy() {
             return MenuAction::None;
@@ -958,6 +965,21 @@ impl Options {
                     _ => {}
                 }
             }
+            Page::StrumPos => {
+                use super::strum_pos::StrumKey;
+                if matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight) && !repeat && self.strum.on_number_row() {
+                    self.hold.press(code == KeyCode::ArrowRight);
+                }
+                match self.strum.key(code, repeat, settings) {
+                    StrumKey::None => {}
+                    StrumKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
+                    StrumKey::Changed => self.dirty = true,
+                    StrumKey::Back => {
+                        self.back(audio);
+                        self.page = Page::Main;
+                    }
+                }
+            }
             Page::Offsets => match code {
                 KeyCode::ArrowUp | KeyCode::ArrowDown => {
                     self.off.sel = nav(self.off.sel, OFFSET_ITEMS.len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
@@ -987,6 +1009,9 @@ impl Options {
     pub fn key_up(&mut self, raw: KeyCode, menu: Option<KeyCode>, settings: &mut Settings, audio: &Audio) {
         if let Some((scripts, _)) = &mut self.mods {
             scripts.key_event(raw, false);
+        }
+        if matches!(raw, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+            self.strum.shift = false;
         }
         if matches!(menu, Some(KeyCode::ArrowLeft)) {
             self.hold.release(false);
@@ -1083,6 +1108,10 @@ impl Options {
                 "MODS" => {
                     self.mod_sel = 0;
                     self.page = Page::ModList;
+                }
+                "STRUMLINE POSITION" => {
+                    self.strum = super::strum_pos::StrumPos::new(settings);
+                    self.page = Page::StrumPos;
                 }
                 "CONTROLS" => {
                     self.page = Page::Controls;
@@ -1328,6 +1357,11 @@ impl Options {
             match self.page {
                 Page::Prefs | Page::ModPrefs => self.step_pref(settings, audio, steps, false),
                 Page::Offsets if self.off.sel == 0 && self.off.should == 0 => self.step_offset(settings, steps),
+                Page::StrumPos => {
+                    if self.strum.step(settings, steps) {
+                        self.dirty = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1360,6 +1394,7 @@ impl Options {
                 let pos = self.offsets_pos(settings, music, audio);
                 self.update_offsets(dt, pos, settings, audio);
             }
+            Page::StrumPos => self.strum.update(dt),
             Page::Main => {
                 let target = list_scroll_target(self.main_sel, self.main_items().len());
                 self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
@@ -1605,6 +1640,7 @@ impl Options {
             Page::Prefs | Page::ModPrefs => self.draw_prefs(gfx, fonts, settings),
             Page::Controls => self.draw_controls(gfx, fonts, settings),
             Page::Offsets => self.draw_offsets(gfx, fonts, skin, settings),
+            Page::StrumPos => self.strum.draw(gfx, fonts, skin, settings),
         }
         if let Some(sel) = self.prompt {
             // Prompt: a dimmed screen, the yellow box, the text and two buttons.

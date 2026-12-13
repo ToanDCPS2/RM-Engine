@@ -164,6 +164,11 @@ pub struct Actor {
     pub velocity: [f32; 2],
     /// `acceleration` (px/s²), added to `velocity` each update.
     pub acceleration: [f32; 2],
+    /// `drag` (px/s²): slows `velocity` toward 0 while there's no acceleration.
+    pub drag: [f32; 2],
+    /// `angularVelocity` (degrees/s) and `angularDrag` (degrees/s²).
+    pub angular_velocity: f32,
+    pub angular_drag: f32,
     anim_offsets: [f32; 2],
     /// Unscaled hitbox from the last `updateHitbox` (frame size at that time).
     hitbox: [f32; 2],
@@ -306,6 +311,9 @@ impl Actor {
             origin: None,
             velocity: [0.0; 2],
             acceleration: [0.0; 2],
+            drag: [0.0; 2],
+            angular_velocity: 0.0,
+            angular_drag: 0.0,
             anim_offsets: [0.0; 2],
             hitbox: [1.0, 1.0],
             dance_every: 0.0,
@@ -894,14 +902,22 @@ impl Actor {
         if !self.nested && !self.paused {
             self.time += elapsed;
         }
-        // FlxObject.updateMotion: half the velocity change before moving, half after.
-        let dv = [self.acceleration[0] * elapsed / 2.0, self.acceleration[1] * elapsed / 2.0];
-        self.velocity[0] += dv[0];
-        self.velocity[1] += dv[1];
-        self.x += self.velocity[0] * elapsed;
-        self.y += self.velocity[1] * elapsed;
-        self.velocity[0] += dv[0];
-        self.velocity[1] += dv[1];
+        // FlxObject.updateMotion: half the velocity change before moving, half
+        // after (`FlxVelocity.computeVelocity`: acceleration, else drag).
+        if self.angular_velocity != 0.0 || self.angular_drag != 0.0 {
+            let w0 = self.angular_velocity;
+            let w1 = compute_velocity(w0, 0.0, self.angular_drag, elapsed);
+            self.angle += (w0 + w1) / 2.0 * elapsed;
+            self.angular_velocity = w1;
+        }
+        let v0 = self.velocity;
+        let v1 = [
+            compute_velocity(v0[0], self.acceleration[0], self.drag[0], elapsed),
+            compute_velocity(v0[1], self.acceleration[1], self.drag[1], elapsed),
+        ];
+        self.x += (v0[0] + v1[0]) / 2.0 * elapsed;
+        self.y += (v0[1] + v1[1]) / 2.0 * elapsed;
+        self.velocity = v1;
         if self.locked && self.finished() {
             self.locked = false;
         }
@@ -992,6 +1008,16 @@ impl Actor {
         self.offset.unwrap_or([-0.5 * (hw * sx - hw), -0.5 * (hh * sy - hh)])
     }
 
+    /// `applyStageMatrix` as the game's flixel-animate (c5e3393) does it: the
+    /// atlas's stage matrix goes on after the sprite's scale and rotation, not
+    /// before. Returned as the transform to put after [`Self::matrix`].
+    fn stage_pre(&self, stage: Affine) -> Affine {
+        let [hw, hh] = self.hitbox;
+        let origin = self.origin.unwrap_or([hw / 2.0, hh / 2.0]);
+        let rs = self.transform.unwrap_or_else(|| Affine::rotate_deg(self.angle)).then(&Affine::scale(self.scale[0], self.scale[1]));
+        Affine::translate(origin[0], origin[1]).then(&rs.inverse()).then(&stage).then(&rs).then(&Affine::translate(-origin[0], -origin[1]))
+    }
+
     /// Local frame space → canvas, per Flixel's `drawComplex` with `updateHitbox`
     /// origin/offset, Bopper's animation offsets, and the camera.
     fn matrix(&self, cam: &GameCamera, pose: &Pose) -> Affine {
@@ -1007,6 +1033,19 @@ impl Actor {
             .then(&Affine::scale(sx, sy))
             .then(&Affine::translate(-origin[0], -origin[1]));
         Affine::zoom_about(cam.zoom() as f32, VIEW_W / 2.0, VIEW_H / 2.0).then(&local)
+    }
+
+    /// The current frame's trim offset (flixel's `frame.offset`: where the
+    /// trimmed image sits inside the full frame).
+    pub fn frame_offset(&self) -> [f32; 2] {
+        if let Some(i) = self.cur {
+            let d = &self.anims[i];
+            if let Seq::Sparrow { atlas, frames } = &d.seq {
+                let f = &self.sparrows[*atlas].frames[frames[self.frame_index(d)]];
+                return [-f.frame_x, -f.frame_y];
+            }
+        }
+        [0.0; 2]
     }
 
     /// Untrimmed size of the frame being shown (unscaled).
@@ -1281,7 +1320,7 @@ impl Actor {
                     if let Some(a) = self.sparrows.first() {
                         a.draw_xfy(gfx, 0, &m, self.flip_x, self.flip_y, color);
                     } else if let Some((a, b)) = self.animates.first() {
-                        let pre = if self.apply_stage_matrix { a.stage } else { Affine::translate(-b[0], -b[1]) };
+                        let pre = if self.apply_stage_matrix { self.stage_pre(a.stage) } else { Affine::translate(-b[0], -b[1]) };
                         a.draw(gfx, a.whole().tl, self.raw_frame(), &m.then(&pre), color);
                     }
                     return;
@@ -1296,7 +1335,7 @@ impl Actor {
                         let f = range.start + if indices.is_empty() { fi as u32 } else { indices[fi] };
                         // flixel-animate draws relative to the timeline bounds.
                         let pre = if self.apply_stage_matrix {
-                            atlas.stage
+                            self.stage_pre(atlas.stage)
                         } else if flip {
                             Affine([-1.0, 0.0, 0.0, 1.0, b[2], -b[1]])
                         } else {
@@ -1313,5 +1352,24 @@ impl Actor {
                 }
             }
         }
+    }
+}
+
+/// `FlxVelocity.computeVelocity` (no max): acceleration if there is any,
+/// otherwise drag toward 0.
+fn compute_velocity(v: f32, accel: f32, drag: f32, elapsed: f32) -> f32 {
+    if accel != 0.0 {
+        v + accel * elapsed
+    } else if drag != 0.0 {
+        let d = drag * elapsed;
+        if v - d > 0.0 {
+            v - d
+        } else if v + d < 0.0 {
+            v + d
+        } else {
+            0.0
+        }
+    } else {
+        v
     }
 }

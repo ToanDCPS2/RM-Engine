@@ -41,6 +41,9 @@ charts with the original judgement, scoring, menus and options.
   and its contributors: the Forever Engine HUD is based on its code.
 - **Leather Engine** by [Leather128](https://github.com/Leather128/LeatherEngine)
   and its contributors: the Leather Engine HUD is based on its code.
+- **flixel-animate** by [MaybeMaru](https://github.com/MaybeMaru/flixel-animate):
+  Adobe Animate texture atlases are drawn the way it draws them (the
+  version the game pins), including `applyStageMatrix`.
 - **GameBanana** ([gamebanana.com](https://gamebanana.com)) hosts the mods
   the launcher's mod browser lists, through its public API. Each mod belongs
   to its own authors, credited on its page.
@@ -84,7 +87,7 @@ way (see *Mods*).
 | Story mode | 100% | The story menu, and each week played through in order with its cutscenes. Difficulties are the ones every song of the week has; Home / End jump to the first / last week and the mouse wheel scrolls; props hold their first frame until the beat; a week without props keeps the last ones. Each song keeps its own score as well as the week's; the next song picks the variation with the week's difficulty and starts with the camera where the last one left it; Eggnog ends with the lights going out. Botplay and practice runs don't save a week score |
 | Dialogue, cutscenes, videos | 100% | Dialogue (with its own pause menu: Skip / Restart Dialogue), scripted in-engine cutscenes (skippable with the cutscene key) and every base-game video (H.264, HEVC and VP9, in MP4 or MKV) play. Spaghetti is cut from RM Engine |
 | Script shaders | ~70% | The game's GLSL (and mods') is translated at runtime: `FlxRuntimeShader` and script classes extending it, `AdjustColorShader`, `DropShadowShader`, `RuntimeRainShader`, `SserafimShader`, `GaussianBlurShader`, `WiggleEffectRuntime`, `OverlayBlend`, `TextureSwap`, on sprites (`sprite.shader`) and as filters on camGame, camHUD and the whole game (`camera.filters`, `FlxG.game.setFilters`). `BlurFilter` is inert |
-| Sound tray, debug display, screenshots, Discord presence | ~80% | |
+| Sound tray, debug display, screenshots | ~80% | |
 
 ## Known issues
 
@@ -110,8 +113,46 @@ way (see *Mods*).
   Psych converter; the Leather and Forever Engine HUDs; the Linux build; and
   gamepads (tested through the game's own input path, not yet with a
   physical controller).
-- Discord Rich Presence needs your own Discord application id (see below).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## Since 0.5.0 (not released yet)
+
+- **Options > Strumline Position** (first on the options list): move the
+  strum lines, and the notes that travel to them, for each HUD separately
+  (Base Game, Psych, Leather, Forever). Move the player's, the opponent's or
+  both at once, as a whole or one note at a time, with a live preview.
+  Left/Right changes an offset 1 px at a time (10 px with Shift); there are
+  resets for the selection and for the whole HUD.
+- **Fixes from issue #2:**
+  - "Restart Song" no longer plays a second of the song before restarting.
+  - Pico's bullet casings slow down and stop, as in the original, instead
+    of rolling off to the right (sprites now support `drag`,
+    `angularVelocity`, `angularDrag` and `frame.offset`).
+  - Forever Engine HUD: the rating sits where Forever puts it, lined up
+    with the combo number.
+  - Discord Rich Presence is removed.
+  - The Freeplay DJ no longer goes into his AFK and TV animations right
+    away: the easter egg waits a minute and the cartoon two, as in the
+    original.
+  - Ugh / Tankman Erect: the sniper and the guy on the stool stand where
+    they should. Animate atlases with `applyStageMatrix` now get the stage
+    matrix after their scale, as the game's flixel-animate does.
+- **Fix: Psych mods broke the base game's songs.** A converted Psych mod's
+  `scripts/` folder ran in every song, so a mod's camera or HUD script
+  (KILLSHOT's camera mover, for one) took over Bopeebo, Ugh and the rest.
+  As in Psych, those scripts now run only in the mod's own songs, unless
+  its `pack.json` set `runsGlobally` (mods converted from now on remember
+  that; earlier conversions count as not global).
+- **Open a mod from its link:** the launcher's mod browser has a
+  **GameBanana link** box under the list. Paste a mod's page link
+  (`gamebanana.com/mods/123456`, with or without `https://`, or just the
+  number) and press Enter or Open to go straight to its details. A link
+  pasted into the search box works too. Links to other kinds of GameBanana
+  pages, or to a mod for another game, say why they can't be used.
+- **Favourites:** a **Favourite** button in a mod's details keeps it in a
+  new **Favourites** tab (searchable, with a gold edge on favourite cards
+  everywhere). Favourites are saved in `gamebanana_favourites.json` in the
+  data folder (Erase saved data removes it).
 
 ## What's new in 0.5.0
 
@@ -866,7 +907,7 @@ RMEngine songs                       # list songs and story levels
 RMEngine simulate bopeebo hard       # run a chart through the real judgement logic
 RMEngine reset                       # forget the import
 RMEngine logo out.png                # write the logo to a PNG
-RMEngine logo --square icon.png      # 1024x1024 logo (transparent) for Discord's Rich Presence art
+RMEngine logo --square icon.png      # 1024x1024 logo (transparent)
 RMEngine --skip-launcher             # open the game without the launcher this time
 ```
 
@@ -904,20 +945,6 @@ Pressing `-` and `=` together toggles botplay (for the current song and the
 next ones; the `--botplay` command-line flag still starts with it on).
 `` ` `` on the main menu opens the debug menu (the chart and character editors), and 7 during a
 song opens the chart editor on that song.
-
-### Discord Rich Presence
-
-Discord shows an application's name and art, so presence needs your own
-Discord application:
-1. In the Discord Developer Portal, create an application named **RM Engine**.
-2. Under Rich Presence → Art Assets, upload `RMEngine logo --square icon.png`'s
-   output with the name `logo`.
-3. Put the application id in `settings.json` as `"discord_app_id": "<id>"` (or
-   set `RUSTED_MIC_DISCORD_APP_ID`).
-
-With Discord running, your profile then shows "Playing RM Engine" with the
-logo, the song and difficulty, and the elapsed time. Turn it off with the
-Discord RPC preference.
 
 ### The asset pack
 
@@ -1205,7 +1232,7 @@ The PC ran in two states on 2026-12-06, and the morning pass ran in the slower o
 - Each logger adds a little work per frame. The original runs one interpreted script callback per frame (a few µs), and
   RM Engine does one mutex-guarded `Vec` push. At 3000–4000 FPS the callback may cost the original a few percent, so
   the menu gaps could be slightly smaller than shown.
-- The original connects to Discord Rich Presence (on by default). RM Engine has no Discord app id here, so it doesn't.
+- The original connects to Discord Rich Presence (on by default). RM Engine has no Discord Rich Presence.
 - The original's start-up includes its preloader caching assets. RM Engine opens `assets.pak` and loads per scene.
 
 ## Legal
