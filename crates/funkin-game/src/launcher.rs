@@ -101,6 +101,10 @@ enum Hit {
     ModDown(usize),
     ModRow(usize),
     ModConvert(usize),
+    /// A mod's "Delete" button, and its dialog's answers.
+    ModDelete(usize),
+    DeleteYes,
+    DeleteNo,
     ConvertAll,
     PrefRow(usize),
     PrefLess(usize),
@@ -199,6 +203,8 @@ pub struct Launcher {
     described: Option<usize>,
     /// "Erase saved data" is asking to confirm.
     confirm_erase: bool,
+    /// Deleting this mod is asking to confirm.
+    confirm_delete: Option<usize>,
     /// A note in the footer, and when it was shown.
     notice: Option<(String, f32)>,
     /// Mods being converted into RM Engine mods, one after another.
@@ -248,6 +254,7 @@ impl Launcher {
             set_scroll: 0.0,
             described: None,
             confirm_erase: false,
+            confirm_delete: None,
             ctrl: false,
             notice: None,
             convert: None,
@@ -268,6 +275,21 @@ impl Launcher {
         self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
         let text = if failed.is_empty() { "Saved data erased".to_owned() } else { format!("Couldn't erase {}", failed.join(", ")) };
         self.notice = Some((text, self.time));
+    }
+
+    /// Delete mod `i` (its folder, for good).
+    fn delete_mod(&mut self, i: usize) {
+        let Some(m) = self.mods.get(i) else { return };
+        let (folder, title) = (m.folder.clone(), m.title.clone());
+        match mods::uninstall(&mods::mods_dir(), &folder) {
+            Ok(()) => {
+                self.mods.remove(i);
+                self.on.remove(i);
+                self.icons.remove(i);
+                self.notice = Some((format!("Deleted \"{title}\""), self.time));
+            }
+            Err(e) => self.notice = Some((format!("Couldn't delete \"{title}\": {e}"), self.time)),
+        }
     }
 
     /// How many mods can load (RM Engine ones, listed first).
@@ -336,6 +358,16 @@ impl Launcher {
         [MODS_X + 14.0, self.mod_row_y(i) + (MOD_ROW - 26.0) / 2.0, 26.0, 26.0]
     }
 
+    /// A mod's "Delete" button, left of its other buttons.
+    fn delete_rect(&self, i: usize) -> [f32; 4] {
+        let right = match self.mods[i].kind {
+            ModKind::Rm => 92.0,
+            k if k.convertible() => 120.0,
+            _ => 14.0,
+        };
+        [MODS_X + MODS_W - right - 66.0, self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0, 62.0, 30.0]
+    }
+
     /// A V-Slice or Psych mod's "Convert" button.
     fn convert_rect(&self, i: usize) -> [f32; 4] {
         [MODS_X + MODS_W - 112.0, self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0, 98.0, 30.0]
@@ -388,6 +420,16 @@ impl Launcher {
 
     fn hit(&self) -> Option<Hit> {
         let m = self.mouse;
+        if self.confirm_delete.is_some() {
+            let (_, yes, no) = Self::erase_dialog();
+            return if inside(yes, m) {
+                Some(Hit::DeleteYes)
+            } else if inside(no, m) {
+                Some(Hit::DeleteNo)
+            } else {
+                None
+            };
+        }
         if self.confirm_erase {
             let (_, yes, no) = Self::erase_dialog();
             return if inside(yes, m) {
@@ -422,6 +464,9 @@ impl Launcher {
                 let y = self.mod_row_y(i);
                 if m.1 < y || m.1 >= y + MOD_ROW {
                     continue;
+                }
+                if inside(self.delete_rect(i), m) && self.convert.is_none() {
+                    return Some(Hit::ModDelete(i));
                 }
                 if self.mods[i].kind.convertible() {
                     if inside(self.convert_rect(i), m) && self.convert.is_none() {
@@ -555,6 +600,14 @@ impl Launcher {
             Hit::Browser(b) => self.browser.click(b),
             Hit::ModToggle(i) | Hit::ModRow(i) => self.toggle_mod(i),
             Hit::ModConvert(i) => self.start_convert(vec![i]),
+            Hit::ModDelete(_) if self.installing() => self.notice = Some(("Wait for the install to finish".into(), self.time)),
+            Hit::ModDelete(i) => self.confirm_delete = Some(i),
+            Hit::DeleteNo => self.confirm_delete = None,
+            Hit::DeleteYes => {
+                if let Some(i) = self.confirm_delete.take() {
+                    self.delete_mod(i);
+                }
+            }
             Hit::ConvertAll => {
                 let all: Vec<usize> = (0..self.mods.len()).filter(|&i| self.mods[i].kind.convertible() && !self.converted(i)).collect();
                 if all.is_empty() {
@@ -608,10 +661,11 @@ impl Launcher {
 
     /// A key press: `text` is what it types, `repeat` a held key.
     pub fn key(&mut self, code: KeyCode, text: Option<&str>, repeat: bool) -> LauncherAction {
-        // The dialog only closes from the keyboard; erasing takes a click.
-        if self.confirm_erase {
+        // The dialogs only close from the keyboard; erasing or deleting takes a click.
+        if self.confirm_erase || self.confirm_delete.is_some() {
             if code == KeyCode::Escape {
                 self.confirm_erase = false;
+                self.confirm_delete = None;
             }
             return LauncherAction::None;
         }
@@ -835,6 +889,9 @@ impl Launcher {
         if self.confirm_erase {
             self.draw_erase_dialog(gfx, hot);
         }
+        if let Some(i) = self.confirm_delete {
+            self.draw_delete_dialog(gfx, hot, i);
+        }
         // Fade in.
         let a = 1.0 - (self.time / 0.3).min(1.0);
         if a > 0.0 {
@@ -864,6 +921,28 @@ impl Launcher {
         outline(gfx, yes, 2.0, [0.0, 0.0, 0.0, 0.55]);
         self.label(gfx, true, "Erase everything", yes, 18.0, [1.0, 0.95, 0.93, 1.0]);
         self.button(gfx, no, "Cancel", 18.0, hot == Some(Hit::EraseNo), false);
+    }
+
+    fn draw_delete_dialog(&self, gfx: &mut Gfx, hot: Option<Hit>, i: usize) {
+        let Some(m) = self.mods.get(i) else { return };
+        gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 0.6]);
+        let (r, yes, no) = Self::erase_dialog();
+        gfx.rect(r[0], r[1], r[2], r[3], [0.09, 0.08, 0.08, 1.0]);
+        outline(gfx, r, 2.0, DANGER);
+        let (x, y) = (r[0] + 28.0, r[1] + 22.0);
+        let title = self.fit(gfx, true, &format!("Delete \"{}\"?", m.title), 28.0, r[2] - 56.0);
+        self.text(gfx, true, &title, x, y, 28.0, STEEL);
+        let folder = self.fit(gfx, false, &format!("mods/{}", m.folder), 18.0, r[2] - 56.0);
+        let lines = ["Its folder is deleted for good. This can't be undone:", folder.as_str(), "", "Your scores and settings are kept."];
+        for (k, l) in lines.iter().enumerate() {
+            let c = if k == 3 { DIM } else { [0.80, 0.78, 0.76, 1.0] };
+            self.text(gfx, false, l, x, y + 52.0 + k as f32 * 26.0, 18.0, c);
+        }
+        let fill = if hot == Some(Hit::DeleteYes) { DANGER_HI } else { DANGER };
+        gfx.rect(yes[0], yes[1], yes[2], yes[3], fill);
+        outline(gfx, yes, 2.0, [0.0, 0.0, 0.0, 0.55]);
+        self.label(gfx, true, "Delete the mod", yes, 18.0, [1.0, 0.95, 0.93, 1.0]);
+        self.button(gfx, no, "Cancel", 18.0, hot == Some(Hit::DeleteNo), false);
     }
 
     fn draw_mods(&self, gfx: &mut Gfx, hot: Option<Hit>) {
@@ -911,7 +990,7 @@ impl Launcher {
                     }
                 }
                 let tx = ix + isz + 14.0;
-                let room = if vslice { MODS_X + MODS_W - 96.0 - tx } else if m.kind.convertible() { MODS_X + MODS_W - 124.0 - tx } else { MODS_X + MODS_W - 16.0 - tx };
+                let room = self.delete_rect(i)[0] - 10.0 - tx;
                 let title = self.fit(gfx, true, &m.title, 19.0, room);
                 let tc = if vslice && self.on[i] { STEEL } else { DIM };
                 self.text(gfx, true, &title, tx, y + 7.0, 19.0, tc);
@@ -942,6 +1021,9 @@ impl Launcher {
                     self.button(gfx, down, "▼", 13.0, hot == Some(Hit::ModDown(i)) && i + 1 < n, false);
                 } else if m.kind.convertible() && self.convert.is_none() {
                     self.button(gfx, self.convert_rect(i), "Convert", 15.0, hot == Some(Hit::ModConvert(i)), true);
+                }
+                if self.convert.is_none() {
+                    self.button(gfx, self.delete_rect(i), "Delete", 14.0, hot == Some(Hit::ModDelete(i)), false);
                 }
                 gfx.rect(MODS_X + 12.0, y + MOD_ROW - 1.0, MODS_W - 24.0, 1.0, [1.0, 1.0, 1.0, 0.05]);
             }

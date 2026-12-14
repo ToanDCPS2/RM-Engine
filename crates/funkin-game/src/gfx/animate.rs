@@ -502,10 +502,13 @@ impl AnimateAtlas {
         out
     }
 
-    /// A symbol's own timeline (`addBySymbol`).
+    /// A symbol's own timeline (`addBySymbol`). The atlas' own symbol name
+    /// (`ANIMATION.SYMBOL_name`) is its main timeline.
     pub fn symbol(&self, name: &str) -> Option<AnimRange> {
-        let i = *self.symbol_idx.get(name)?;
-        Some(AnimRange { tl: TimelineRef::Symbol(i), start: 0, len: self.symbols[i].len.max(1) })
+        match self.symbol_idx.get(name) {
+            Some(&i) => Some(AnimRange { tl: TimelineRef::Symbol(i), start: 0, len: self.symbols[i].len.max(1) }),
+            None => (!self.main_name.is_empty() && self.main_name == name).then(|| self.whole()),
+        }
     }
 
     /// A frame label on the main timeline (`addByFrameLabel`).

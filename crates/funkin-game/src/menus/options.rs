@@ -520,6 +520,9 @@ pub struct Options {
     /// Settings changed: the app saves and applies them.
     pub dirty: bool,
     exiting: bool,
+    /// First boot: straight into the offset calibration, which can't be
+    /// left until it's done; then back to the main menu.
+    first_time: bool,
 }
 
 /// Where a centred list (`OptionsMenu`'s 100 px rows) scrolls to keep row
@@ -637,6 +640,7 @@ impl Options {
             off: Offsets::default(),
             strum: super::strum_pos::StrumPos::new(settings),
             to_offsets_at: None,
+            first_time: false,
             drums: None,
             checkbox,
             latency_arrow: assets.texture(gfx, "shared:latencyArrow").ok(),
@@ -810,12 +814,18 @@ impl Options {
         if self.rebinding.is_some() || self.popup || (self.page == Page::Controls && self.mod_grid_busy()) {
             return MenuAction::None;
         }
+        // First boot: only the calibration takes keys; once it's done the menu closes by itself.
+        if self.first_time && (self.page != Page::Offsets || self.off.should != 1) {
+            return MenuAction::None;
+        }
         if self.page == Page::Offsets && self.off.should == 1 {
             if repeat {
                 return MenuAction::None;
             }
             if menu == Some(KeyCode::Escape) {
-                self.exit_calibration(true, settings, audio);
+                if !self.first_time {
+                    self.exit_calibration(true, settings, audio);
+                }
                 return MenuAction::None;
             }
             let pos = self.offsets_pos(settings, music, audio);
@@ -991,7 +1001,7 @@ impl Options {
                     self.step_offset(settings, if right { 1 } else { -1 });
                 }
                 KeyCode::Enter if !repeat && self.off.sel > 0 => self.accept(audio, self.off.sel, Pending::Offset(self.off.sel)),
-                KeyCode::Escape if !repeat && self.off.should == 0 => {
+                KeyCode::Escape if !repeat && self.off.should == 0 && !self.first_time => {
                     self.back(audio);
                     self.leave_offsets(audio, music, assets);
                 }
@@ -1186,10 +1196,22 @@ impl Options {
         }
     }
 
+    /// First boot: go to the offsets page and calibrate (see `first_time`).
+    pub fn begin_first_time(&mut self, music: &mut Music) {
+        self.first_time = true;
+        let v = music.volume();
+        music.fade(v, 0.0, 0.5);
+        self.to_offsets_at = Some(self.time + 0.5);
+    }
+
     fn start_calibration(&mut self, settings: &mut Settings, audio: &Audio, music: &Music) {
         let o = &mut self.off;
         o.notes.clear();
-        o.jump_text = "Press any key to the beat!".into();
+        o.jump_text = if self.first_time {
+            "Welcome! First, set up your timing:\npress any key to the beat!".into()
+        } else {
+            "Press any key to the beat!".into()
+        };
         o.count_text = "Current Offset: 0ms".into();
         o.calibrating = true;
         o.differences.clear();
@@ -1264,6 +1286,10 @@ impl Options {
         if n >= 30 {
             o.jump_text = "Calibration complete!".into();
             settings.global_offset = o.temp_offset;
+            if self.first_time {
+                settings.offset_calibrated = true;
+                settings.save();
+            }
             self.exit_calibration(false, settings, audio);
             return;
         }
@@ -1342,7 +1368,19 @@ impl Options {
             if self.time >= t {
                 self.to_offsets_at = None;
                 self.enter_offsets(audio, music, assets);
+                if self.first_time {
+                    self.off.sel = 2;
+                    self.start_calibration(settings, audio, music);
+                }
             }
+        }
+        // First boot: calibrated, and its closing animation done: on to the main menu.
+        if self.first_time && settings.offset_calibrated && self.page == Page::Offsets && self.off.should == 0 && !self.exiting {
+            self.first_time = false;
+            self.leave_offsets(audio, music, assets);
+            self.exiting = true;
+            self.dirty = true;
+            return MenuAction::CloseOptions;
         }
         let mut action = MenuAction::None;
         if let Some((start, _, p)) = self.flicker {

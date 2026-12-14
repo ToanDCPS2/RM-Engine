@@ -952,6 +952,7 @@ impl App {
                 "later" => Some(KeyCode::BracketRight),
                 "tab" => Some(KeyCode::Tab),
                 "convert" => Some(KeyCode::KeyC),
+                "delete" => Some(KeyCode::Delete),
                 "yes" => Some(KeyCode::KeyY),
                 "no" => Some(KeyCode::KeyN),
                 _ => None,
@@ -1275,6 +1276,19 @@ impl App {
                 if !matches!(self.fade, Some(Fade::Out { .. })) {
                     self.fade = Some(Fade::Out { start: self.clock, then: MenuAction::MainMenuNow });
                 }
+            }
+            MenuAction::MainMenuNow if !self.settings.offset_calibrated => {
+                // First boot: the offset calibration first (over the main menu).
+                self.open_main_menu();
+                let Some(l) = self.loaded.as_mut() else { return };
+                match Options::new(&mut l.gfx, &self.assets, &self.settings, &self.audio, self.pads.connected()) {
+                    Ok(mut o) => {
+                        o.begin_first_time(&mut self.music);
+                        self.options = Some(o);
+                    }
+                    Err(e) => log::error!("options: {e}"),
+                }
+                self.fade = Some(Fade::In { start: self.clock });
             }
             MenuAction::ToMainMenu | MenuAction::MainMenuNow => {
                 self.open_main_menu();

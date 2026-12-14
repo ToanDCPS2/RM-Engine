@@ -4,7 +4,7 @@ members = ["crates/funkin-core", "crates/funkin-assets", "crates/funkin-script",
     "crates/hx2tape", "crates/lua2tape", "crates/funkin-game", "crates/de265-sys"]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.5.4-b"
 edition = "2021"
 license = "Apache-2.0"
 publish = false

@@ -350,10 +350,10 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
                 notes.push(format!("{name} was converted from Psych Engine: conversion-report.txt in the mod lists what was translated and what was left out."));
                 o.dir
             }
-            // Kept as it is: the mods menu offers to convert it.
             (ModKind::Codename, _) => {
-                notes.push(format!("{name} is a Codename Engine mod: convert it in the mods menu (C) to play it."));
-                staged.clone()
+                let o = crate::codename::convert_mod(&staged, assets_root, &st.convert).map_err(|e| format!("converting {name}: {e}"))?;
+                notes.push(format!("{name} was converted from Codename Engine: conversion-report.txt in the mod lists what was translated and what was left out."));
+                o.dir
             }
             (ModKind::Unknown, Engine::VSlice | Engine::Codename) => return Err(format!("{name} isn't a mod RM Engine can read")),
         };

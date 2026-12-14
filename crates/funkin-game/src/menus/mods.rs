@@ -350,6 +350,8 @@ struct Job {
 enum Prompt {
     /// Delete the Psych original? (`yes` is the highlighted answer.)
     Delete { outcome: Outcome, src: PathBuf, title: String, yes: bool },
+    /// Delete (uninstall) a mod from the list?
+    Uninstall { folder: String, title: String, yes: bool },
     Message(String),
 }
 
@@ -476,7 +478,7 @@ impl ModMenu {
         let (w, h) = (300.0, 44.0);
         let y = VIEW_H / 2.0 + 70.0;
         match &self.prompt {
-            Some(Prompt::Delete { .. }) => vec![[VIEW_W / 2.0 - w - 12.0, y, w, h], [VIEW_W / 2.0 + 12.0, y, w, h]],
+            Some(Prompt::Delete { .. } | Prompt::Uninstall { .. }) => vec![[VIEW_W / 2.0 - w - 12.0, y, w, h], [VIEW_W / 2.0 + 12.0, y, w, h]],
             Some(Prompt::Message(_)) => vec![[VIEW_W / 2.0 - 100.0, y, 200.0, h]],
             None => vec![],
         }
@@ -495,24 +497,52 @@ impl ModMenu {
                 self.reload_to = outcome.dir.file_name().map(|f| f.to_string_lossy().into_owned());
                 self.play(audio, &self.confirm_sfx.clone(), 0.7);
             }
+            Some(Prompt::Uninstall { folder, title, .. }) => {
+                if yes {
+                    self.uninstall(&folder, &title);
+                    self.play(audio, &self.confirm_sfx.clone(), 0.7);
+                } else {
+                    self.play(audio, &self.cancel_sfx.clone(), 0.6);
+                }
+            }
             Some(Prompt::Message(_)) => self.play(audio, &self.confirm_sfx.clone(), 0.7),
             None => {}
         }
     }
 
+    /// Ask to delete mod `i` (its folder, for good).
+    fn ask_uninstall(&mut self, i: usize, audio: &Audio) {
+        let Some(m) = self.mods.get(i) else { return };
+        self.prompt = Some(Prompt::Uninstall { folder: m.folder.clone(), title: m.title.clone(), yes: false });
+        self.play(audio, &self.scroll_sfx.clone(), 0.5);
+    }
+
+    /// Delete a mod's folder and forget it in the mod list.
+    fn uninstall(&mut self, folder: &str, title: &str) {
+        if let Err(e) = uninstall(&self.dir, folder) {
+            self.prompt = Some(Prompt::Message(format!("Couldn't delete \"{title}\": {e}")));
+            return;
+        }
+        self.disabled.remove(folder);
+        // Rescan, keeping a neighbour selected; a loaded mod gone restarts on leaving.
+        let i = self.mods.iter().position(|m| m.folder == folder).unwrap_or(0);
+        let next = self.mods.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| self.mods.get(j))).map(|m| m.folder.clone());
+        self.reload_to = Some(next.unwrap_or_default());
+    }
+
     fn prompt_key(&mut self, code: KeyCode, menu: Option<KeyCode>, audio: &Audio) {
-        let is_delete = matches!(self.prompt, Some(Prompt::Delete { .. }));
+        let is_delete = matches!(self.prompt, Some(Prompt::Delete { .. } | Prompt::Uninstall { .. }));
         match (code, menu) {
             (KeyCode::KeyY, _) if is_delete => self.answer(true, audio),
             (KeyCode::KeyN, _) | (_, Some(KeyCode::Escape)) => self.answer(false, audio),
             (_, Some(KeyCode::ArrowLeft | KeyCode::ArrowRight)) => {
-                if let Some(Prompt::Delete { yes, .. }) = &mut self.prompt {
+                if let Some(Prompt::Delete { yes, .. } | Prompt::Uninstall { yes, .. }) = &mut self.prompt {
                     *yes = !*yes;
                     self.play(audio, &self.scroll_sfx.clone(), 0.4);
                 }
             }
             (_, Some(KeyCode::Enter)) | (KeyCode::Space, _) => {
-                let yes = matches!(self.prompt, Some(Prompt::Delete { yes: true, .. }));
+                let yes = matches!(self.prompt, Some(Prompt::Delete { yes: true, .. } | Prompt::Uninstall { yes: true, .. }));
                 self.answer(yes, audio);
             }
             _ => {}
@@ -580,6 +610,12 @@ impl ModMenu {
     fn switch_rect(&self) -> [f32; 4] {
         let y = TOP - 10.0;
         [PANEL_X + 26.0, y + 20.0 + 112.0 + 16.0, VIEW_W - PAD - PANEL_X - 46.0, 34.0]
+    }
+
+    /// The details panel's "Delete mod" button, at its bottom.
+    fn delete_rect(&self) -> [f32; 4] {
+        let bottom = VIEW_H - BOTTOM - 6.0;
+        [PANEL_X + 26.0, bottom - 16.0 - 34.0, VIEW_W - PAD - PANEL_X - 46.0, 34.0]
     }
 
     fn grid_right(&self) -> f32 {
@@ -653,6 +689,10 @@ impl ModMenu {
             self.start_convert(self.selected, audio);
             return MenuAction::None;
         }
+        if code == KeyCode::Delete && n > 0 {
+            self.ask_uninstall(self.selected, audio);
+            return MenuAction::None;
+        }
         if code == KeyCode::Space && n > 0 {
             self.toggle(self.selected, audio);
             return MenuAction::None;
@@ -713,6 +753,11 @@ impl ModMenu {
             }
         }
         if let Some(i) = self.open {
+            let [rx, ry, rw, rh] = self.delete_rect();
+            if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                self.ask_uninstall(i, audio);
+                return;
+            }
             let [rx, ry, rw, rh] = self.switch_rect();
             if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
                 if self.mods[i].kind.convertible() {
@@ -907,10 +952,10 @@ impl ModMenu {
 
         let psych = self.mods.get(self.selected).is_some_and(|m| m.kind.convertible());
         let hint = match (self.open.is_some(), psych) {
-            (true, true) => "Arrows / click: pick    C: convert to RM Engine    Esc: hide details    Tab: back",
-            (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    L: launcher    Esc: hide details    Tab: back",
-            (false, true) => "Arrows: move    Enter / click: details    C: convert to RM Engine    Esc / Tab: back",
-            (false, false) => "Arrows: move    Enter / click: details    Space: on/off    [ ]: load order    L: launcher    Esc / Tab: back",
+            (true, true) => "Arrows / click: pick    C: convert to RM Engine    Del: delete    Esc: hide details    Tab: back",
+            (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    Del: delete    L: launcher    Esc: hide details    Tab: back",
+            (false, true) => "Arrows: move    Enter / click: details    C: convert to RM Engine    Del: delete    Esc / Tab: back",
+            (false, false) => "Arrows: move    Enter: details    Space: on/off    [ ]: load order    Del: delete    L: launcher    Esc / Tab: back",
         };
         let w = font.width(gfx, hint, 18.0);
         font.draw(gfx, hint, (VIEW_W - w) / 2.0, VIEW_H - 36.0, 18.0, [0.6, 0.6, 0.68, a]);
@@ -968,6 +1013,26 @@ impl ModMenu {
                 for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
                     let on = (k == 0) == *yes;
                     let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep both  (N)" };
+                    let fill = match (k, on) {
+                        (0, true) => [0.62, 0.2, 0.24, a],
+                        (_, true) => [0.3, 0.24, 0.5, a],
+                        _ => [0.18, 0.17, 0.24, a],
+                    };
+                    gfx.rect(bx, by, bw, bh, fill);
+                    if on {
+                        frame(gfx, bx - 3.0, by - 3.0, bw + 6.0, bh + 6.0, 2.0, white);
+                    }
+                    let w = font.width(gfx, label, 19.0);
+                    font.draw(gfx, label, bx + (bw - w) / 2.0, by + (bh - font.line_height(19.0)) / 2.0, 19.0, white);
+                }
+            }
+            Some(Prompt::Uninstall { title, yes, folder }) => {
+                centred(gfx, &format!("Delete \"{title}\"?"), py + 30.0, 28.0, white);
+                centred(gfx, &format!("Its folder, mods/{folder}, is removed for good."), py + 80.0, 20.0, [1.0, 0.82, 0.35, a]);
+                centred(gfx, "This can't be undone.", py + 106.0, 20.0, [1.0, 0.82, 0.35, a]);
+                for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
+                    let on = (k == 0) == *yes;
+                    let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep it  (N)" };
                     let fill = match (k, on) {
                         (0, true) => [0.62, 0.2, 0.24, a],
                         (_, true) => [0.3, 0.24, 0.5, a],
@@ -1072,8 +1137,11 @@ impl ModMenu {
         }
         cy += 10.0;
 
-        // Description, then contributors in what room is left.
-        let bottom = y + h - 16.0;
+        // The delete button, then the description and contributors in what room is left.
+        let [bx, by, bw, bh] = self.delete_rect();
+        gfx.rect(bx, by, bw, bh, [0.42, 0.14, 0.17, a]);
+        font.draw(gfx, "Delete this mod  (Del)", bx + 12.0, by + (bh - font.line_height(18.0)) / 2.0, 18.0, white);
+        let bottom = by - 12.0;
         let desc = if m.description.trim().is_empty() { "No description." } else { m.description.trim() };
         let lines = wrap(gfx, font, desc, 18.0, inner);
         let room_for_desc = if m.contributors.is_empty() { usize::MAX } else { 7 };
@@ -1247,4 +1315,33 @@ mod tests {
         sort_for_menu(&mut mods, &["C".into()]);
         assert_eq!(mods.iter().map(|m| m.folder.as_str()).collect::<Vec<_>>(), ["c", "a", "b", "psych"]);
     }
+}
+
+/// Delete a mod's folder. Only a folder directly inside the mods folder, and
+/// never through a link (a linked mod's own files are left alone; the link goes).
+pub fn remove_mod(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path)).map_err(|e| e.to_string());
+    }
+    if !meta.is_dir() {
+        return Err("it isn't a folder".into());
+    }
+    std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+}
+
+/// Delete the mod `folder` in `dir` and drop it from the saved mod list.
+pub fn uninstall(dir: &Path, folder: &str) -> Result<(), String> {
+    if folder.is_empty() || folder.contains(['/', '\\']) || folder == "." || folder == ".." {
+        return Err("bad folder name".into());
+    }
+    let path = dir.join(folder);
+    remove_mod(&path)?;
+    log::info!("deleted the mod {}", path.display());
+    let mut l = read_mod_list();
+    let f = folder.to_lowercase();
+    l.disabled.retain(|d| d.to_lowercase() != f);
+    l.order.retain(|o| o.to_lowercase() != f);
+    write_mod_list(&l);
+    Ok(())
 }

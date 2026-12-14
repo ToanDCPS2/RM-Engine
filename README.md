@@ -23,7 +23,7 @@ charts with the original judgement, scoring, menus and options.
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.5.4, an experimental pre-release. See *What's new in 0.5.4* below.
+- **Version:** 0.5.4b, an experimental pre-release. See *What's new in 0.5.4b* below.
 - **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
@@ -118,6 +118,23 @@ way (see *Mods*).
   gamepads (tested through the game's own input path, not yet with a
   physical controller).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## What's new in 0.5.4b
+
+Additions and fixes on top of 0.5.4.
+
+- **Delete mods:** the in-game mods menu (**Del**, or the "Delete this mod"
+  button in a mod's details) and the launcher (a **Delete** button on each
+  mod's row) delete a mod's folder, after asking. It's removed for good
+  and dropped from the mod list; scores and settings are kept.
+- **First boot:** a new player (no saved settings) goes through the offset
+  calibration after the title screen, before the main menu. It can't be
+  skipped; when it's done the main menu opens. Existing saves aren't asked.
+- **Codename mods from the mod browser** are converted as they install
+  (like Psych mods), and the downloaded original is removed.
+- **Fix:** a texture atlas animation that names the atlas' own symbol
+  (Barnacle Funkin's girlfriend, `gf idle`) plays its main timeline; she
+  stood still and a little out of place.
 
 ## What's new in 0.5.4
 
@@ -823,8 +840,8 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RMEngine-0.5.4-windows-x64.zip` (`RMEngine.exe`).
-   - Linux: `RMEngine-0.5.4-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
+   - Windows: `RMEngine-0.5.4b-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.5.4b-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).
@@ -849,9 +866,10 @@ in the `mods` folder next to the executable, so it looks like
 one level too deep (`mods/<Mod Name>/<Mod Name>/...`).
 
 - Mods are on when first found. The **launcher** lists them before the game
-  starts: switch them on or off and set their load order there. In the game,
-  the mods menu (**Tab on the main menu**) shows each mod's details, turns it
-  on or off (**Space**) and sets its **load order** (**`[`** / **`]`**). When
+  starts: switch them on or off, set their load order or delete them there.
+  In the game, the mods menu (**Tab on the main menu**) shows each mod's
+  details, turns it on or off (**Space**), sets its **load order**
+  (**`[`** / **`]`**) and deletes it (**Del**, after asking). When
   two mods change the same file, the later one in the order wins. Polymod's
   JSON patch files (`_merge`) are applied.
 - Leaving the mods menu after changing the mod set or order **restarts the

@@ -116,6 +116,14 @@ pub struct Settings {
     pub gamepad_controls: Option<BTreeMap<String, Vec<String>>>,
     /// New: open the launcher (mods and settings) before the game.
     pub show_launcher: bool,
+    /// New: the first-boot offset calibration is done. A brand-new player
+    /// (no settings file) starts without it; saves from before it count as done.
+    #[serde(default = "yes")]
+    pub offset_calibrated: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -157,6 +165,7 @@ impl Default for Settings {
             controls: Controls::default(),
             gamepad_controls: None,
             show_launcher: true,
+            offset_calibrated: false,
         }
     }
 }
