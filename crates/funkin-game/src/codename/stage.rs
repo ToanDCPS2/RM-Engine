@@ -170,11 +170,29 @@ pub fn to_psych(
                 if beat {
                     o["_danceEvery"] = json!(n.num("beatInterval").or_else(|| n.num("interval")).unwrap_or(2.0));
                 }
+                if let Some(b) = n.attr("blend") {
+                    if let Some(b) = blend_name(b) {
+                        o["blend"] = json!(b);
+                    }
+                }
+                let skew = [n.num("skewx").unwrap_or(0.0), n.num("skewy").unwrap_or(0.0)];
+                if skew != [0.0, 0.0] {
+                    o["skew"] = json!(skew);
+                }
+                if let Some(z) = n.num("zoomfactor").filter(|z| *z != 1.0) {
+                    o["zoomFactor"] = json!(z);
+                }
+                if n.flag("flipY") == Some(true) {
+                    o["flipY"] = json!(true);
+                }
                 if !apply_properties(&mut o, n, id, notes) {
                     continue;
                 }
-                for a in ["zoomfactor", "blend", "skewx", "skewy", "flipY", "anglefactor"] {
-                    if n.has(a) && !(a == "zoomfactor" && n.num(a) == Some(1.0)) {
+                for a in ["blend", "anglefactor"] {
+                    if a == "blend" && o.get("blend").is_some() {
+                        continue;
+                    }
+                    if n.has(a) {
                         unsupported.entry(a).or_default().push(name.to_owned());
                     }
                 }
@@ -235,6 +253,19 @@ pub fn to_psych(
 
 /// `<property name=... type=... value=.../>` children. Returns false for a
 /// sprite made invisible.
+/// An OpenFL `BlendMode` (its name, or its index as Codename's XML gives it)
+/// the engine draws.
+fn blend_name(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "add" => Some("add"),
+        "9" | "multiply" => Some("multiply"),
+        "12" | "screen" => Some("screen"),
+        "14" | "subtract" => Some("subtract"),
+        "10" | "normal" => Some("normal"),
+        _ => None,
+    }
+}
+
 fn apply_properties(o: &mut Value, n: &Element, id: &str, notes: &mut Vec<String>) -> bool {
     let name = n.attr("name").unwrap_or("?").to_owned();
     for p in n.elements("property") {
@@ -251,8 +282,16 @@ fn apply_properties(o: &mut Value, n: &Element, id: &str, notes: &mut Vec<String
             ("scrollFactor.x", Some(f)) => o["scroll"][0] = json!(f),
             ("scrollFactor.y", Some(f)) => o["scroll"][1] = json!(f),
             ("flipX", _) => o["flipX"] = json!(b),
+            ("flipY", _) => o["flipY"] = json!(b),
+            ("skew.x", Some(f)) => o["skew"] = json!([f, o["skew"][1].as_f64().unwrap_or(0.0)]),
+            ("skew.y", Some(f)) => o["skew"] = json!([o["skew"][0].as_f64().unwrap_or(0.0), f]),
+            ("zoomFactor", Some(f)) => o["zoomFactor"] = json!(f),
             ("antialiasing", _) => o["antialiasing"] = json!(b),
             ("color", _) => o["color"] = json!(v),
+            ("blend", _) => match blend_name(v) {
+                Some(b) => o["blend"] = json!(b),
+                None => notes.push(format!("{id}: {name}'s blend {v} isn't converted")),
+            },
             ("visible", _) if !b => return false,
             ("visible", _) => {}
             _ => notes.push(format!("{id}: {name}'s property {key} isn't converted")),
@@ -362,6 +401,7 @@ mod tests {
         assert_eq!(objs[5]["scale"], json!([20.0, 40.0]));
         assert_eq!(objs[5]["x"], json!(-5.0));
         assert_eq!(extra.scroll[2], Some([0.9, 0.9]));
-        assert!(notes.iter().any(|n| n == "limo: zoomfactor isn't converted (sky)"), "{notes:?}");
+        assert_eq!(objs[0]["zoomFactor"], json!(0.0));
+        assert!(!notes.iter().any(|n| n.contains("zoomfactor")), "{notes:?}");
     }
 }

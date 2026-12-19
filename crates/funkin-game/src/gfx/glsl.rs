@@ -96,6 +96,14 @@ pub const BUILTIN_CAMERA: u32 = 16;
 pub const BUILTIN_FRAME: u32 = 32;
 pub const BUILTIN_SIZE: u32 = 48;
 
+/// Codename's camera helpers. Its cameras draw into a texture sized to their
+/// view (`_camSize` is the whole texture), so the mapping is the identity.
+const CNE_FUNCS: &str = r#"
+vec2 getCamPos(vec2 pos) { return pos; }
+vec2 camToOg(vec2 pos) { return pos; }
+vec4 textureCam(int tex, vec2 pos) { return flixel_texture2D(tex, pos); }
+"#;
+
 /// `RuntimePostEffectShader`'s fragment header (its functions; the uniforms
 /// are in the built-in block).
 const POST_FUNCS: &str = r#"
@@ -220,8 +228,44 @@ fn strip_inlined_header(s: &str) -> String {
     s
 }
 
+/// Global variables initialised from something only known while drawing
+/// (`vec2 fragCoord = openfl_TextureCoordv * openfl_TextureSize;`): OpenFL's
+/// GLSL allows it; here the declaration stays and the value is set first
+/// thing in `main`.
+fn move_global_inits(s: &str) -> String {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*((?:(?:highp|mediump|lowp)\s+)?(?:float|int|bool|[iu]?vec[234]|mat[234])\s+)(\w+)\s*=\s*([^;]+);").unwrap());
+    let mut depth = 0i32;
+    let (mut out, mut inits) = (String::with_capacity(s.len()), Vec::new());
+    for line in s.split_inclusive('\n') {
+        let at_top = depth == 0;
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if at_top && !line.trim_start().starts_with('#') {
+            if let Some(c) = RE.captures(line) {
+                // A constant expression (numbers only) can stay where it is.
+                if c[3].chars().any(|ch| ch.is_ascii_alphabetic() && ch != 'e' && ch != 'f') {
+                    out.push_str(&format!("{}{};\n", &c[1], &c[2]));
+                    inits.push(format!("{} = {};", &c[2], c[3].trim()));
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    if inits.is_empty() {
+        return out;
+    }
+    static MAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"void\s+main\s*\(\s*(?:void)?\s*\)\s*\{").unwrap());
+    match MAIN.find(&out) {
+        Some(m) => {
+            let at = m.end();
+            format!("{}\n    {}\n{}", &out[..at], inits.join("\n    "), &out[at..])
+        }
+        None => out,
+    }
+}
+
 pub fn translate(src: &str, post: bool) -> Translated {
-    let mut s = strip_comments(&src.replace("\r\n", "\n"));
+    let mut s = move_global_inits(&strip_comments(&src.replace("\r\n", "\n")));
     s = RE_VERSION.replace_all(&s, "").into_owned();
     s = RE_PRECISION.replace_all(&s, "").into_owned();
     // `#define UNIFORM uniform` (rain.frag): use the keyword itself.
@@ -244,6 +288,11 @@ pub fn translate(src: &str, post: bool) -> Translated {
     }
     if post {
         s = s.replacen("\u{1}HEADER\u{1}", &format!("\u{1}HEADER\u{1}\n{POST_FUNCS}"), 1);
+    }
+    // Codename's camera-shader helpers (its FunkinShader header), when used and
+    // not defined by the shader.
+    if ["getCamPos", "camToOg", "textureCam"].iter().any(|f| s.contains(f)) && !s.contains("vec2 getCamPos(") {
+        s = s.replacen("\u{1}HEADER\u{1}", &format!("\u{1}HEADER\u{1}\n{CNE_FUNCS}"), 1);
     }
 
     // Uniform declarations.
@@ -413,6 +462,17 @@ fn flatten(module: &naga::Module, ty: naga::Handle<naga::Type>, name: &str, offs
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn global_inits_move_into_main() {
+        let src = "#pragma header\nfloat K = 1.5;\nvec2 fragCoord = openfl_TextureCoordv * openfl_TextureSize;\nvoid main() {\n  gl_FragColor = vec4(fragCoord, K, 1.0);\n}\n";
+        let out = super::move_global_inits(src);
+        assert!(out.contains("float K = 1.5;"), "{out}");
+        assert!(out.contains("vec2 fragCoord;\n"), "{out}");
+        assert!(out.contains("void main() {\n    fragCoord = openfl_TextureCoordv * openfl_TextureSize;"), "{out}");
+        let t = super::translate(src, true);
+        super::reflect(&t.source).unwrap();
+    }
+
     use super::*;
 
     fn check(name: &str, src: &str, post: bool) {

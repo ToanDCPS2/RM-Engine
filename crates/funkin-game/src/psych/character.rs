@@ -245,6 +245,7 @@ pub fn import_file(path: &std::path::Path, base: &std::path::Path) -> Result<(Va
         characters: Default::default(),
         report: Default::default(),
         lua_events: false,
+        stand_ins: Default::default(),
     };
     convert(&mut ctx, &id, &j, None)?;
     let written = super::read_json(&out.join("data/characters").join(format!("{id}.json"))).ok_or("the conversion wrote nothing")?;

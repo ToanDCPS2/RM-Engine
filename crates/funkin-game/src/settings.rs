@@ -89,6 +89,9 @@ pub struct Settings {
     pub strumline_background: i32,
     /// New: splashes on sick hits (V-Slice's `Strumline.showNotesplash`).
     pub note_splashes: bool,
+    /// New: Quant Notes. Notes are coloured by where they fall in the beat
+    /// (4ths, 8ths, 12ths, ...), drawn from Psych's RGB note sheet.
+    pub quant_notes: bool,
     /// New: smooth texture filtering; off draws everything nearest-neighbour.
     pub antialiasing: bool,
     pub flashing_lights: bool,
@@ -145,6 +148,7 @@ impl Default for Settings {
             psych_health_bar: false,
             strumline_background: 0,
             note_splashes: true,
+            quant_notes: false,
             antialiasing: true,
             flashing_lights: true,
             zoom_camera: true,

@@ -13,6 +13,7 @@
 
 use flixel::FlxCamera;
 use flixel::FlxG;
+use flixel::tweens::FlxEase;
 use flixel::text::FlxText;
 use flixel::addons::display::FlxRuntimeShader;
 use funkin::Conductor;
@@ -70,13 +71,72 @@ class CneEvent {
     let mut character = none;
     let mut characters = [];
     let mut animSuffix = "";
+    let mut animCancelled = false;
+    // A hit's health change (the engine's `healthChange`).
+    let mut healthGain = 0;
+    // `EventGameEvent.event`: the chart event (`name`, `params`, `time`).
+    let mut event = none;
     fn new(&mut self) {}
     fn cancel(&mut self) { self.cancelled = true; }
     fn preventDefault(&mut self) { self.cancelled = true; }
-    fn preventAnimation(&mut self) {}
+    fn preventAnimation(&mut self) { self.animCancelled = true; }
+    fn preventAnim(&mut self) { self.animCancelled = true; }
+    fn cancelAnim(&mut self) { self.animCancelled = true; }
+}
+
+// A chart event as Codename scripts see it (`e.event.name`, `e.event.params`).
+class CneChartEvent {
+    let mut name = "";
+    let mut params = [];
+    let mut time = 0;
+    fn new(&mut self, name, params, time) {
+        self.name = name;
+        self.params = if params == none { [] } else { params };
+        self.time = time;
+    }
+}
+
+// `importScript`: scripts that run when imported, by path without extension
+// (lower case), and the paths imported so far.
+let mut cneImportable = #{};
+let mut cneImportWanted = #{};
+
+fn cneImportKey(p) {
+    let mut s = ("" + p).replace("\\", "/").to_lower();
+    if s.starts_with("./") { s = s.slice(2, s.len()); }
+    for e in [".hx", ".hscript", ".hxs", ".hsc"] {
+        if s.ends_with(e) { return s.slice(0, s.len() - e.len()); }
+    }
+    s
+}
+
+// The chart event being handed out (one `onEvent` event for every script,
+// as in Codename, so one cancelling it cancels it for all): `[time, name, e]`.
+let mut cneEvNow = none;
+// `eventsTween`: the tweens event scripts keep by name, shared by all scripts.
+let mut cneEventsTween = none;
+
+// The `onEvent` event for a converted chart event (`CodenameEvent`).
+fn cneEventFor(d) {
+    let mut v = d.value;
+    if v == none { return none; }
+    let mut name = "" + Reflect::field(v, "name");
+    if cneEvNow != none && cneEvNow[0] == d.time && cneEvNow[1] == name { return cneEvNow[2]; }
+    let mut e = CneEvent::new();
+    e.event = CneChartEvent::new(name, Reflect::field(v, "params"), d.time);
+    cneEvNow = [d.time, name, e];
+    e
 }
 
 // A point scripts can read and move (`e.position`).
+// A `scale` point with `set` (FlxPoint).
+class CneScalePoint {
+    let mut x = 1;
+    let mut y = 1;
+    fn new(&mut self, x, y) { self.x = x; self.y = y; }
+    fn set(&mut self, x, y) { self.x = x; self.y = if y == none { x } else { y }; self }
+}
+
 class CnePoint {
     let mut x = 0;
     let mut y = 0;
@@ -236,6 +296,8 @@ class CneCamera: CneWrap {
     fn set_zoom(&mut self, v) {
         if self.idx != 0 {
             self.hudZoom = v;
+            // The HUD camera's zoom (it settles back to this after a bop).
+            if self.idx == 1 { self.raw.zoom = v; }
             return v;
         }
         cneZoomNow = v;
@@ -366,6 +428,12 @@ class CneCoolUtil {
         t
     }
     fn playMenuSong(&mut self, fadeIn) {}
+    // `FlxEase.<main><suffix>` ("linear" takes none).
+    fn flxeaseFromString(&mut self, main, suffix) {
+        let mut name = "" + main;
+        if name != "linear" && suffix != none { name = name + suffix; }
+        Reflect::field(FlxEase, name)
+    }
     // A text file's lines, trimmed, blank ones left out.
     fn coolTextFile(&mut self, path) {
         let mut out = [];
@@ -495,12 +563,187 @@ fn cneSingle(name) {
             CneOptions::new()
         } else if name == "coolutil" {
             CneCoolUtil::new()
+        } else if name == "stringutil" {
+            CneStringUtil::new()
+        } else if name == "axes" {
+            CneAxes::new()
+        } else if name == "flags" {
+            CneFlags::new()
+        } else if name == "musicbeatstate" {
+            CneMusicBeatState::new()
+        } else if name == "pausesub" || name == "gameoversub" {
+            CneSubstateClass::new()
+        } else if name == "note" {
+            CneNoteClass::new()
+        } else if name == "combogroup" || name == "splashes" {
+            CneGroupStub::new()
+        } else if name == "vocals" {
+            CneSoundStub::new()
+        } else if name == "tweentype" {
+            CneTweenType::new()
+        } else if name == "accformat" {
+            CneFormatStub::new()
         } else {
             CneWindow::new()
         };
         cneOther.insert(name, o);
     }
     o
+}
+
+// `FlxStringUtil`: Flixel's text helpers scripts use for HUDs.
+class CneStringUtil {
+    fn new(&mut self) {}
+    fn cnePad(&mut self, n) { if n < 10 { "0" + n } else { "" + n } }
+    // `formatTime(seconds, showMS = false)`: `m:ss` (`m:ss.cc`).
+    fn formatTime(&mut self, seconds, showMS) {
+        let mut s = if seconds == none || seconds < 0 { 0 } else { seconds };
+        let mut t = s.floor().to_int();
+        let mut out = "" + (t * 1.0 / 60).floor().to_int() + ":" + self.cnePad(t % 60);
+        if showMS == true {
+            out = out + "." + self.cnePad(((s - s.floor()) * 100).floor().to_int());
+        }
+        out
+    }
+    // `formatMoney(amount, showDecimal = true, englishStyle = true)`: `1,234.50`.
+    fn formatMoney(&mut self, amount, showDecimal, englishStyle) {
+        let mut eng = englishStyle != false;
+        let mut neg = amount < 0;
+        let mut a = if neg { -amount } else { amount };
+        let mut whole = a.floor().to_int();
+        let mut digits = "" + whole;
+        let mut out = "";
+        let mut n = 0;
+        let mut i = digits.len();
+        while i > 0 {
+            out = digits.substr(i - 1, 1) + out;
+            i -= 1;
+            n += 1;
+            if n % 3 == 0 && i > 0 { out = (if eng { "," } else { "." }) + out; }
+        }
+        if showDecimal != false {
+            out = out + (if eng { "." } else { "," }) + self.cnePad(((a - whole) * 100).round().to_int());
+        }
+        if neg { "-" + out } else { out }
+    }
+    fn toTitleCase(&mut self, s) { ("" + s).toTitleCase() }
+}
+
+// `FlxAxes.X` ...: the bits the engine's backdrops take.
+// Codename's `Flags` (the defaults a mod's `data/config` would change).
+class CneFlags {
+    let mut ICON_OFFSET = 26;
+    fn new(&mut self) {}
+}
+
+// `MusicBeatState`: songs are reached from a mod's own menu, as if it had
+// asked to skip the transition (`skipTransIn`).
+class CneMusicBeatState {
+    let mut skipTransIn = true;
+    let mut skipTransOut = true;
+    fn new(&mut self) {}
+}
+
+// `ComboRating(percent, rating, color)`.
+class CneComboRating {
+    let mut percent = 0;
+    let mut rating = "";
+    let mut color = 0;
+    fn new(&mut self, p, r, c) {
+        self.percent = p;
+        self.rating = r;
+        self.color = c;
+    }
+}
+
+class CneAxes {
+    let mut X = 1;
+    let mut Y = 16;
+    let mut XY = 17;
+    let mut NONE = 0;
+    fn new(&mut self) {}
+}
+
+// `PauseSubState` / `GameOverSubstate`: setting a custom menu `script` is
+// allowed, but the engine's own pause and game over menus show.
+class CneSubstateClass {
+    let mut script = "";
+    fn new(&mut self) {}
+}
+
+// `Note.swagWidth`: a note's width at Codename's 0.7 scale.
+class CneNoteClass {
+    let mut swagWidth = 112;
+    fn new(&mut self) {}
+}
+
+// `comboGroup` / `splashHandler`: hiding or moving them does nothing (the
+// engine draws its own ratings and splashes).
+class CneGroupStub {
+    let mut x = 0;
+    let mut y = 0;
+    let mut scale = none;
+    let mut group = none;
+    let mut members = [];
+    let mut visible = true;
+    let mut alpha = 1;
+    let mut cameras = [];
+    fn new(&mut self) {
+        self.scale = CneScalePoint::new(1, 1);
+        self.group = self;
+    }
+    fn kill(&mut self) { self.visible = false; }
+    fn revive(&mut self) { self.visible = true; }
+    fn destroy(&mut self) {}
+    fn setPosition(&mut self, x, y) { self.x = x; self.y = y; }
+}
+
+// `vocals`: the engine plays the voices itself.
+class CneSoundStub {
+    let mut volume = 1;
+    let mut time = 0;
+    fn new(&mut self) {}
+    fn stop(&mut self) {}
+    fn pause(&mut self) {}
+    fn play(&mut self) {}
+    fn resume(&mut self) {}
+}
+
+// `FlxTweenType.LOOPING` ...: the `type` the engine's tweens take.
+class CneTweenType {
+    let mut PERSIST = 1;
+    let mut LOOPING = 2;
+    let mut PINGPONG = 4;
+    let mut ONESHOT = 8;
+    let mut BACKWARD = 16;
+    fn new(&mut self) {}
+}
+
+// `accFormat`: Codename's accuracy-rating text format (the engine's score
+// text has none; changes to it are kept, not shown).
+class CneFormat {
+    let mut color = 0xFFFFFFFF;
+    let mut bold = false;
+    fn new(&mut self) {}
+}
+class CneFormatStub {
+    let mut format = none;
+    let mut borderColor = 0;
+    let mut color = 0xFFFFFFFF;
+    fn new(&mut self) { self.format = CneFormat::new(); }
+}
+
+// `new ModSubState(name)`: custom menus aren't run (see `openSubState`).
+class CneModSubState {
+    let mut name = "";
+    fn new(&mut self, name) { self.name = name; }
+}
+
+// `curRating`: Codename's rating from the song's accuracy.
+class CneRating {
+    let mut rating = "?";
+    let mut percent = 0;
+    fn new(&mut self) {}
 }
 
 // ---- Sprites, text and shaders ----
@@ -617,8 +860,14 @@ class CneText: CneWrap {
 // It keeps no fields of its own: on a shader every field name is a uniform.
 class CneShader: CneWrap {
     fn new(&mut self, name, glsl) {
-        let mut p = Paths::frag("" + name);
-        let mut code = if Assets::exists(p) { Assets::getText(p) } else { none };
+        // `new FunkinShader(fragmentSource)` gives the code itself.
+        let mut n = "" + name;
+        let mut code = if n.contains("main") && n.contains("void") {
+            n
+        } else {
+            let mut p = Paths::frag(n);
+            if Assets::exists(p) { Assets::getText(p) } else { none }
+        };
         super.new(FlxRuntimeShader::new(code));
     }
     fn hset(&mut self, name, v) {
@@ -889,6 +1138,10 @@ fn cneRestack() {
 }
 
 class CodenameScript: Module {
+    // A script's own classes reach Codename's PlayState names through one.
+    fn cneCur() {
+        if cneScripts.length > 0 { cneScripts[0] } else { none }
+    }
     let mut cneScope = "";
     let mut cneTarget = "";
     let mut cneOn = false;
@@ -943,6 +1196,31 @@ class CodenameScript: Module {
     let mut variation { get } = "";
     let mut opponentMode = false;
     let mut coopMode = false;
+    let mut misses { get } = 0;
+    let mut combo { get } = 0;
+    let mut accuracy { get } = 0;
+    let mut curRating { get } = none;
+    let mut inst { get } = none;
+    let mut vocals { get } = none;
+    let mut paused { get } = false;
+    let mut startingSong { get } = false;
+    let mut camZoomingInterval = 4;
+    let mut camZoomingStrength = 1;
+    let mut comboGroup { get } = none;
+    let mut splashHandler { get } = none;
+    let mut cneStringUtil { get } = none;
+    let mut cneAxes { get } = none;
+    let mut cneFlags { get } = none;
+    let mut cneMusicBeatState { get } = none;
+    let mut introLength { get } = none;
+    let mut persistentDraw { get } = none;
+    let mut validScore { get } = none;
+    let mut cnePauseSub { get } = none;
+    let mut cneGameOverSub { get } = none;
+    let mut cneNote { get } = none;
+    let mut cneTweenType { get } = none;
+    let mut accFormat { get } = none;
+    let mut eventsTween { get } = none;
 
     fn new(&mut self, id, scope, target) {
         super.new(id, 1000, #{ state: PlayState });
@@ -1006,11 +1284,43 @@ class CodenameScript: Module {
     // Every script's top level runs first, then (each on its own, so one
     // failing can't stop another) `create`, then `postCreate`.
     fn onCreate(&mut self, event) {
+        if self.cneScope == "import" {
+            // On once a script imports it (before or after this).
+            let mut key = cneImportKey(self.cneFile);
+            cneImportable.insert(key, self);
+            if cneImportWanted.get(key) == true { self.cneImportOn(); }
+            return;
+        }
         self.cneOn = self.cneSupported() && self.cneInScope();
         if self.cneOn {
             cneScripts.push(self);
             self.cneMain();
         }
+    }
+
+    fn cneImportOn(&mut self) {
+        if self.cneOn || !self.cneSupported() { return; }
+        self.cneOn = true;
+        cneScripts.push(self);
+        self.cneMain();
+    }
+
+    // `importScript(path)`: the script at that path runs too.
+    fn importScript(&mut self, p) {
+        let mut key = cneImportKey(p);
+        cneImportWanted.insert(key, true);
+        let mut s = cneImportable.get(key);
+        if s != none { s.cneImportOn(); }
+        s
+    }
+
+    // A shared function (`public function`) of whichever script has it.
+    fn cneCallPub(&mut self, name, args) {
+        for s in cneScripts {
+            let mut x = s;
+            if x.cneHasFn(name) { return x.cneCall(name, args); }
+        }
+        none
     }
 
     // Codename runs every script's `create` before anything else happens:
@@ -1073,7 +1383,7 @@ class CodenameScript: Module {
         self.cne_stepHit(Conductor::instance.currentStep);
     }
 
-    fn onNoteHit(&mut self, event) {
+    fn onNoteHit(&mut self, mut event) {
         if !self.cneOn { return; }
         // Codename's note hits turn `camZooming` on.
         cneCamZooming = true;
@@ -1084,8 +1394,14 @@ class CodenameScript: Module {
         e.noteType = if event.kind == none || event.kind == "alt" { none } else { event.kind };
         e.character = if event.mustHit { cneChar(0) } else { cneChar(1) };
         e.characters = if e.character == none { [] } else { [e.character] };
+        let mut hg = Reflect::field(event, "healthChange");
+        e.healthGain = if hg == none { 0 } else { hg };
         self.cne_onNoteHit(e);
         if event.mustHit { self.cne_onPlayerHit(e); } else { self.cne_onDadHit(e); }
+        // What the script changed, back to the engine's hit.
+        if e.animCancelled { event.rmNoAnim = true; }
+        if hg != none && e.healthGain != hg { event.healthChange = e.healthGain; }
+        if e.cancelled { event.cancelEvent(); }
     }
 
     fn onNoteMiss(&mut self, event) {
@@ -1096,12 +1412,22 @@ class CodenameScript: Module {
         e.player = true;
         e.character = cneChar(0);
         e.characters = if e.character == none { [] } else { [e.character] };
+        e.noteType = if event.kind == none || event.kind == "alt" { none } else { event.kind };
         self.cne_onPlayerMiss(e);
+        if e.cancelled { event.cancelEvent(); }
     }
 
     fn onSongEvent(&mut self, event) {
         if !self.cneOn { return; }
         let mut d = event.eventData;
+        if d.eventKind == "CodenameEvent" {
+            let mut e = cneEventFor(d);
+            if e != none {
+                self.cne_onEvent(e);
+                if !e.cancelled { self.cne_onPostEvent(e); }
+            }
+            return;
+        }
         let mut v = d.value;
         if d.eventKind != "FocusCamera" || v == none { return; }
         // Codename's camera moves: `curCameraTarget` follows the strum line,
@@ -1151,10 +1477,22 @@ class CodenameScript: Module {
     fn cne_onDadHit(&mut self, e) {}
     fn cne_onPlayerMiss(&mut self, e) {}
     fn cne_destroy(&mut self) {}
+    fn cne_onEvent(&mut self, e) {}
+    fn cne_onPostEvent(&mut self, e) {}
+    // "HScript Call": the translated script's function `n`, given `a`.
+    fn cneCall(&mut self, n, a) { none }
+    fn cneHasFn(&mut self, n) { false }
 
     // ---- PlayState by bare name ----
 
-    fn get_camFollow(&mut self) { PlayState::instance.cameraFollowPoint }
+    fn get_camFollow(&mut self) {
+        let mut f = cneOther.get("camfollow");
+        if f == none {
+            f = CneFollow::new();
+            cneOther.insert("camfollow", f);
+        }
+        f
+    }
     fn get_camGame(&mut self) { cneCam(0) }
     fn get_camHUD(&mut self) { cneCam(1) }
     fn get_strumLines(&mut self) { cneLines() }
@@ -1220,6 +1558,51 @@ class CodenameScript: Module {
     fn get_cneOptions(&mut self) { cneSingle("options") }
     fn get_cneCoolUtil(&mut self) { cneSingle("coolutil") }
     fn get_cnePlayState(&mut self) { self }
+    fn get_misses(&mut self) { PlayState::instance.rmTallies.missed }
+    fn get_combo(&mut self) { PlayState::instance.rmTallies.combo }
+    // Codename's accuracy: each hit's rating weight over the notes played.
+    fn get_accuracy(&mut self) {
+        let mut t = PlayState::instance.rmTallies;
+        let mut played = t.sick + t.good + t.bad + t.shit + t.missed;
+        if played == 0 { return -1; }
+        (t.sick + t.good * 0.67 + t.bad * 0.34) * 1.0 / played
+    }
+    fn get_curRating(&mut self) {
+        let mut r = CneRating::new();
+        let mut a = self.get_accuracy();
+        r.percent = a;
+        r.rating = if a < 0 { "?" } else if a >= 1 { "S++" } else if a >= 0.9 { "S" } else if a >= 0.8 { "A" } else if a >= 0.7 { "B" } else if a >= 0.6 { "C" } else if a >= 0.5 { "D" } else { "F" };
+        r
+    }
+    fn get_inst(&mut self) { FlxG::sound.music }
+    fn get_vocals(&mut self) { cneSingle("vocals") }
+    fn get_paused(&mut self) { false }
+    fn get_startingSong(&mut self) { PlayState::instance.isInCountdown }
+    fn get_comboGroup(&mut self) { cneSingle("combogroup") }
+    fn get_splashHandler(&mut self) { cneSingle("splashes") }
+    fn get_cneStringUtil(&mut self) { cneSingle("stringutil") }
+    fn get_cneAxes(&mut self) { cneSingle("axes") }
+    fn get_cneFlags(&mut self) { cneSingle("flags") }
+    fn get_cneMusicBeatState(&mut self) { cneSingle("musicbeatstate") }
+    fn get_introLength(&mut self) { 5 }
+    fn get_persistentDraw(&mut self) { true }
+    fn get_validScore(&mut self) { false }
+    fn get_cnePauseSub(&mut self) { cneSingle("pausesub") }
+    fn get_cneGameOverSub(&mut self) { cneSingle("gameoversub") }
+    fn get_cneNote(&mut self) { cneSingle("note") }
+    fn get_cneTweenType(&mut self) { cneSingle("tweentype") }
+    fn get_accFormat(&mut self) { cneSingle("accformat") }
+    fn get_eventsTween(&mut self) {
+        if cneEventsTween == none { cneEventsTween = hx_map(); }
+        cneEventsTween
+    }
+    // `disableScript()`: this script stops getting callbacks.
+    fn disableScript(&mut self) { self.cneOn = false; }
+    // `deleteNote(note)`: the engine removes hit and missed notes itself.
+    fn deleteNote(&mut self, n) {}
+    // `openSubState(sub)`: custom menus don't open (in-level scripts only).
+    fn openSubState(&mut self, s) {}
+    fn endSong(&mut self) { PlayState::instance.endSong(); }
     // `Paths.getPath("songs/x/credits.txt")`: an asset key the engine reads.
     fn cneGetPath(&mut self, p) { "@" + p }
     fn get_SONG(&mut self) {
@@ -1245,6 +1628,11 @@ class CodenameScript: Module {
     fn insert(&mut self, position, o) {
         let mut r = cneRaw(o);
         if r == none { return o; }
+        // The health bar's image put back after the bar: drawn over it (a frame).
+        if r == PlayState::instance.healthBarBG {
+            if position > 0 { r.zIndex = 802; }
+            return o;
+        }
         let mut list = cneDraw();
         let mut at = list.index_of(r);
         let mut pos = position;
@@ -1262,6 +1650,8 @@ class CodenameScript: Module {
     fn remove(&mut self, o, splice) {
         let mut r = cneRaw(o);
         if r == none { return o; }
+        // Taken out to be put back over the bar (`insert`): it stays.
+        if r == PlayState::instance.healthBarBG { return o; }
         let mut list = cneDraw();
         let mut at = list.index_of(r);
         if at != none { list.remove(at); }
@@ -1278,11 +1668,95 @@ class CodenameScript: Module {
     }
 }
 
+// Codename sets `camFollow` to the camera target's point every frame, so a
+// script's nudge (`camFollow.x -= 7.5` while singing) lasts one frame. The
+// layer keeps what scripts moved it by and takes it back first thing next frame.
+let mut cneFollowD = [0, 0];
+
+class CneFollow: CneWrap {
+    let mut x { get, set } = 0;
+    let mut y { get, set } = 0;
+    fn new(&mut self) { super.new(PlayState::instance.cameraFollowPoint); }
+    fn cneMoved(&mut self, dx, dy) {
+        if cneCamTarget != none && cneCamTarget >= 0 {
+            cneFollowD[0] = cneFollowD[0] + dx;
+            cneFollowD[1] = cneFollowD[1] + dy;
+        }
+    }
+    fn get_x(&mut self) { PlayState::instance.cameraFollowPoint.x }
+    fn get_y(&mut self) { PlayState::instance.cameraFollowPoint.y }
+    fn set_x(&mut self, v) {
+        let mut p = PlayState::instance.cameraFollowPoint;
+        self.cneMoved(v - p.x, 0);
+        p.x = v;
+        v
+    }
+    fn set_y(&mut self, v) {
+        let mut p = PlayState::instance.cameraFollowPoint;
+        self.cneMoved(0, v - p.y);
+        p.y = v;
+        v
+    }
+    fn setPosition(&mut self, x, y) {
+        self.set_x(if x == none { 0 } else { x });
+        self.set_y(if y == none { 0 } else { y });
+        self
+    }
+    fn set(&mut self, x, y) { self.setPosition(x, if y == none { x } else { y }) }
+    fn add(&mut self, x, y) { self.setPosition(self.get_x() + x, self.get_y() + (if y == none { x } else { y })) }
+}
+
+// First thing each frame (before the scripts): last frame's nudges come off.
+class CodenameFramePre: Module {
+    fn new(&mut self) {
+        super.new("codename-frame-pre", 500, #{ state: PlayState });
+    }
+    fn onUpdate(&mut self, event) {
+        if cneFollowD[0] != 0 || cneFollowD[1] != 0 {
+            let mut p = PlayState::instance.cameraFollowPoint;
+            p.x = p.x - cneFollowD[0];
+            p.y = p.y - cneFollowD[1];
+            cneFollowD = [0, 0];
+        }
+    }
+}
+
 // Once a frame (from the engine, after the scripts' updates): Codename's zoom
 // and the sprites that don't zoom with the camera.
 class CodenameFrame: Module {
     fn new(&mut self) {
         super.new("codename-frame", 2000, #{ state: PlayState });
+    }
+    // Codename's own script-run events, after every script's `onEvent` (which can cancel them).
+    fn onSongEvent(&mut self, event) {
+        let mut d = event.eventData;
+        if d.eventKind != "CodenameEvent" { return; }
+        let mut e = cneEventFor(d);
+        if e == none || e.cancelled { return; }
+        let mut p = e.event.params;
+        let mut name = e.event.name;
+        if name == "Camera Flash" {
+            // [reversed, colour, steps, camera]
+            let mut cam = if p.length > 3 && p[3] == "camHUD" { PlayState::instance.camHUD } else { PlayState::instance.camGame };
+            let mut colour = if p.length > 1 && p[1] != none { p[1] } else { 0xFFFFFFFF };
+            let mut steps = if p.length > 2 && p[2] != none { p[2] } else { 4 };
+            let mut dur = Conductor::instance.stepLengthMs / 1000.0 * steps;
+            if p.length > 0 && p[0] == true {
+                // Codename clears the fade once it's done (`_fxFadeAlpha = 0`).
+                cam.fade(colour, dur, false, || { cam.stopFade(); }, true);
+            } else {
+                cam.flash(colour, dur, none, true);
+            }
+        } else if name == "HScript Call" {
+            // [function, "comma,separated,args"]
+            if p.length == 0 { return; }
+            let mut f = "" + p[0];
+            let mut args = if p.length > 1 && p[1] != none && ("" + p[1]) != "" { ("" + p[1]).split(",") } else { [] };
+            for s in cneScripts {
+                let mut x = s;
+                x.cneCall(f, args);
+            }
+        }
     }
     fn onUpdate(&mut self, event) {
         // A converted Codename song (it has `data/codename/<song>.json`).

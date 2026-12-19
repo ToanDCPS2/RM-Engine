@@ -96,6 +96,8 @@ let mut psyZoomDecay = 1;
 let mut psyCamSpeed = 1;
 // `onMoveCamera` waits for the engine to move the camera, as Psych calls it after.
 let mut pendingMoves = [];
+// `isCameraOnForcedPos`: the camera stays where a script put it (no section moves).
+let mut psyForcedCam = false;
 // Lua sprites `addLuaSprite` has added.
 let mut luaAdded = #{};
 // `createInstance` cameras (not added to the stage).
@@ -123,6 +125,18 @@ let mut spriteShaders = #{};
 let mut STOP = "##PSYCHLUA_FUNCTIONSTOP";
 let mut STOP_LUA = "##PSYCHLUA_FUNCTIONSTOPLUA";
 let mut STOP_ALL = "##PSYCHLUA_FUNCTIONSTOPALL";
+
+// A number Psych's Float fields take: event values arrive as text ("0.9"),
+// which Haxe turns into a number on assignment. Anything else stays as it is.
+fn psyNum(v) {
+    if type_of(v) == "string" {
+        let n = v.trim().to_float();
+        if n != none {
+            return n;
+        }
+    }
+    v
+}
 
 fn stops(r) {
     r == STOP || r == STOP_LUA || r == STOP_ALL
@@ -571,7 +585,12 @@ class PsychLua: Module {
         }
         let mut kind = d.eventKind;
         if kind == "FocusCamera" && v != none {
-            // Psych's section camera moves (the converter's FocusCamera events).
+            // Psych's section camera moves (the converter's FocusCamera events),
+            // which `isCameraOnForcedPos` stops.
+            if psyForcedCam {
+                event.cancelEvent();
+                return;
+            }
             let mut c = Reflect::field(v, "char");
             if c != none && c >= 0 {
                 pendingMoves.push([self, if c == 0 { "boyfriend" } else if c == 1 { "dad" } else { "gf" }]);
@@ -976,11 +995,13 @@ class PsychLua: Module {
         if p == "health" { return ps.health; }
         if p == "defaultCamZoom" { return ps.stageZoom; }
         if p == "camZooming" { return psyCamZooming; }
+        if p == "isCameraOnForcedPos" { return psyForcedCam; }
         if p == "cameraSpeed" { return psyCamSpeed; }
         if p == "camZoomingDecay" { return psyZoomDecay; }
         if p == "camGame.zoom" && psyZoom != none { return psyZoom; }
         if p == "inCutscene" { return ps.isInCutscene; }
-        if p == "songMisses" { return 0; }
+        if p == "songMisses" { return ps.rmTallies.missed; }
+        if p == "combo" { return ps.rmTallies.combo; }
         if p == "songScore" { return ps.songScore; }
         if p == "unspawnNotes.length" { return self.luaUnspawnedLength(); }
         if p == "notes.length" { return liveNotes.length; }
@@ -1038,12 +1059,12 @@ class PsychLua: Module {
         let mut p = "" + path;
         let mut ps = PlayState::instance;
         if p == "health" {
-            ps.health = value;
+            ps.health = psyNum(value);
             return true;
         }
         if p == "defaultCamZoom" {
             // The stage's zoom (`stageZoom` reads it).
-            ps.currentStage._data.cameraZoom = value;
+            ps.currentStage._data.cameraZoom = psyNum(value);
             self.luaZoomOn();
             return true;
         }
@@ -1051,18 +1072,22 @@ class PsychLua: Module {
             psyCamZooming = value == true;
             return true;
         }
+        if p == "isCameraOnForcedPos" {
+            psyForcedCam = value == true || value == "true";
+            return true;
+        }
         if p == "cameraSpeed" {
-            psyCamSpeed = value;
-            PlayState::instance.camGame.psychCameraSpeed = value;
+            psyCamSpeed = psyNum(value);
+            PlayState::instance.camGame.psychCameraSpeed = psyCamSpeed;
             return true;
         }
         if p == "camZoomingDecay" {
-            psyZoomDecay = value;
+            psyZoomDecay = psyNum(value);
             return true;
         }
         if p == "camGame.zoom" {
             self.luaZoomOn();
-            psyZoom = value;
+            psyZoom = psyNum(value);
             self.luaZoomApply();
             return true;
         }
@@ -1317,6 +1342,18 @@ class PsychLua: Module {
 
     // ---- Sprites ----
 
+    // Psych's `resetSpriteTag`: a tag made again replaces its sprite (the old one goes).
+    fn psyResetTag(&mut self, t) {
+        let mut old = objects.get(t);
+        if old == none { return; }
+        if luaAdded.get(t) == true {
+            if drawList != none { self.luaDrawRemove(old); }
+            PlayState::instance.currentStage.remove(old);
+            luaAdded.remove(t);
+        }
+        objects.remove(t);
+    }
+
     fn makeLuaSprite(&mut self, tag, image, x, y) {
         let mut t = ("" + tag).replace(".", "");
         // The converter already built a Lua stage's sprites as stage props.
@@ -1325,6 +1362,7 @@ class PsychLua: Module {
             objects.insert(t, prop);
             return;
         }
+        self.psyResetTag(t);
         let mut spr = FunkinSprite::new(if x == none { 0 } else { x }, if y == none { 0 } else { y });
         if image != none && image != "" {
             spr.loadGraphic(Paths::image(image));
@@ -1339,6 +1377,7 @@ class PsychLua: Module {
             objects.insert(t, prop);
             return;
         }
+        self.psyResetTag(t);
         let mut spr = FunkinSprite::createSparrow(if x == none { 0 } else { x }, if y == none { 0 } else { y }, image);
         objects.insert(t, spr);
     }

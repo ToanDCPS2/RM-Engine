@@ -128,6 +128,8 @@ pub struct GameCamera {
     pub bop_multiplier: f64,
     pub bop_intensity: f64,
     pub hud_zoom: f64,
+    /// What the HUD zoom settles back to after a bop (a script's `camHUD.zoom`).
+    pub hud_zoom_base: f64,
     pub hud_zoom_intensity: f64,
     pub zoom_rate: f64,
     pub zoom_rate_offset: f64,
@@ -166,6 +168,7 @@ impl GameCamera {
             bop_multiplier: 1.0,
             bop_intensity: DEFAULT_BOP_INTENSITY,
             hud_zoom: 1.0,
+            hud_zoom_base: 1.0,
             hud_zoom_intensity: 0.015 * 2.0,
             zoom_rate: DEFAULT_ZOOM_RATE,
             zoom_rate_offset: 0.0,
@@ -308,7 +311,7 @@ impl GameCamera {
         let decay = 0.95f64.powf(dt);
         if self.zoom_rate > 0.0 {
             self.bop_multiplier = 1.0 + (self.bop_multiplier - 1.0) * decay;
-            self.hud_zoom = 1.0 + (self.hud_zoom - 1.0) * decay;
+            self.hud_zoom = self.hud_zoom_base + (self.hud_zoom - self.hud_zoom_base) * decay;
         }
         if let Some(t) = &mut self.zoom_tween {
             t.elapsed += elapsed;

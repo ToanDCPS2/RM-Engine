@@ -165,6 +165,11 @@ pub(crate) fn prefs() -> Vec<Pref> {
             kind: Check(|s| s.highway_angled_notes, |s, v| s.highway_angled_notes = v),
         },
         Pref {
+            name: "Quant Notes",
+            desc: "Notes are coloured by their beat: 4ths, 8ths, 12ths, 16ths and so on each get their own colour.",
+            kind: Check(|s| s.quant_notes, |s, v| s.quant_notes = v),
+        },
+        Pref {
             name: "Drum Mode",
             desc: "Notes scroll sideways to one drum: Down/Up hit red notes, Left/Right hit blue. Not with Note Highway.",
             kind: Check(|s| s.drum_mode, |s, v| s.drum_mode = v),

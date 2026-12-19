@@ -352,6 +352,78 @@ pub fn psych_hurt_notes(gfx: &mut Gfx, assets: &Assets) -> Option<(Atlas, [usize
     Some((atlas, dirs))
 }
 
+/// Psych's RGB-coded note sheet as it is, for Quant Notes (recoloured as drawn).
+pub fn psych_rgb_notes(gfx: &mut Gfx, assets: &Assets) -> Option<(Atlas, [usize; 4])> {
+    let png = assets.image_path("psych:noteSkins/NOTE_assets");
+    let bytes = funkin_core::vfs::read(&png).ok()?;
+    let xml = funkin_core::vfs::read_to_string(&png.with_extension("xml")).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let texture = gfx.upload_rgba(w, h, &img);
+    let atlas = Atlas { texture, frames: crate::gfx::atlas::parse_sparrow(&xml) };
+    let pick = |name: &str| atlas.frames.iter().position(|f| f.name.starts_with(name));
+    let dirs = [pick("purple0")?, pick("blue0")?, pick("green0")?, pick("red0")?];
+    Some((atlas, dirs))
+}
+
+/// Nightmare Vision's quants (`NoteUtil.quants`): notes per measure.
+const QUANTS: [f64; 11] = [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0, 64.0, 96.0, 192.0];
+
+/// Nightmare Vision's `NoteUtil.getQuant`: the note's row (48 per beat, 192
+/// per measure) and the first quant it falls on. `_beat_ms` is unused.
+pub fn quant_of(beat: f64, _beat_ms: f64) -> usize {
+    let row = (beat * 48.0).round();
+    for (i, q) in QUANTS.iter().enumerate() {
+        if row.rem_euclid(192.0 / q) == 0.0 {
+            return i;
+        }
+    }
+    QUANTS.len() - 1
+}
+
+/// Nightmare Vision's `quantDefaultColors`, per quant: body, highlight, outline.
+const QUANT_COLOURS: [[u32; 3]; 11] = [
+    [0xE51919, 0xFFFFFF, 0x5B0A30],
+    [0x193BE5, 0xFFFFFF, 0x0A3B5B],
+    [0xA119E5, 0xFFFFFF, 0x1D0A5B],
+    [0x26D93E, 0xFFFFFF, 0x24560F],
+    [0x0000B2, 0xFFFFFF, 0x002247],
+    [0xA119E5, 0xFFFFFF, 0x1D0A5B],
+    [0xE5C319, 0xFFFFFF, 0x5B2A0A],
+    [0xA119E5, 0xFFFFFF, 0x1D0A5B],
+    [0x13ECA4, 0xFFFFFF, 0x085D18],
+    [0x3A3A6C, 0xFFFFFF, 0x17202B],
+    [0x3A3A6C, 0xFFFFFF, 0x17202B],
+];
+
+fn rgb(c: u32) -> [f32; 3] {
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8].map(|v| v as f32 / 255.0)
+}
+
+/// A quant's body colour (hold trails are tinted with it).
+pub fn quant_colour(q: usize) -> [f32; 3] {
+    rgb(QUANT_COLOURS[q.min(QUANT_COLOURS.len() - 1)][0])
+}
+
+/// A quant's three `RGBPalette` colours.
+pub fn quant_palette(q: usize) -> [[f32; 3]; 3] {
+    QUANT_COLOURS[q.min(QUANT_COLOURS.len() - 1)].map(rgb)
+}
+
+#[cfg(test)]
+mod quant_tests {
+    #[test]
+    fn rows_pick_the_coarsest_quant() {
+        assert_eq!(super::quant_of(3.0, 500.0), 0); // 4th
+        assert_eq!(super::quant_of(2.5, 500.0), 1); // 8th
+        assert_eq!(super::quant_of(1.0 / 3.0, 500.0), 2); // 12th
+        assert_eq!(super::quant_of(0.25, 500.0), 3); // 16th
+        // As in Nightmare Vision, a 20th's row (9.6) rounds off it: never 20th.
+        assert_ne!(super::quant_of(0.2, 500.0), 4);
+        assert_eq!(super::quant_of(0.125, 500.0), 6); // 32nd
+    }
+}
+
 /// Psych's `RGBPalette` shader: each pixel's red, green and blue channels
 /// weigh the palette's three colours (`min(r*R + g*G + b*B, 1)`), alpha kept.
 fn recolor_rgb(img: &mut image::RgbaImage, pal: [[f32; 3]; 3]) {

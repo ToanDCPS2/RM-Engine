@@ -38,6 +38,9 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Result<Value, String> {
         Add => match (a, b) {
             (Value::Str(_), _) | (_, Value::Str(_)) => Value::from(format!("{a}{b}")),
             (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(*y)),
+            // Haxe's dynamic `+` with something that isn't a number (an array, an
+            // object) writes both out, as HScript does.
+            _ if a.as_f64().is_none() || b.as_f64().is_none() => Value::from(format!("{a}{b}")),
             _ => num_result(num(a)? + num(b)?, ints),
         },
         Sub => match (a, b) {
@@ -437,6 +440,18 @@ pub fn method(i: &mut Interp, h: &mut dyn Host, v: &Value, name: &str, args: Vec
             })
         }
         Value::Int(_) | Value::Float(_) | Value::Bool(_) if name == "toString" => Ok(Value::from(v.to_string())),
+        // Haxe's `f.bind(a, b)`: a function with those first arguments filled in
+        // (`_` placeholders aren't kept: a later argument fills the next free spot).
+        Value::Func(_) | Value::Native(_) if name == "bind" => {
+            let f = v.clone();
+            let bound = args;
+            let native: Rc<crate::value::NativeFn> = Rc::new(move |i: &mut Interp, h: &mut dyn Host, this: Option<&Value>, rest: Vec<Value>| {
+                let mut all = bound.clone();
+                all.extend(rest);
+                i.call_value(h, &f, this, all)
+            });
+            Ok(Value::Native(native))
+        }
         other => Err(format!("{} has no method {name}", other.type_name())),
     }
 }

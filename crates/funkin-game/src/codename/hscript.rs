@@ -44,12 +44,14 @@ const CALLBACKS: &[(&str, usize)] = &[
     ("onPlayerHit", 1),
     ("onDadHit", 1),
     ("onPlayerMiss", 1),
+    ("onEvent", 1),
+    ("onPostEvent", 1),
     ("destroy", 0),
 ];
 
 /// Codename callbacks the layer doesn't run yet (named in the report).
 const LATER_CALLBACKS: &[&str] = &[
-    "onEvent", "onPostEvent", "onStartCountdown", "onCountdown", "onPostCountdown", "onSongEnd", "onPostNoteHit", "onPostPlayerMiss", "onGameOver", "onGamePause", "onStrumCreation",
+    "onStartCountdown", "onCountdown", "onPostCountdown", "onSongEnd", "onPostNoteHit", "onPostPlayerMiss", "onGameOver", "onGamePause", "onStrumCreation",
     "onNoteCreation", "onPostStrumCreation", "onPostNoteCreation", "onCharacterChange", "onRatingUpdate", "onSubstateOpen", "onSubstateClose", "onFocus", "onFocusLost", "draw", "postDraw",
     "onBopZoom", "onPostBopZoom", "onVocalsResync", "onStageNodeParsed", "onStageXMLParsed",
 ];
@@ -60,11 +62,13 @@ const SUPPORTED: &[&str] = &[
     "camFollow", "camGame", "camHUD", "strumLines", "curCameraTarget", "defaultCamZoom", "curBeat", "curStep", "curMeasure", "curBeatFloat", "curStepFloat", "boyfriend", "dad", "gf", "downscroll",
     "health", "playerStrums", "cpuStrums", "player", "cpu", "lerp", "cneGetPub", "cneSetPub", "cneStageProp", "add", "insert", "remove", "members", "camZooming", "scoreTxt", "missesTxt", "accuracyTxt",
     "healthBar", "healthBarBG", "iconP1", "iconP2", "cneGame", "cneCameras", "cneBlendMode", "cneWindow", "cneStage", "cneConductor", "cneOptions", "cneCoolUtil",
-    "cnePlayState", "songScore", "SONG", "difficulty", "variation", "opponentMode", "coopMode", "cneGetPath",
+    "cneFlags", "cneMusicBeatState", "introLength", "persistentDraw", "validScore", "cnePlayState", "songScore", "SONG", "difficulty", "variation", "opponentMode", "coopMode", "cneGetPath", "importScript", "cneCallPub",
+    "misses", "combo", "accuracy", "curRating", "inst", "vocals", "paused", "startingSong", "camZoomingInterval", "camZoomingStrength", "comboGroup", "splashHandler", "cneStringUtil",
+    "cneAxes", "cnePauseSub", "cneGameOverSub", "cneNote", "openSubState", "endSong", "disableScript", "accFormat", "cneTweenType", "deleteNote", "eventsTween",
 ];
 const SUPPORTED_CLASSES: &[&str] = &[
     "FlxG", "FlxTween", "FlxEase", "FlxColor", "FlxMath", "Math", "Std", "Reflect", "StringTools", "FlxTimer", "Json", "Paths", "FlxFlicker", "FlxTextBorderStyle", "CneSprite", "CneText",
-    "CneHudCamera", "CneShader", "CnePoint",
+    "CneHudCamera", "CneShader", "CnePoint", "FlxPoint", "FlxBackdrop", "FlxTiledSprite", "FlxBar", "FlxBarFillDirection", "FlxSound", "CneModSubState", "CneComboRating", "FlxSpriteGroup",
 ];
 
 /// Codename classes and globals → the Codename layer's stand-ins (`codename/CodenameScript.tape`).
@@ -82,6 +86,16 @@ const SHIMS: &[(&str, &str)] = &[
     ("window", "cneWindow"),
     ("bf", "boyfriend"),
     ("stage", "cneStage"),
+    ("FlxStringUtil", "cneStringUtil"),
+    ("FlxAxes", "cneAxes"),
+    ("PauseSubState", "cnePauseSub"),
+    ("GameOverSubstate", "cneGameOverSub"),
+    ("Note", "cneNote"),
+    ("ModSubState", "CneModSubState"),
+    ("FlxTweenType", "cneTweenType"),
+    ("Flags", "cneFlags"),
+    ("MusicBeatState", "cneMusicBeatState"),
+    ("ComboRating", "CneComboRating"),
 ];
 
 /// `FlxG.<field>` the layer stands in for (Codename's game and camera list).
@@ -96,6 +110,14 @@ const FLXG_SHIMS: &[(&str, &str)] = &[
     ("Conductor", "cneConductor"),
     ("Options", "cneOptions"),
     ("CoolUtil", "cneCoolUtil"),
+    ("FlxBar.LEFT_TO_RIGHT", "FlxBarFillDirection.LEFT_TO_RIGHT"),
+    ("FlxBar.RIGHT_TO_LEFT", "FlxBarFillDirection.RIGHT_TO_LEFT"),
+    ("FlxBar.TOP_TO_BOTTOM", "FlxBarFillDirection.TOP_TO_BOTTOM"),
+    ("FlxBar.BOTTOM_TO_TOP", "FlxBarFillDirection.BOTTOM_TO_TOP"),
+    ("FlxBar.HORIZONTAL_INSIDE_OUT", "FlxBarFillDirection.HORIZONTAL_INSIDE_OUT"),
+    ("FlxBar.HORIZONTAL_OUTSIDE_IN", "FlxBarFillDirection.HORIZONTAL_OUTSIDE_IN"),
+    ("FlxBar.VERTICAL_INSIDE_OUT", "FlxBarFillDirection.VERTICAL_INSIDE_OUT"),
+    ("FlxBar.VERTICAL_OUTSIDE_IN", "FlxBarFillDirection.VERTICAL_OUTSIDE_IN"),
 ];
 
 /// Haxe words that aren't variables.
@@ -104,7 +126,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// Classes Codename's HScript has without an import, that the engine has too.
-const PRESET: &[&str] = &["flixel.FlxG", "flixel.util.FlxTimer", "flixel.tweens.FlxTween", "flixel.tweens.FlxEase", "flixel.util.FlxColor", "flixel.math.FlxMath"];
+const PRESET: &[&str] = &["flixel.group.FlxSpriteGroup", "flixel.FlxG", "flixel.util.FlxTimer", "flixel.tweens.FlxTween", "flixel.tweens.FlxEase", "flixel.util.FlxColor", "flixel.math.FlxMath"];
 
 /// Keywords before a top-level `var` / `function` that the class form drops.
 const MODIFIERS: &[&str] = &["public", "static", "private", "override", "inline", "dynamic"];
@@ -207,6 +229,84 @@ fn flxg_shims(src: &str) -> String {
     out
 }
 
+/// The `public` / `static` functions a script declares, with how many
+/// parameters each takes (Codename shares them with every script).
+pub fn public_funcs(src: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(toks) = lex(src.trim_start_matches('\u{feff}')) else { return out };
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if ["(", "[", "{"].iter().any(|o| is(t, o)) {
+            depth += 1;
+        } else if [")", "]", "}"].iter().any(|o| is(t, o)) {
+            depth -= 1;
+        } else if depth == 0 && ident(t).is_some_and(|n| MODIFIERS.contains(&n)) {
+            let mut j = i;
+            let mut shared = false;
+            while j < toks.len() && ident(&toks[j]).is_some_and(|n| MODIFIERS.contains(&n)) {
+                shared |= matches!(ident(&toks[j]), Some("public" | "static"));
+                j += 1;
+            }
+            if shared && toks.get(j).and_then(ident) == Some("function") {
+                if let (Some(name), Some(open)) = (toks.get(j + 1).and_then(ident), toks.get(j + 2)) {
+                    if is(open, "(") {
+                        // Count the parameters: commas at the top level of the list.
+                        let (mut d, mut k, mut n, mut any) = (0, j + 3, 0usize, false);
+                        while k < toks.len() {
+                            let u = &toks[k];
+                            if is(u, ")") && d == 0 {
+                                break;
+                            }
+                            if ["(", "[", "{", "<"].iter().any(|o| is(u, o)) {
+                                d += 1;
+                            } else if [")", "]", "}", ">"].iter().any(|o| is(u, o)) {
+                                d -= 1;
+                            } else if d == 0 && is(u, ",") {
+                                n += 1;
+                            }
+                            any = true;
+                            k += 1;
+                        }
+                        out.insert(name.to_owned(), if any { n + 1 } else { 0 });
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A `.pack` event (name, script, params JSON, icon, UI script, split by
+/// `________PACKSEP________`) holds its script second; other files are the script.
+pub fn pack_script(p: &Path, text: String) -> String {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pack")) {
+        text.split("________PACKSEP________").nth(1).unwrap_or_default().to_owned()
+    } else {
+        text
+    }
+}
+
+/// `importScript("data/scripts/x")` calls with a literal path.
+pub fn imported_scripts(src: &str) -> BTreeSet<String> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"importScript\s*\(\s*["']([^"'\n]+)["']\s*\)"#).unwrap());
+    RE.captures_iter(src)
+        .map(|c| {
+            let p = c[1].trim().trim_start_matches("./").replace('\\', "/");
+            // `importScript("data/scripts/x.hx")` names the same script.
+            let lower = p.to_lowercase();
+            match ["hx", "hscript", "hxs", "hsc"].iter().find(|e| lower.ends_with(&format!(".{e}"))) {
+                Some(e) => p[..p.len() - e.len() - 1].to_owned(),
+                None => p,
+            }
+        })
+        .collect()
+}
+
 /// The `public` / `static` vars a script declares.
 pub fn public_vars(src: &str) -> BTreeSet<String> {
     strip_modifiers(src.trim_start_matches('\u{feff}')).map(|(_, p)| p).unwrap_or_default()
@@ -244,7 +344,23 @@ pub fn class_name(file: &str) -> String {
 /// The Haxe class for a Codename `.hx` script. `publics`: every `public` /
 /// `static` var of the mod's scripts; `scope` / `target`: `song` and song
 /// ids (comma-separated), or `stage` and its id.
+#[cfg(test)]
 pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet<String>, stage_names: &BTreeSet<String>) -> Result<Wrapped, String> {
+    wrap_with(src, file, scope, target, publics, &Default::default(), stage_names)
+}
+
+/// [`wrap`], with the mod's shared functions (`public function`, by
+/// parameter count): a script calling one it doesn't have calls the one
+/// that has it (`cneCallPub`).
+pub fn wrap_with(
+    src: &str,
+    file: &str,
+    scope: &str,
+    target: &str,
+    publics: &BTreeSet<String>,
+    pub_funcs: &std::collections::BTreeMap<String, usize>,
+    stage_names: &BTreeSet<String>,
+) -> Result<Wrapped, String> {
     let (src, own_publics) = strip_modifiers(src.trim_start_matches('\u{feff}'))?;
     let src = flxg_shims(&src);
     let src = src.as_str();
@@ -286,6 +402,7 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
     }
     names.extend(undeclared.iter().cloned());
     let shared = |n: &str| !names.contains(n) && (publics.contains(n) || own_publics.contains(n));
+    let pub_fn = |n: &str| !names.contains(n) && !shared(n) && pub_funcs.contains_key(n);
     // A stage script's sprites, by their XML `name` (Codename sets them as the script's vars).
     let staged = |n: &str| !names.contains(n) && !shared(n) && stage_names.contains(n);
     let rename = |n: &str| -> Option<String> {
@@ -295,6 +412,8 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
             Some(format!("cnepub_{n}"))
         } else if staged(n) {
             Some(format!("cnestage_{n}"))
+        } else if pub_fn(n) {
+            Some(format!("cnepubfn_{n}"))
         } else {
             SHIMS.iter().find(|(a, _)| *a == n).map(|(_, b)| (*b).to_owned())
         }
@@ -302,6 +421,7 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
     // The shared vars and stage sprites it names.
     let mut used_publics = BTreeSet::new();
     let mut used_staged = BTreeSet::new();
+    let mut used_fns = BTreeSet::new();
     for (k, t) in toks.iter().enumerate() {
         if let Some(n) = ident(t) {
             let after_dot = k > 0 && (is(&toks[k - 1], ".") || is(&toks[k - 1], "?."));
@@ -310,6 +430,9 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
             }
             if !after_dot && staged(n) {
                 used_staged.insert(n.to_owned());
+            }
+            if !after_dot && pub_fn(n) {
+                used_fns.insert(n.to_owned());
             }
         }
     }
@@ -345,6 +468,8 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
                 main.push_str(&text(src, &toks, r.clone(), &rename));
                 main.push('\n');
             }
+            // HScript keeps a function's last definition.
+            Item::Func(n, ..) if items.iter().filter(|x| matches!(x, Item::Func(m, ..) if m == n)).count() > 1 && !std::ptr::eq(it, items.iter().rev().find(|x| matches!(x, Item::Func(m, ..) if m == n)).unwrap()) => {}
             Item::Func(n, r, params) => {
                 funcs.push_str("    ");
                 funcs.push_str(&text(src, &toks, r.clone(), &rename));
@@ -367,6 +492,23 @@ pub fn wrap(src: &str, file: &str, scope: &str, target: &str, publics: &BTreeSet
         } else if LATER_CALLBACKS.contains(&name.as_str()) {
             w.later.insert(name.clone());
         }
+    }
+    // "HScript Call" events: any of its functions, by name, with string args.
+    if !defined.is_empty() {
+        adapters.push_str("    function cneCall(n, a) {\n        switch (n) {\n");
+        for (name, takes) in &defined {
+            let args: Vec<String> = (0..*takes).map(|i| format!("a[{i}]")).collect();
+            adapters.push_str(&format!("            case {}: return hx_{name}({});\n", quote(name), args.join(", ")));
+        }
+        adapters.push_str("        }\n        return null;\n    }\n\n");
+        let checks: Vec<String> = defined.iter().map(|(n, _)| format!("n == {}", quote(n))).collect();
+        adapters.push_str(&format!("    function cneHasFn(n) {{\n        return {};\n    }}\n\n", checks.join(" || ")));
+    }
+    // Other scripts' shared functions it calls.
+    for n in &used_fns {
+        let k = pub_funcs.get(n).copied().unwrap_or(0);
+        let params: Vec<String> = (0..k).map(|i| format!("a{i}")).collect();
+        adapters.push_str(&format!("    function cnepubfn_{n}({}) {{\n        return cneCallPub({}, [{}]);\n    }}\n\n", params.join(", "), quote(n), params.join(", ")));
     }
     let mut props = String::new();
     for n in &used_publics {
@@ -423,9 +565,9 @@ pub fn unsupported(tape: &str, class: &str) -> BTreeSet<String> {
     let mut i = 0;
     while i < b.len() {
         let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
-        if boundary && tape[i..].starts_with("self.") {
+        if boundary && b[i..].starts_with(b"self.") {
             let (w, end) = word(i + 5);
-            if !(w.is_empty() || w.starts_with("hx_") || w.starts_with("cnepub_") || w.starts_with("get_cnepub_") || w.starts_with("set_cnepub_") || w.starts_with("cnestage_") || w.starts_with("get_cnestage_") || SUPPORTED.contains(&w)) {
+            if !(w.is_empty() || w.starts_with("hx_") || w.starts_with("cnepub_") || w.starts_with("cnepubfn_") || w.starts_with("get_cnepub_") || w.starts_with("set_cnepub_") || w.starts_with("cnestage_") || w.starts_with("get_cnestage_") || SUPPORTED.contains(&w)) {
                 out.insert(w.to_owned());
             }
             i = end;
@@ -444,6 +586,184 @@ pub fn unsupported(tape: &str, class: &str) -> BTreeSet<String> {
     out
 }
 
+/// A sprite's own members: inside a script's class they stay the class's.
+const SPRITE_MEMBERS: &[&str] = &[
+    "x", "y", "width", "height", "alpha", "angle", "scale", "camera", "cameras", "visible", "members", "add", "insert", "remove", "kill", "revive",
+    "destroy", "update", "draw", "offset", "origin", "color", "flipX", "flipY", "antialiasing", "frames", "animation", "setPosition", "loadGraphic",
+    "updateHitbox", "makeGraphic", "screenCenter", "exists", "active", "scrollFactor", "graphic", "shader", "blend", "length", "forEach", "clear",
+];
+
+/// A script's top-level `class` declarations, cut out: (the rest, [(name, source)]).
+fn split_classes(src: &str) -> (String, Vec<(String, String)>) {
+    let b = src.as_bytes();
+    let (mut rest, mut classes) = (String::new(), vec![]);
+    let (mut i, mut last, mut depth) = (0usize, 0usize, 0i32);
+    let at_line_start = |i: usize| src[..i].rfind('\n').map_or(&src[..i], |n| &src[n + 1..i]).trim().is_empty();
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = src[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                continue;
+            }
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'c' if depth == 0 && src[i..].starts_with("class ") && at_line_start(i) => {
+                // Through the brace that closes it.
+                let Some(open) = src[i..].find('{').map(|o| i + o) else { break };
+                let (mut j, mut d) = (open, 0i32);
+                while j < b.len() {
+                    match b[j] {
+                        b'/' if b.get(j + 1) == Some(&b'/') => {
+                            while j < b.len() && b[j] != b'\n' {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        q @ (b'"' | b'\'') => {
+                            j += 1;
+                            while j < b.len() && b[j] != q {
+                                j += if b[j] == b'\\' { 2 } else { 1 };
+                            }
+                        }
+                        b'{' => d += 1,
+                        b'}' => {
+                            d -= 1;
+                            if d == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end = (j + 1).min(b.len());
+                let name: String = src[i + 6..].trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                rest.push_str(&src[last..i]);
+                classes.push((name, src[i..end].to_owned()));
+                // Keep the line count for error messages.
+                rest.push_str(&"\n".repeat(src[i..end].matches('\n').count()));
+                i = end;
+                last = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    rest.push_str(&src[last.min(b.len())..]);
+    (rest, classes)
+}
+
+/// A script's own class in Haxe for hx2tape: Codename's PlayState names in
+/// it are reached through a CodenameScript (`CodenameScript.cneCur()`).
+fn class_haxe(src: &str, classes: &[String]) -> Result<String, String> {
+    let src = flxg_shims(src);
+    let toks = lex(&src)?;
+    let raw = |k: usize| toks.get(k).map_or("", |t| &src[t.start..t.end]);
+    let mut own: HashSet<String> = HashSet::new();
+    let mut in_params = 0i32;
+    for k in 0..toks.len() {
+        let r = raw(k);
+        if ["var", "final", "function"].contains(&r) {
+            if let Some(n) = toks.get(k + 1).and_then(ident) {
+                own.insert(n.to_owned());
+            }
+            if r == "function" {
+                in_params = -1;
+            }
+        }
+        // A function's parameters, typed or not.
+        if in_params == -1 && r == "(" {
+            in_params = 1;
+            continue;
+        }
+        if in_params > 0 {
+            match r {
+                "(" => in_params += 1,
+                ")" => in_params -= 1,
+                _ => {
+                    if let Some(n) = ident(&toks[k]) {
+                        let prev = raw(k.wrapping_sub(1));
+                        if prev == "(" || prev == "," || prev == "?" {
+                            own.insert(n.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if toks.get(k + 1).is_some_and(|t| is(t, ":")) && raw(k.wrapping_sub(1)) != "case" {
+            if let Some(n) = ident(&toks[k]) {
+                if raw(k.wrapping_sub(1)) == "var" || raw(k.wrapping_sub(1)) == "?" || raw(k.wrapping_sub(1)) == "(" || raw(k.wrapping_sub(1)) == "," {
+                    own.insert(n.to_owned());
+                }
+            }
+        }
+    }
+    let shim_targets: HashSet<&str> = FLXG_SHIMS.iter().map(|(_, b)| *b).filter(|b| !b.contains('.')).collect();
+    let rename = |n: &str| -> Option<String> {
+        if own.contains(n) || classes.iter().any(|c| c == n) || SPRITE_MEMBERS.contains(&n) {
+            None
+        } else if SUPPORTED.contains(&n) || shim_targets.contains(n) {
+            Some(format!("CodenameScript.cneCur().{n}"))
+        } else {
+            None
+        }
+    };
+    Ok(text(&src, &toks, 0..toks.len(), &rename))
+}
+
+/// The translated class with each `hx_` function that names something the
+/// layer lacks emptied (it returns `none`), and those functions with what they
+/// use ("name (X, Y)").
+fn switch_off_functions(tape: &str, class: &str, classes: &[String]) -> (String, Vec<String>) {
+    let lines: Vec<&str> = tape.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut off = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let name = l.strip_prefix("    fn hx_").map(|r| r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>());
+        if let (Some(name), true) = (name, l.trim_end().ends_with('{')) {
+            if let Some(len) = lines[i + 1..].iter().position(|x| *x == "    }") {
+                let body = lines[i + 1..i + 1 + len].join("\n");
+                let mut missing = unsupported(&body, class);
+                missing.retain(|m| !classes.contains(m));
+                if !missing.is_empty() {
+                    let list = missing.into_iter().collect::<Vec<_>>().join(", ");
+                    out.push(format!("    // Off: uses {list}, which RM Engine's Codename layer doesn't have yet."));
+                    out.push(l.to_owned());
+                    out.push("        return none;".into());
+                    out.push("    }".into());
+                    off.push(format!("{name} ({list})"));
+                    i += len + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(l.to_owned());
+        i += 1;
+    }
+    let mut s = out.join("\n");
+    if tape.ends_with('\n') {
+        s.push('\n');
+    }
+    (s, off)
+}
+
 /// A script to translate: its path in the mod, and where it's on.
 pub struct Script {
     pub rel: String,
@@ -455,12 +775,32 @@ pub struct Script {
 
 /// Translate the scripts into `scripts/codename/`; returns (translated, on).
 pub fn convert(ctx: &mut Ctx, scripts: &[Script]) -> (usize, usize) {
-    let read = |p: &Path| fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
-    // Every shared var, from every script (Codename shares them all).
+    let read = |p: &Path| fs::read(p).map(|b| pack_script(p, String::from_utf8_lossy(&b).into_owned()));
+    // Scripts `importScript` brings in (`data/scripts/x`): on once a script
+    // that's on imports them (scope `import`).
+    let mut scripts: Vec<Script> = scripts.iter().map(|s| Script { rel: s.rel.clone(), scope: s.scope, target: s.target.clone(), stage_names: s.stage_names.clone() }).collect();
+    let mut k = 0;
+    while k < scripts.len() {
+        if let Ok(t) = read(&ctx.src.join(&scripts[k].rel)) {
+            for path in imported_scripts(&t) {
+                let found = ["hx", "hscript", "hxs", "hsc"].iter().map(|e| format!("{path}.{e}")).find(|r| ctx.src.join(r).is_file());
+                if let Some(rel) = found {
+                    if !scripts.iter().any(|s| s.rel.eq_ignore_ascii_case(&rel)) {
+                        scripts.push(Script { rel, scope: "import", target: String::new(), stage_names: Default::default() });
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    let scripts = &scripts;
+    // Every shared var and function, from every script (Codename shares them all).
     let mut publics = BTreeSet::new();
+    let mut pub_funcs = std::collections::BTreeMap::new();
     for s in scripts {
         if let Ok(t) = read(&ctx.src.join(&s.rel)) {
             publics.extend(public_vars(&t));
+            pub_funcs.extend(public_funcs(&t));
         }
     }
     // The global script's shared vars: it isn't run yet, but its literal defaults are
@@ -484,13 +824,19 @@ pub fn convert(ctx: &mut Ctx, scripts: &[Script]) -> (usize, usize) {
             }
         };
         let class = class_name(rel);
-        // Classes a script declares (custom menus, button sprites) aren't supported yet.
-        if let Some(c) = text.lines().map(str::trim_start).find_map(|l| l.strip_prefix("class ")) {
-            let name: String = c.chars().take_while(|ch| ch.is_alphanumeric() || *ch == '_').collect();
-            ctx.note("Scripts", format!("{rel}: not translated: it declares its own class ({name}), which isn't supported yet"));
-            continue;
-        }
-        let tape = wrap(&text, rel, s.scope, &s.target, &publics, &s.stage_names).and_then(|w| hx2tape::translate(&w.haxe, rel).map(|t| (t, w)));
+        // Classes the script declares (a sprite of its own, a helper): beside its class.
+        let (text, own_classes) = split_classes(&text);
+        let class_names: Vec<String> = own_classes.iter().map(|(n, _)| n.clone()).collect();
+        let tape = wrap_with(&text, rel, s.scope, &s.target, &publics, &pub_funcs, &s.stage_names)
+            .and_then(|mut w| {
+                for (_, c) in &own_classes {
+                    w.haxe.push('\n');
+                    w.haxe.push_str(&class_haxe(c, &class_names)?);
+                    w.haxe.push('\n');
+                }
+                Ok(w)
+            })
+            .and_then(|w| hx2tape::translate(&w.haxe, rel).map(|t| (t, w)));
         let (t, w) = match tape {
             Ok(x) => x,
             Err(e) => {
@@ -498,7 +844,14 @@ pub fn convert(ctx: &mut Ctx, scripts: &[Script]) -> (usize, usize) {
                 continue;
             }
         };
-        let missing = unsupported(&t, &class);
+        // What the script's own class uses (its classes' fields aside).
+        let split_at = class_names.iter().filter_map(|c| t.find(&format!("\nclass {c}"))).min().unwrap_or(t.len());
+        let (main_part, classes_part) = t.split_at(split_at);
+        // A function using something the layer lacks is switched off on its own.
+        let (main_part, fn_off) = switch_off_functions(main_part, &class, &class_names);
+        let t = format!("{main_part}{classes_part}");
+        let mut missing = unsupported(&main_part, &class);
+        missing.retain(|m| !class_names.contains(m));
         // hx2tape's header is about the game's own scripts.
         let body: String = t.lines().skip_while(|l| l.starts_with("// ")).collect::<Vec<_>>().join("\n");
         let mut head = format!("// {rel} in Mixtape, translated by RM Engine from the Codename Engine mod's HScript.\n// Edit freely. Codename's PlayState names (`camFollow`, `strumLines`, ...) are the engine's CodenameScript.\n");
@@ -516,7 +869,7 @@ pub fn convert(ctx: &mut Ctx, scripts: &[Script]) -> (usize, usize) {
             continue;
         }
         done += 1;
-        let mut line = format!("{rel}: translated");
+        let mut line = format!("{rel}: translated{}", if s.scope == "import" { " (runs where importScript brings it in)" } else { "" });
         if missing.is_empty() {
             on += 1;
             if !w.callbacks.is_empty() {
@@ -524,6 +877,9 @@ pub fn convert(ctx: &mut Ctx, scripts: &[Script]) -> (usize, usize) {
             }
         } else {
             line.push_str(&format!(", but off: uses {}", missing.iter().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if !fn_off.is_empty() {
+            line.push_str(&format!("; functions off: {}", fn_off.join("; ")));
         }
         if !w.later.is_empty() {
             line.push_str(&format!("; callbacks not run yet: {}", w.later.iter().cloned().collect::<Vec<_>>().join(", ")));

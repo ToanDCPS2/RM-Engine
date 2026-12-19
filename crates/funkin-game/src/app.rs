@@ -663,6 +663,7 @@ impl App {
             leather_health_bar: s.leather_hud,
             strumline_bg: s.strumline_background as f32 / 100.0,
             note_splashes: s.note_splashes,
+            quant_notes: s.quant_notes,
             zoom_camera: s.zoom_camera,
             subtitles: s.subtitles,
             naughty: s.naughtyness,
@@ -790,6 +791,13 @@ impl App {
         if !scene.may_pause() {
             return;
         }
+        // A script's own pause screen (`onPause` cancelled, then `openSubState`).
+        if let (Some(scene), Some(l)) = (self.play.as_mut(), self.loaded.as_mut()) {
+            if scene.script_pause(&mut l.gfx, &self.audio) {
+                return;
+            }
+        }
+        let Some(scene) = &self.play else { return };
         self.audio.set_paused(true);
         let kind = if scene.video_playing() {
             crate::pause::PauseKind::Cutscene
@@ -1950,8 +1958,15 @@ impl App {
                 }
                 return;
             }
-            if !repeat && self.settings.controls.is(Control::CutsceneAdvance, code) {
-                scene.cutscene_advance();
+            if self.settings.controls.is(Control::CutsceneAdvance, code) {
+                if !repeat {
+                    scene.cutscene_advance();
+                }
+                // A script's own dialogue (`isInCutscene`) takes the advance key:
+                // it doesn't also pause (Escape still does).
+                if scene.script_cutscene() {
+                    return;
+                }
             }
             if scene.in_conversation() && self.settings.controls.is(Control::Accept, code) {
                 if !repeat {
@@ -2101,6 +2116,7 @@ impl App {
 
     fn frame(&mut self) {
         let now = Instant::now();
+        frame_time(2, now);
         let dt = self.last_frame.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).min(0.1);
         self.last_frame = Some(now);
         // Pause on Unfocus: everything stands still until focus returns.
@@ -2150,7 +2166,10 @@ impl App {
             let l = self.loaded.as_mut().unwrap();
             let skin = if scene.note_style == l.skin.id { &l.skin } else { l.skins.get(&scene.note_style).unwrap_or(&l.skin) };
             scene.set_pad_connected(self.pads.connected());
-            match scene.update(&mut l.gfx, &self.audio, skin) {
+            let t0 = Instant::now();
+            let out = scene.update(&mut l.gfx, &self.audio, skin);
+            frame_time(0, t0);
+            match out {
                 PlayOutcome::Running => {}
                 PlayOutcome::Restart => {
                     let (req, practice) = (scene.request.clone(), scene.practice());
@@ -2451,7 +2470,9 @@ impl App {
                 GameState::Play(_) => {
                     if let Some(scene) = &self.play {
                         let skin = if scene.note_style == l.skin.id { &l.skin } else { l.skins.get(&scene.note_style).unwrap_or(&l.skin) };
+                        let t0 = Instant::now();
                         scene.draw(gfx, skin, font, fonts.vcr.as_ref());
+                        frame_time(1, t0);
                         if let Some(g) = &self.ghost {
                             let skin = if g.note_style == l.skin.id { &l.skin } else { l.skins.get(&g.note_style).unwrap_or(&l.skin) };
                             g.draw_ghost(gfx, skin);
@@ -3160,3 +3181,32 @@ fn draw_fade(gfx: &mut Gfx, gradient: crate::gfx::TexId, f: &Fade, clock: f32) {
         }
     }
 }
+
+/// `RUSTED_MIC_FRAMETIME=1`: logs, every 5 s, the average play update (and
+/// the scripts' share), play draw (building the frame) and whole-frame times.
+pub(crate) fn frame_time(slot: usize, t0: Instant) {
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ACC: Mutex<([f64; 4], [u32; 4], Option<Instant>, Option<Instant>)> = Mutex::new(([0.0; 4], [0; 4], None, None));
+    if !*ON.get_or_init(|| std::env::var_os("RUSTED_MIC_FRAMETIME").is_some()) {
+        return;
+    }
+    let mut a = ACC.lock().unwrap();
+    if slot == 2 {
+        if let Some(prev) = a.3 {
+            a.0[2] += (t0 - prev).as_secs_f64();
+            a.1[2] += 1;
+        }
+        a.3 = Some(t0);
+        let start = *a.2.get_or_insert(t0);
+        if (t0 - start).as_secs_f32() >= 5.0 {
+            let avg = |i: usize| if a.1[i] == 0 { 0.0 } else { a.0[i] / a.1[i] as f64 * 1000.0 };
+            log::warn!("frametime: update {:.2} ms (scripts {:.2}), draw {:.2} ms, frame {:.2} ms ({} frames)", avg(0), avg(3), avg(1), avg(2), a.1[2]);
+            *a = ([0.0; 4], [0; 4], Some(t0), a.3);
+        }
+    } else {
+        a.0[slot] += t0.elapsed().as_secs_f64();
+        a.1[slot] += 1;
+    }
+}
+

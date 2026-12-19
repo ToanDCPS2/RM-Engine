@@ -23,7 +23,7 @@ charts with the original judgement, scoring, menus and options.
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.5.4b, an experimental pre-release. See *What's new in 0.5.4b* below.
+- **Version:** 0.5.4c, an experimental pre-release. See *What's new in 0.5.4c* below.
 - **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
@@ -45,6 +45,9 @@ charts with the original judgement, scoring, menus and options.
   and its contributors: the Forever Engine HUD is based on its code.
 - **Leather Engine** by [Leather128](https://github.com/Leather128/LeatherEngine)
   and its contributors: the Leather Engine HUD is based on its code.
+- **Nightmare Vision** by the [NMV Team](https://github.com/NMVTeam/NightmareVision)
+  and its contributors: Quant Notes follow its quant logic and colours
+  (`NoteUtil.getQuant` and `quantDefaultColors`).
 - **flixel-animate** by [MaybeMaru](https://github.com/MaybeMaru/flixel-animate):
   Adobe Animate texture atlases are drawn the way it draws them (the
   version the game pins), including `applyStageMatrix`.
@@ -118,6 +121,134 @@ way (see *Mods*).
   gamepads (tested through the game's own input path, not yet with a
   physical controller).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## What's new in 0.5.4c
+
+Fixes for GitHub issues [#3](https://github.com/ToanDCPS2/Rusted-Mic/issues/3), [#5](https://github.com/ToanDCPS2/Rusted-Mic/issues/5)–[#9](https://github.com/ToanDCPS2/Rusted-Mic/issues/9) and [#12](https://github.com/ToanDCPS2/Rusted-Mic/issues/12)–[#14](https://github.com/ToanDCPS2/Rusted-Mic/issues/14), much more of Codename Engine mods' scripting, custom note skins in converted mods, Quant Notes, and performance fixes.
+
+- **New: Installed tab in the mod browser.** It lists the mods installed
+  from GameBanana, newest first, and can be searched. An installed mod's
+  details now have an **Uninstall** button (click it twice to confirm).
+- Every button that removes a mod now says **Uninstall** instead of Delete
+  (the launcher's mod list and the in-game mods menu).
+- **New: Quant Notes** (Options > RM Engine, off by default). Notes are
+  coloured by where they fall in the measure (4ths, 8ths, 12ths, 16ths, ...)
+  with [Nightmare Vision](https://github.com/NMVTeam/NightmareVision)'s
+  quant logic and colours, drawn from Psych Engine's RGB note sheet (already
+  part of the first-time download); hold trails take their note's colour.
+  Pixel note styles keep their own notes.
+- **Fix:** Ugh Erect's rim light no longer lights up Boyfriend's mouth. An
+  Animate atlas character under a stage's rim-light shader is now flattened
+  first, so only the character's outline catches the light, not the edge of
+  every separate piece (mouth, arms, ...).
+- **Fix:** restarting a song skips its intro video and goes straight to the
+  song (Restart Song, a retry, changing difficulty).
+- **Fix (V-Slice converter):** `#if NAME || (...) #end` inside an expression
+  now reads as Haxe does (the condition is `NAME` alone), so scripts with
+  inline touch-control checks translate (V.S. Whitty X-PANSION's dialogue
+  and bonus-week menu). A script assigning a capitalised name it never
+  declared (`TEMPpauseButton = ...`, allowed in HScript) now gets that
+  variable instead of failing to compile (SMB Funk Mix's pause menu). The
+  conversion report now says why a script didn't compile.
+- **Fix:** a Psych mod character still drawn with Psych's old base-game
+  sheet (`Pico_FNF_assetss`, `tankmanCaptain`, `BOYFRIEND`, ...), which the
+  current game doesn't have, is now played by the base game's own Pico,
+  Tankman, Boyfriend and so on instead of falling back to Boyfriend.
+- **Fix: Psych mods zooming the camera out forever.** Event values reach
+  Lua scripts as text, so a script doing `setProperty('defaultCamZoom',
+  value1)` (Funkin' for Hire's "Set Cam Zoom", and many mods' like it) set
+  the zoom to `"0.9"`, which counted as 0: the camera eased toward zoom 0
+  until the stage vanished. Text numbers are now read as numbers there, as
+  Haxe does, for `defaultCamZoom`, `camGame.zoom`, `cameraSpeed`,
+  `camZoomingDecay` and `health`.
+- **Codename Engine mods: much more of their scripting runs.**
+  - **Event scripts** (`data/events/*.hx`, and `.pack` events) run in the
+    songs whose charts use that event, with `onEvent` / `onPostEvent`
+    (a cancel stops the event for every script). Codename's own
+    **Camera Flash** and **HScript Call** events now work, and a chart's
+    "Change Character" maps onto the engine's character change.
+  - **Global scripts** (`data/global.hx`, `data/globals/`) run in every song
+    of the mod.
+  - **Note-type scripts** (`data/notes/*.hx`) run in the songs that use the
+    note type: `cancelAnim()`, a changed `healthGain` and a cancelled miss
+    reach the engine.
+  - **`importScript`** brings in `data/scripts/*` scripts, and scripts can
+    call each other's public functions.
+  - More of Codename's PlayState for scripts: `misses`, `combo`,
+    `accuracy`, `curRating`, `inst`, `vocals`, `startingSong`,
+    `eventsTween`, `disableScript()`, `FlxStringUtil`, `FlxAxes`,
+    `FlxTweenType`, `CoolUtil.flxeaseFromString`, `FlxBar`, `FlxBackdrop`,
+    `FlxPoint` and stand-ins for `comboGroup`, `PauseSubState` and
+    `GameOverSubstate` (custom menus still don't open).
+  - `camFollow` nudges last one frame, as in Codename (Bully's camera no
+    longer drifts off into the dark).
+  - Shader values set as fields (`shader.sat = 1`) set the uniform, and
+    `new FunkinShader(code)` takes the code itself.
+  - An extra strum line standing in the girlfriend's spot (a duet partner)
+    has its notes sung by that character, instead of being left out.
+  - Stage props keep their blend mode (`add`, `multiply`, `screen`,
+    `subtract`).
+- **Fix:** a shader whose global variable is set from the texture
+  coordinate (`vec2 fragCoord = openfl_TextureCoordv * ...;`, as in many
+  VHS and CRT shaders) no longer fills the screen with one colour.
+- Scripts' `camHUD.zoom` now sets the HUD's zoom (it settles back to it
+  after a bop), and `FlxG.scaleMode.scale` reads 1.
+- **Fix (Psych):** `isCameraOnForcedPos` works: while it's on, the chart's
+  camera moves are held (Darnell (Peter Mix)'s Middle Focus). `songMisses`
+  and `combo` read the song's real counts.
+- **Custom note skins in converted mods.**
+  - **Psych:** a song's `arrowSkin`, or the mod's own replacement for the
+    default note sheet, becomes the song's note style. Psych 0.7+ sheets
+    are coloured with Psych's default note colours, unless the song turns
+    the RGB colouring off.
+  - **Codename:** the mod's `game/notes/default` sheet, and sheets that
+    scripts set in `onNoteCreation` / `onStrumCreation`, become the songs'
+    note styles.
+  - **V-Slice:** a note kind's `noteStyleId` draws its notes in that style,
+    and a script can give a single note its own art (`note.frames = ...`
+    with `animation.addByPrefix` / `play`, as in Indie Cross's bone notes).
+  - The receptors sit where Psych and Codename put them, right under the
+    notes. Mods converted before this need converting again.
+- **Codename custom health bars:** the mod's `game/healthBar` image replaces
+  the bar, `setGraphicSize` / `updateHitbox` on the bar and its frame work as
+  in Flixel, a frame added above the bar is drawn over it, and the icons
+  follow a resized bar. Codename scripts that define their own classes now
+  run, and a script function that uses something unsupported is switched
+  off on its own instead of the whole script.
+- **Fix: a sheet listing the same frame name twice** (LittleBigPlanet's
+  Boyfriend) no longer mixes two poses in one animation; the first one
+  wins, as in Flixel.
+- **Fix (performance): Psych sprites piling up.** A Lua script that remakes
+  the same sprite tag every frame (Vs BorraBodrio's health bar) now replaces
+  the old sprite, as Psych does, instead of stacking a new one each frame;
+  the frame rate no longer sinks over the song.
+- **Fix (performance): V-Slice scripts reading `currentChart`.** It rebuilt
+  every note of the chart on each read; scripts reading it every frame
+  (Indie Cross) cost about 5 ms a frame. It's built once now (Indie Cross's
+  Sansational went from ~190 to ~1200 FPS here).
+- `RUSTED_MIC_FRAMETIME=1` logs how long gameplay updates, scripts and
+  frames take, every 5 seconds.
+- **Codename stage `skew`, `zoomFactor` and `flipY`** are converted: skewed
+  props (Bully's window shadows, Darnell Peter's) lean as in Codename, and a
+  prop with a zoom factor zooms less (or not at all) with the camera. Mods
+  converted before this need converting again.
+- **V-Slice: Whitty X-PANSION's dialogue works.** Scripts get
+  `FunkinTypeText` (typed text with its sounds and callbacks), `FlxSave`
+  (kept for the session, not written to disk yet), `IntervalShake`, Haxe's
+  `List`, `SortUtil.defaultsThenAlphabetically`, `ModStore.stores` and
+  `Function.bind`. Text a script adds to the stage is drawn in the world
+  (in its speech bubble), word-wrapped to its width, and a script font can
+  be named as Flixel takes it (`"PhantomMuff 1.5"`). An FlxText colour's
+  alpha is ignored, as in Flixel.
+- **Fix: Enter paused the game during a script's dialogue.** While a script
+  has `isInCutscene` set, the advance keys go to the cutscene; Escape still
+  pauses.
+- **V-Slice: SMB Funk Mix's HUD and pause screen.** A script's `onPause`
+  that cancels and opens its own substate replaces the pause menu.
+  `Countdown.pauseCountdown()` / `resumeCountdown()`, `FlxMath.wrap()` and
+  `FlxG.stage.window` (read-only; scripts can't move or resize the window)
+  are available. In Haxe-style scripts a Bool in arithmetic counts as 0 or 1
+  (`(h - 60) * !down`), and `+` with an array or object writes both out.
 
 ## What's new in 0.5.4b
 
@@ -840,8 +971,8 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RMEngine-0.5.4b-windows-x64.zip` (`RMEngine.exe`).
-   - Linux: `RMEngine-0.5.4b-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
+   - Windows: `RMEngine-0.5.4c-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.5.4c-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).

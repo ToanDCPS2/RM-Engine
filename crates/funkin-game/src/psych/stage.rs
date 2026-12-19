@@ -41,6 +41,12 @@ struct Prop {
     flip_x: bool,
     pixel: bool,
     color: Option<String>,
+    /// A blend mode name (from the Codename converter).
+    blend: Option<String>,
+    /// Codename's skew (degrees), `zoomfactor` and `flipY`.
+    skew: [f64; 2],
+    zoom_factor: f64,
+    flip_y: bool,
     /// (name, prefix, fps, loop, indices, offsets).
     anims: Vec<(String, String, f64, bool, Vec<i32>, [f64; 2])>,
     first_anim: Option<String>,
@@ -66,6 +72,10 @@ impl Prop {
             flip_x: false,
             pixel: false,
             color: None,
+            blend: None,
+            skew: [0.0, 0.0],
+            zoom_factor: 1.0,
+            flip_y: false,
             anims: vec![],
             first_anim: None,
             dance_every: 0.0,
@@ -258,6 +268,10 @@ fn json_prop(o: &Value, i: usize, ty: &str) -> Prop {
     // From the Codename converter (`codename::stage`), which builds this JSON.
     p.centred_scale = o.get("_centredScale").and_then(Value::as_bool).unwrap_or(false);
     p.dance_every = o.get("_danceEvery").and_then(num).unwrap_or(0.0);
+    p.blend = o.get("blend").map(text).filter(|b| !b.is_empty());
+    p.skew = pair(o.get("skew"), [0.0, 0.0]);
+    p.zoom_factor = o.get("zoomFactor").and_then(num).unwrap_or(1.0);
+    p.flip_y = o.get("flipY").and_then(Value::as_bool).unwrap_or(false);
     p
 }
 
@@ -306,6 +320,18 @@ fn prop_json(ctx: &mut Ctx, stage: &str, p: &Prop, z: i32, library: Option<&str>
     }
     if let Some(c) = &p.color {
         v["color"] = json!(c);
+    }
+    if let Some(b) = &p.blend {
+        v["blend"] = json!(b);
+    }
+    if p.skew != [0.0, 0.0] {
+        v["skew"] = json!(p.skew);
+    }
+    if p.zoom_factor != 1.0 {
+        v["zoomFactor"] = json!(p.zoom_factor);
+    }
+    if p.flip_y {
+        v["flipY"] = json!(true);
     }
     if !p.anims.is_empty() {
         let sx = p.scale[0].abs().max(1e-6);

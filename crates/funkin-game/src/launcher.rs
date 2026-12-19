@@ -101,7 +101,7 @@ enum Hit {
     ModDown(usize),
     ModRow(usize),
     ModConvert(usize),
-    /// A mod's "Delete" button, and its dialog's answers.
+    /// A mod's "Uninstall" button, and its dialog's answers.
     ModDelete(usize),
     DeleteYes,
     DeleteNo,
@@ -277,7 +277,7 @@ impl Launcher {
         self.notice = Some((text, self.time));
     }
 
-    /// Delete mod `i` (its folder, for good).
+    /// Uninstall mod `i` (its folder, for good).
     fn delete_mod(&mut self, i: usize) {
         let Some(m) = self.mods.get(i) else { return };
         let (folder, title) = (m.folder.clone(), m.title.clone());
@@ -286,9 +286,9 @@ impl Launcher {
                 self.mods.remove(i);
                 self.on.remove(i);
                 self.icons.remove(i);
-                self.notice = Some((format!("Deleted \"{title}\""), self.time));
+                self.notice = Some((format!("Uninstalled \"{title}\""), self.time));
             }
-            Err(e) => self.notice = Some((format!("Couldn't delete \"{title}\": {e}"), self.time)),
+            Err(e) => self.notice = Some((format!("Couldn't uninstall \"{title}\": {e}"), self.time)),
         }
     }
 
@@ -358,14 +358,14 @@ impl Launcher {
         [MODS_X + 14.0, self.mod_row_y(i) + (MOD_ROW - 26.0) / 2.0, 26.0, 26.0]
     }
 
-    /// A mod's "Delete" button, left of its other buttons.
+    /// A mod's "Uninstall" button, left of its other buttons.
     fn delete_rect(&self, i: usize) -> [f32; 4] {
         let right = match self.mods[i].kind {
             ModKind::Rm => 92.0,
             k if k.convertible() => 120.0,
             _ => 14.0,
         };
-        [MODS_X + MODS_W - right - 66.0, self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0, 62.0, 30.0]
+        [MODS_X + MODS_W - right - 86.0, self.mod_row_y(i) + (MOD_ROW - 30.0) / 2.0, 82.0, 30.0]
     }
 
     /// A V-Slice or Psych mod's "Convert" button.
@@ -930,10 +930,10 @@ impl Launcher {
         gfx.rect(r[0], r[1], r[2], r[3], [0.09, 0.08, 0.08, 1.0]);
         outline(gfx, r, 2.0, DANGER);
         let (x, y) = (r[0] + 28.0, r[1] + 22.0);
-        let title = self.fit(gfx, true, &format!("Delete \"{}\"?", m.title), 28.0, r[2] - 56.0);
+        let title = self.fit(gfx, true, &format!("Uninstall \"{}\"?", m.title), 28.0, r[2] - 56.0);
         self.text(gfx, true, &title, x, y, 28.0, STEEL);
         let folder = self.fit(gfx, false, &format!("mods/{}", m.folder), 18.0, r[2] - 56.0);
-        let lines = ["Its folder is deleted for good. This can't be undone:", folder.as_str(), "", "Your scores and settings are kept."];
+        let lines = ["Its folder is removed for good. This can't be undone:", folder.as_str(), "", "Your scores and settings are kept."];
         for (k, l) in lines.iter().enumerate() {
             let c = if k == 3 { DIM } else { [0.80, 0.78, 0.76, 1.0] };
             self.text(gfx, false, l, x, y + 52.0 + k as f32 * 26.0, 18.0, c);
@@ -941,7 +941,7 @@ impl Launcher {
         let fill = if hot == Some(Hit::DeleteYes) { DANGER_HI } else { DANGER };
         gfx.rect(yes[0], yes[1], yes[2], yes[3], fill);
         outline(gfx, yes, 2.0, [0.0, 0.0, 0.0, 0.55]);
-        self.label(gfx, true, "Delete the mod", yes, 18.0, [1.0, 0.95, 0.93, 1.0]);
+        self.label(gfx, true, "Uninstall the mod", yes, 18.0, [1.0, 0.95, 0.93, 1.0]);
         self.button(gfx, no, "Cancel", 18.0, hot == Some(Hit::DeleteNo), false);
     }
 
@@ -1023,7 +1023,7 @@ impl Launcher {
                     self.button(gfx, self.convert_rect(i), "Convert", 15.0, hot == Some(Hit::ModConvert(i)), true);
                 }
                 if self.convert.is_none() {
-                    self.button(gfx, self.delete_rect(i), "Delete", 14.0, hot == Some(Hit::ModDelete(i)), false);
+                    self.button(gfx, self.delete_rect(i), "Uninstall", 14.0, hot == Some(Hit::ModDelete(i)), false);
                 }
                 gfx.rect(MODS_X + 12.0, y + MOD_ROW - 1.0, MODS_W - 24.0, 1.0, [1.0, 1.0, 1.0, 0.05]);
             }

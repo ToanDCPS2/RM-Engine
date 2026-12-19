@@ -53,6 +53,10 @@ pub struct PsychChart {
     sections: Vec<Section>,
     /// (time, name, value 1, value 2).
     pub events: Vec<(f64, String, String, String)>,
+    /// `arrowSkin`: a custom note sheet under `images/`.
+    pub arrow_skin: Option<String>,
+    /// `disableNoteRGB`, when the chart has it (Psych 0.7 and later).
+    pub disable_rgb: Option<bool>,
 }
 
 /// Read a chart file (or `events.json`, which has only events).
@@ -104,6 +108,8 @@ pub fn parse(input: &str) -> Result<PsychChart, String> {
         absolute_lanes,
         sections,
         events,
+        arrow_skin: opt("arrowSkin"),
+        disable_rgb: s.get("disableNoteRGB").and_then(Value::as_bool),
     })
 }
 
@@ -486,6 +492,28 @@ pub fn write_song(
     meta.play_data.ratings = diffs.iter().map(|d| (d.clone(), 0)).collect();
     meta.play_data.stage = stage.to_owned();
     meta.play_data.note_style = if pixel { "pixel".into() } else { "funkin".into() };
+    // A custom `arrowSkin` (Psych's own default sheets aside).
+    // A custom `arrowSkin`, or the mod's own replacement for Psych's default
+    // sheet (`noteSkins/NOTE_assets` from 0.7, `NOTE_assets` before).
+    let explicit = r.arrow_skin.as_deref().map(|k| k.trim().trim_end_matches(".png").replace('\\', "/")).filter(|k| {
+        let base = k.rsplit('/').next().unwrap_or(k).to_lowercase();
+        !k.is_empty() && base != "note_assets"
+    });
+    let default_key = if r.disable_rgb.is_some() { "noteSkins/NOTE_assets" } else { "NOTE_assets" };
+    let replaced = ctx.mod_images.iter().find(|k| k.eq_ignore_ascii_case(default_key)).cloned();
+    if let Some(skin) = explicit.or(replaced) {
+        if !pixel {
+            // Psych 0.7+ colours an `arrowSkin` sheet with its RGB shader unless the chart turns it off.
+            let rgb = r.disable_rgb == Some(false);
+            match crate::skin_convert::sparrow_style(&ctx.out, &skin, &skin, rgb) {
+                Ok(style) => {
+                    ctx.note("Songs", format!("{id}: note skin {skin}"));
+                    meta.play_data.note_style = style;
+                }
+                Err(e) => ctx.note("Songs", format!("{id}: note skin {skin} not converted: {e}")),
+            }
+        }
+    }
     let c = &mut meta.play_data.characters;
     c.player = player.clone();
     c.girlfriend = gf.clone();

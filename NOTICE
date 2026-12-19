@@ -9,5 +9,9 @@ licensed under the Apache License, Version 2.0. Ported from upstream commit
 Modifications: translated from Haxe to Rust; rendering, audio and scripting
 removed from the logic layer; input timing made timestamp-based.
 
+Quant Notes follow Nightmare Vision (https://github.com/NMVTeam/NightmareVision)
+by the NMV Team, licensed under the Apache License, Version 2.0: its quant
+row logic (NoteUtil.getQuant) and colours (quantDefaultColors).
+
 "Friday Night Funkin'" and its logo are trademarks of The Funkin' Crew Inc.
 No game assets (art, music, sound effects, charts) are included in this project.

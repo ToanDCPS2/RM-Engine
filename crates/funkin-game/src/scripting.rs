@@ -188,6 +188,9 @@ pub struct StrumState {
     pub note_angle: HashMap<usize, f32>,
     pub note_visible: HashMap<usize, bool>,
     pub hold_visible: HashMap<usize, bool>,
+    /// A note's own art (`note.frames = Paths.getSparrowAtlas(..)`, its
+    /// `animation.addByPrefix` and `play`): atlas (no extension), (name, prefix), playing.
+    pub note_art: HashMap<usize, (std::path::PathBuf, Vec<(String, String)>, Option<String>)>,
     /// `y` moves this frame (the engine places notes again every frame).
     pub dy: HashMap<usize, f32>,
     pub hold_dy: HashMap<usize, f32>,
@@ -232,6 +235,7 @@ impl Default for StrumState {
             note_angle: HashMap::new(),
             note_visible: HashMap::new(),
             hold_visible: HashMap::new(),
+            note_art: HashMap::new(),
             dy: HashMap::new(),
             hold_dy: HashMap::new(),
         }
@@ -363,6 +367,12 @@ pub struct HudElem {
     pub graphic: Option<crate::gfx::TexId>,
     /// `healthBar.barWidth` / `barHeight` set by a script.
     pub size: [Option<f32>; 2],
+    /// `setGraphicSize(w, h)`: the drawn size (scaled about the hitbox's
+    /// centre until `updateHitbox` makes it the hitbox, `fit`).
+    pub gsize: Option<[f32; 2]>,
+    pub fit: bool,
+    /// The bar as last drawn (icons ride on it), x and width.
+    pub drawn_x: std::cell::Cell<Option<[f32; 2]>>,
 }
 
 impl Default for HudElem {
@@ -386,6 +396,9 @@ impl Default for HudElem {
             removed: false,
             graphic: None,
             size: [None; 2],
+            gsize: None,
+            fit: false,
+            drawn_x: std::cell::Cell::new(None),
         }
     }
 }
@@ -481,6 +494,7 @@ const CLASSES: &[&str] = &[
     "PolymodHandler", "ScriptedMusicBeatSubState", "ScriptedMusicBeatState", "ScriptedFlxSubState", "ScriptedFlxState", "TitleState", "MainMenuState", "ResultState", "StoryMenuState", "OptionsState", "ControlsMenu", "Device", "FlxGamepadInputID", "InputItem", "FlxTransitionableState",
     // Psych mods' `runHaxeCode` (psych/PsychLua.tape).
     "PsychRuntime",
+    "SortUtil", "AttractState",
 ];
 
 /// Engine screens a script class can extend: made as a sprite group the
@@ -532,6 +546,10 @@ const K_SONGSEQ: u32 = 64;
 const K_SUBS: u32 = 65;
 /// `new FlxTweenManager()`: its tweens move only when the script calls `update`.
 const K_TWMGR: u32 = 66;
+/// A note's `animation` (its own art), by K_NOTE id.
+const K_NANIM: u32 = 69;
+/// `ModStore.stores`, the map behind `ModStore.get`.
+const K_MODSTORE: u32 = 70;
 /// `FlxTween.globalManager`'s id (its tweens have `mgr: None`).
 const GLOBAL_TWMGR: u64 = u64::MAX;
 const MAX_LANES: usize = funkin_core::constants::MAX_KEY_COUNT;
@@ -770,6 +788,8 @@ pub(crate) struct ScriptText {
     /// `fieldWidth` (0 = as wide as the text) and alignment: 0 left, 1 center, 2 right.
     field_width: f32,
     align: u8,
+    /// Added to the stage: drawn in the world with the game camera.
+    in_stage: bool,
 }
 
 /// State the host keeps between calls.
@@ -903,6 +923,8 @@ pub struct HostState {
     pub strum_inst: [Option<Value>; 2],
     /// The chart's notes (`currentChart.notes`) and scroll speed.
     pub chart_notes: Rc<Vec<funkin_core::song::SongNoteData>>,
+    /// `currentChart.notes`, built once per chart (scripts read `currentChart` every frame).
+    pub chart_notes_value: std::cell::RefCell<Option<(usize, Value)>>,
     pub scroll_speed: f64,
     /// What scripts did to the strumlines since the last update, for PlayState.
     pub strum_actions: Vec<StrumAction>,
@@ -937,6 +959,8 @@ pub struct HostState {
     pub in_countdown_set: bool,
     /// `Countdown.stopCountdown()`: no more countdown steps.
     pub stop_countdown: bool,
+    /// `Countdown.pauseCountdown()` / `resumeCountdown()`, for PlayState.
+    pub pause_countdown: Option<bool>,
     /// A note's chart data (`noteData`, `kind`, `getParam`), by K_NOTE id.
     pub note_info: HashMap<u64, Value>,
     /// Psych's per-note gameplay fields scripts set (`ignoreNote`,
@@ -1283,6 +1307,8 @@ const PSYCH_HSCRIPT: &str = "PsychHScript";
 /// a module only through the scripts extending it, on only in their own song.
 const CODENAME_CLASS: &str = include_str!("codename/CodenameScript.tape");
 const CODENAME_SCRIPT: &str = "CodenameScript";
+/// Stand-ins for V-Slice / Flixel classes the engine has no native version of.
+const VSLICE_EXTRAS: &str = include_str!("vslice_extras.tape");
 
 const CHAR_BASES: [&str; 7] = ["SparrowCharacter", "MultiSparrowCharacter", "AnimateAtlasCharacter", "MultiAnimateAtlasCharacter", "PackerCharacter", "BaseCharacter", "MultiAtlasCharacter"];
 
@@ -1294,6 +1320,9 @@ impl Scripts {
             log::warn!("script: {e}");
         }
         if let Err(e) = interp.load_tape(CODENAME_CLASS, "engine/CodenameScript.tape") {
+            log::warn!("script: {e}");
+        }
+        if let Err(e) = interp.load_tape(VSLICE_EXTRAS, "engine/VSliceExtras.tape") {
             log::warn!("script: {e}");
         }
         load_all(&mut interp, assets);
@@ -1826,7 +1855,7 @@ impl Scripts {
                 }
             } else if let Value::Host(HostRef { kind: K_STEXT, id }) = m {
                 if let Some(t) = self.state.texts.get(*id as usize) {
-                    Self::draw_text(gfx, t);
+                    Self::draw_text(gfx, t, crate::gfx::Affine::IDENTITY);
                 }
             } else if Ctx::group_id(m).is_some() {
                 self.draw_group(gfx, world, m);
@@ -1892,6 +1921,19 @@ impl Scripts {
                 audio.stop_sfx(id);
             }
         }
+    }
+
+    /// Note kinds whose script names a note style of their own (`noteStyleId`).
+    pub fn note_kind_styles(&self) -> Vec<(String, String)> {
+        self.state
+            .note_kinds
+            .iter()
+            .filter_map(|(k, (inst, _))| {
+                let Value::Instance(i) = inst else { return None };
+                let s = i.fields.borrow().get("noteStyleId").map(|v| v.to_string()).unwrap_or_default();
+                (!s.is_empty() && s != "null").then(|| (k.clone(), s))
+            })
+            .collect()
     }
 
     /// A note kind whose script animates the characters itself (`noAnim`).
@@ -2107,27 +2149,63 @@ impl Scripts {
     /// Script `FlxText`s (camCutscene).
     pub fn draw_texts(&self, gfx: &mut Gfx) {
         for t in &self.state.texts {
-            if t.added {
-                Self::draw_text(gfx, t);
+            if t.added && !t.in_stage {
+                Self::draw_text(gfx, t, crate::gfx::Affine::IDENTITY);
             }
         }
     }
 
-    fn draw_text(gfx: &mut Gfx, t: &ScriptText) {
+    /// Script `FlxText`s added to the stage, drawn over it with the game camera.
+    pub fn draw_stage_texts(&self, gfx: &mut Gfx, cam: &funkin_core::camera::GameCamera) {
+        use crate::gfx::{Affine, VIEW_H, VIEW_W};
+        let m = Affine::zoom_about(cam.zoom() as f32, VIEW_W / 2.0, VIEW_H / 2.0).then(&Affine::translate(-cam.scroll[0] as f32, -cam.scroll[1] as f32));
+        for t in &self.state.texts {
+            if t.added && t.in_stage {
+                Self::draw_text(gfx, t, m);
+            }
+        }
+    }
+
+    /// FlxText's word wrap: lines broken at spaces to fit `fieldWidth`.
+    fn wrap_lines(gfx: &mut Gfx, font: &crate::gfx::ttf::TtfFont, t: &ScriptText) -> Vec<String> {
+        let mut out = vec![];
+        let field = t.field_width - 4.0;
+        for line in t.text.lines() {
+            if t.field_width <= 0.0 || font.width(gfx, line, t.size) <= field {
+                out.push(line.to_owned());
+                continue;
+            }
+            let mut cur = String::new();
+            for word in line.split(' ') {
+                let next = if cur.is_empty() { word.to_owned() } else { format!("{cur} {word}") };
+                if !cur.is_empty() && font.width(gfx, &next, t.size) > field {
+                    out.push(std::mem::take(&mut cur));
+                    cur = word.to_owned();
+                } else {
+                    cur = next;
+                }
+            }
+            out.push(cur);
+        }
+        out
+    }
+
+    fn draw_text(gfx: &mut Gfx, t: &ScriptText, m: crate::gfx::Affine) {
         {
             let Some(font) = &t.font else { return };
             if !t.visible || t.alpha <= 0.001 || t.text.is_empty() {
                 return;
             }
-            gfx.set_transform(crate::gfx::Affine::IDENTITY);
+            gfx.set_transform(m);
             let lh = font.line_height(t.size);
             // FlxText keeps a 2px gutter around the text.
             let (x0, y0) = (t.x + 2.0, t.y + 2.0);
+            let lines = Self::wrap_lines(gfx, font, t);
             // Lines sit in the field (fieldWidth, or the widest line) by alignment.
-            let widths: Vec<f32> = t.text.lines().map(|l| font.width(gfx, l, t.size)).collect();
+            let widths: Vec<f32> = lines.iter().map(|l| font.width(gfx, l, t.size)).collect();
             let field = if t.field_width > 0.0 { t.field_width - 4.0 } else { widths.iter().copied().fold(0.0, f32::max) };
             for pass in 0..2 {
-                for (i, line) in t.text.lines().enumerate() {
+                for (i, line) in lines.iter().enumerate() {
                     let y = y0 + i as f32 * lh;
                     let x0 = x0 + match t.align {
                         1 => ((field - widths[i]) / 2.0).floor(),
@@ -2149,6 +2227,7 @@ impl Scripts {
                 }
             }
         }
+        gfx.set_transform(crate::gfx::Affine::IDENTITY);
     }
 
     pub fn draw_dialogue(&self, gfx: &mut Gfx) {
@@ -3856,12 +3935,17 @@ impl Ctx<'_> {
         }
     }
 
+    /// A font by file (`fonts/x.ttf`) or by name as Flixel takes it
+    /// (`"PhantomMuff 1.5"`, the file's name without `.ttf` / `.otf`).
     fn load_font(&self, file: &str) -> Option<Rc<crate::gfx::ttf::TtfFont>> {
-        self.assets.ttf_path(file).and_then(|p| crate::gfx::ttf::TtfFont::load(&p).ok()).map(Rc::new)
+        let has_ext = file.to_ascii_lowercase().ends_with(".ttf") || file.to_ascii_lowercase().ends_with(".otf");
+        let names: Vec<String> = if has_ext { vec![file.to_owned()] } else { vec![file.to_owned(), format!("{file}.ttf"), format!("{file}.otf")] };
+        names.iter().find_map(|n| self.assets.ttf_path(n)).and_then(|p| crate::gfx::ttf::TtfFont::load(&p).ok()).map(Rc::new)
     }
 
     fn new_text(&mut self, x: f64, y: f64, field_width: f64, text: String, size: f64) -> Value {
-        let font = self.load_font("nokiafc22.ttf").or_else(|| self.load_font("vcr.ttf"));
+        // Flixel's default font is Nokia Cellphone FC; the game ships VCR OSD Mono.
+        let font = self.load_font("nokiafc22.ttf").or_else(|| self.load_font("VCR_OSD_Mono.ttf"));
         self.state.texts.push(ScriptText {
             x: x as f32,
             y: y as f32,
@@ -3877,6 +3961,7 @@ impl Ctx<'_> {
             added: false,
             field_width: field_width.max(0.0) as f32,
             align: 0,
+            in_stage: false,
         });
         Value::Host(HostRef { kind: K_STEXT, id: self.state.texts.len() as u64 - 1 })
     }
@@ -3945,7 +4030,8 @@ impl Ctx<'_> {
             "alpha" => t.alpha = v.f().clamp(0.0, 1.0) as f32,
             "visible" => t.visible = v.truthy(),
             "borderSize" => t.border = v.f() as f32,
-            "color" => t.color = int_to_color(v.i()),
+            // FlxText's colour is RGB only (`to24Bit`): its alpha is ignored.
+            "color" => t.color = opaque(int_to_color(v.i())),
             "fieldWidth" => t.field_width = v.f().max(0.0) as f32,
             "alignment" => t.align = text_align(&v.to_string()),
             _ => {}
@@ -3970,7 +4056,7 @@ impl Ctx<'_> {
             t.size = arg(a, 1).f() as f32;
         }
         if a.len() > 2 && !arg(a, 2).is_null() {
-            t.color = int_to_color(arg(a, 2).i());
+            t.color = opaque(int_to_color(arg(a, 2).i()));
         }
         if a.len() > 3 && !arg(a, 3).is_null() {
             t.align = text_align(&arg(a, 3).to_string());
@@ -4036,6 +4122,16 @@ impl Ctx<'_> {
                 t.added = add;
             }
             return;
+        }
+        // A script class extending FlxText (`FunkinTypeText`): its text shows, and it updates.
+        if let Value::Instance(inst) = v {
+            if let Some(HostRef { kind: K_STEXT, id }) = inst.base_ref() {
+                if let Some(t) = self.state.texts.get_mut(id as usize) {
+                    t.added = add;
+                }
+                self.list_updatable(v, add);
+                return;
+            }
         }
         if let Some(g) = Self::group_id(v) {
             let Some(grp) = self.state.groups.get_mut(g) else { return };
@@ -4250,6 +4346,12 @@ impl Ctx<'_> {
                 _ => Value::Float(v),
             });
         }
+        // A runtime shader's uniform set as a field reads back as its value.
+        if s.class == crate::shaders::Class::Runtime {
+            if let Some(v) = s.uniform(field) {
+                return Some(if v.len() == 1 { Value::Float(v[0]) } else { Value::array(v.iter().map(|x| Value::Float(*x)).collect()) });
+            }
+        }
         drop(s);
         // `shader.uniformName` (a ShaderParameter / ShaderInput).
         let i = match self.state.param_names.iter().position(|n| n == field) {
@@ -4285,7 +4387,17 @@ impl Ctx<'_> {
             "blurredScreen" | "mask" | "lightMap" | "puddleMap" => {}
             _ => {
                 if !s.set_prop(field, n) {
-                    interp.warn_once(format!("{}.{field} is not available to scripts yet", s.name()));
+                    if s.class == crate::shaders::Class::Runtime {
+                        // A runtime shader's fields are its uniforms (Codename's
+                        // `shader.sat = 1`, as `setFloat("sat", 1)`).
+                        let v = match v {
+                            Value::Array(a) => a.borrow().iter().map(|x| if let Value::Bool(b) = x { *b as i32 as f64 } else { x.f() }).collect(),
+                            _ => vec![n],
+                        };
+                        s.set_uniform(field, v);
+                    } else {
+                        interp.warn_once(format!("{}.{field} is not available to scripts yet", s.name()));
+                    }
                 }
             }
         }
@@ -4466,6 +4578,8 @@ impl Ctx<'_> {
             ("FlxG", "random") => obj_random(),
             ("FlxG", "width") => Value::Int(1280),
             ("FlxG", "height") => Value::Int(720),
+            // The game draws at 1280x720 and the window scales the result.
+            ("FlxG", "scaleMode") => Value::object(vec![("scale", Value::object(vec![("x", Value::Float(1.0)), ("y", Value::Float(1.0))]))]),
             ("FlxG", "elapsed") => Value::Float(f64::from_bits(FLX_ELAPSED.load(std::sync::atomic::Ordering::Relaxed))),
             ("FlxG", "camera") => Value::Host(HostRef { kind: K_CAMERA, id: 0 }),
             ("FlxG", "signals") => Value::object(vec![
@@ -4475,16 +4589,33 @@ impl Ctx<'_> {
             ]),
             // `FlxG.stage.application.window.onKeyDownPrecise` / `onKeyUpPrecise`:
             // callbacks get (Flixel key code, modifier, timestamp).
-            ("FlxG", "stage") => Value::object(vec![(
-                "application",
-                Value::object(vec![(
+            ("FlxG", "stage") => Value::object(vec![
+                (
+                    "application",
+                    Value::object(vec![(
+                        "window",
+                        Value::object(vec![
+                            ("onKeyDownPrecise", Value::Host(HostRef { kind: K_UPDSIG, id: 3 })),
+                            ("onKeyUpPrecise", Value::Host(HostRef { kind: K_UPDSIG, id: 4 })),
+                        ]),
+                    )]),
+                ),
+                // `FlxG.stage.window`: scripts may read or tween it; the engine's
+                // window isn't moved or resized by scripts.
+                (
                     "window",
                     Value::object(vec![
-                        ("onKeyDownPrecise", Value::Host(HostRef { kind: K_UPDSIG, id: 3 })),
-                        ("onKeyUpPrecise", Value::Host(HostRef { kind: K_UPDSIG, id: 4 })),
+                        ("x", Value::Float(0.0)),
+                        ("y", Value::Float(0.0)),
+                        ("width", Value::Float(1280.0)),
+                        ("height", Value::Float(720.0)),
+                        ("title", Value::str("RM Engine")),
+                        ("fullscreen", Value::Bool(false)),
                     ]),
-                )]),
-            )]),
+                ),
+                ("stageWidth", Value::Float(1280.0)),
+                ("stageHeight", Value::Float(720.0)),
+            ]),
             // All connected pads act as one gamepad, id 0 (as the game reads them).
             ("FlxG", "gamepads") => {
                 let on = self.state.pad_connected;
@@ -4551,6 +4682,9 @@ impl Ctx<'_> {
             ("FlxG", "keys") => Value::Host(HostRef { kind: K_KEYS, id: 0 }),
             ("FlxG", "onMobile") => Value::Bool(false),
             ("PlayState", "instance") => Value::Host(HostRef { kind: K_PLAYSTATE, id: 0 }),
+            ("ModStore", "stores") => Value::Host(HostRef { kind: K_MODSTORE, id: 0 }),
+            // The attract screen's videos: RM Engine has no attract screen, so additions go nowhere.
+            ("AttractState", "VIDEO_PATHS") => Value::array(vec![]),
             ("Conductor", "instance") => Value::Host(HostRef { kind: K_CONDUCTOR, id: 0 }),
             ("Conductor", "beatHit") => Value::Host(HostRef { kind: K_BEATSIG, id: 0 }),
             ("Save", "instance") => save_instance(),
@@ -4795,6 +4929,23 @@ impl Ctx<'_> {
                 v
             }
             ("ModStore", "get") => self.state.mod_store.get(&arg(&a, 0).to_string()).cloned().unwrap_or(Value::Null),
+            // funkin.util.SortUtil: the defaults first (in their order), then the rest alphabetically.
+            ("SortUtil", "defaultsThenAlphabetically" | "defaultThenAlphabetically") => {
+                let defaults: Vec<String> = match arg(&a, 0) {
+                    Value::Array(v) => v.borrow().iter().map(|x| x.to_string()).collect(),
+                    _ => vec![],
+                };
+                let (x, y) = (arg(&a, 1).to_string(), arg(&a, 2).to_string());
+                let pos = |s: &str| defaults.iter().position(|d| d == s);
+                let o = match (pos(&x), pos(&y)) {
+                    (Some(i), Some(j)) => i.cmp(&j),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => x.to_lowercase().cmp(&y.to_lowercase()),
+                };
+                Value::Int(o as i64)
+            }
+            ("SortUtil", "alphabetically") => Value::Int(arg(&a, 0).to_string().to_lowercase().cmp(&arg(&a, 1).to_string().to_lowercase()) as i64),
             ("ModStore", "has" | "exists") => Value::Bool(self.state.mod_store.contains_key(&arg(&a, 0).to_string())),
             ("ModStore", "remove") => self.state.mod_store.remove(&arg(&a, 0).to_string()).unwrap_or(Value::Null),
             ("VersionUtil", "validateVersionStr" | "validateVersion") => Value::Bool(version_matches(&arg(&a, 0).to_string(), &arg(&a, 1).to_string())),
@@ -5108,6 +5259,15 @@ impl Ctx<'_> {
                 self.state.stop_countdown = true;
                 Value::Null
             }
+            // The countdown's steps stop (the song clock carries on, as in V-Slice).
+            ("Countdown", "pauseCountdown") => {
+                self.state.pause_countdown = Some(true);
+                Value::Null
+            }
+            ("Countdown", "resumeCountdown") => {
+                self.state.pause_countdown = Some(false);
+                Value::Null
+            }
             ("ModuleHandler", "getModule") => {
                 let id = arg(&a, 0).to_string();
                 self.state.modules.iter().find(|(m, _)| *m == id).map(|(_, v)| v.clone()).unwrap_or(Value::Null)
@@ -5352,6 +5512,12 @@ impl Ctx<'_> {
             ("FlxGraphic", "fromBitmapData") => arg(&a, 0),
             ("FlxAngle", "asRadians") => Value::Float(arg(&a, 0).f().to_radians()),
             ("FlxAngle", "asDegrees") => Value::Float(arg(&a, 0).f().to_degrees()),
+            // FlxMath.wrap(value, min, max): wrapped into min..=max.
+            ("FlxMath", "wrap") => {
+                let (v, lo, hi) = (arg(&a, 0).i(), arg(&a, 1).i(), arg(&a, 2).i());
+                let range = (hi - lo + 1).max(1);
+                Value::Int(lo + (v - lo).rem_euclid(range))
+            }
             ("FlxMath", "lerp") => Value::Float(arg(&a, 0).f() + (arg(&a, 1).f() - arg(&a, 0).f()) * arg(&a, 2).f()),
             // inBounds(value, min, max): a null bound is open.
             ("FlxMath", "inBounds") => {
@@ -6449,6 +6615,20 @@ impl Ctx<'_> {
     }
 
     fn stage_call(&mut self, method: &str, a: &[Value]) -> Option<Value> {
+        let stage_text = |v: &Value| match v {
+            Value::Host(HostRef { kind: K_STEXT, id }) => Some(*id as usize),
+            Value::Instance(i) => match i.base_ref() {
+                Some(HostRef { kind: K_STEXT, id }) => Some(id as usize),
+                _ => None,
+            },
+            _ => None,
+        };
+        if matches!(method, "add" | "addProp" | "insert") {
+            let v = if method == "insert" { arg(a, 1) } else { arg(a, 0) };
+            if let Some(t) = stage_text(&v).and_then(|i| self.state.texts.get_mut(i)) {
+                t.in_stage = true;
+            }
+        }
         match method {
             "add" | "addProp" => {
                 self.add_obj(&arg(a, 0), true);
@@ -6617,22 +6797,30 @@ impl Ctx<'_> {
             ),
             ("looped", Value::Bool(m.is_some_and(|m| m.looped))),
             ("scrollSpeed", Value::Float(st.scroll_speed)),
-            (
-                "notes",
-                Value::array(
-                    st.chart_notes
-                        .iter()
-                        .map(|n| {
-                            Value::object(vec![
-                                ("time", Value::Float(n.time)),
-                                ("data", Value::Int(n.data as i64)),
-                                ("length", Value::Float(n.length)),
-                                ("kind", n.kind().map(Value::str).unwrap_or(Value::Null)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
+            ("notes", {
+                let key = Rc::as_ptr(&st.chart_notes) as usize;
+                let mut cache = st.chart_notes_value.borrow_mut();
+                match &*cache {
+                    Some((k, v)) if *k == key => v.clone(),
+                    _ => {
+                        let v = Value::array(
+                            st.chart_notes
+                                .iter()
+                                .map(|n| {
+                                    Value::object(vec![
+                                        ("time", Value::Float(n.time)),
+                                        ("data", Value::Int(n.data as i64)),
+                                        ("length", Value::Float(n.length)),
+                                        ("kind", n.kind().map(Value::str).unwrap_or(Value::Null)),
+                                    ])
+                                })
+                                .collect(),
+                        );
+                        *cache = Some((key, v.clone()));
+                        v
+                    }
+                }
+            }),
         ])
     }
 
@@ -6648,6 +6836,8 @@ impl Ctx<'_> {
                 self.state.bound.iter().find(|b| matches!(b, Value::Instance(i) if i.base_ref() == Some(song))).cloned().unwrap_or(Value::Host(song))
             }
             "currentChart" => self.current_chart(),
+            // Tweens of the scroll speed scripts started through PlayState (none kept here).
+            "scrollSpeedTweens" | "cameraTweensPausedBySubState" => Value::array(vec![]),
             "camGame" | "camHUD" | "camCutscene" => Value::Host(HostRef { kind: K_CAMERA, id: match field {
                 "camGame" => 0,
                 "camHUD" => 1,
@@ -6687,6 +6877,8 @@ impl Ctx<'_> {
             "mayPauseGame" => Value::Bool(!self.state.no_pause),
             "isBotPlayMode" | "isBotplayMode" => Value::Bool(self.state.botplay),
             "songScore" => Value::Float(self.state.song_score),
+            // The song's live tallies (misses, combo, hits), for the Psych and Codename layers.
+            "rmTallies" => tallies_value(&self.state.tallies),
             "isPracticeMode" => Value::Bool(self.state.practice),
             "isChartingMode" | "isMinimalMode" | "disableKeys" | "isGamePaused" | "justUnpaused" | "startingSong" => Value::Bool(false),
             "subState" => self.state.sub_state.clone().unwrap_or(Value::Null),
@@ -7034,6 +7226,7 @@ impl Host for Ctx<'_> {
                     "sustainLength" => Some(Value::Float(v.sustain)),
                     "fullSustainLength" => Some(Value::Float(v.full_sustain)),
                     "scale" if !hold => Some(Value::Host(HostRef { kind: K_NSCALE, id: obj.id })),
+                    "animation" if !hold => Some(Value::Host(HostRef { kind: K_NANIM, id: obj.id })),
                     "holdNoteSprite" if !hold => Some(if v.has_hold { Value::Host(HostRef { kind: K_HOLD, id: obj.id }) } else { Value::Null }),
                     "zoom" => Some(Value::Float(1.0)),
                     "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" if !hold => {
@@ -7148,6 +7341,15 @@ impl Host for Ctx<'_> {
                     _ => return Ok(None),
                 })
             }
+            K_NANIM => {
+                let (side, idx) = ((obj.id >> 32) as usize & 1, (obj.id & 0xFFFF_FFFF) as usize);
+                let cur = self.state.strum[side].note_art.get(&idx).and_then(|a| a.2.clone());
+                Some(match field {
+                    "name" => cur.map(Value::from).unwrap_or(Value::Null),
+                    "curAnim" => cur.map(|c| Value::object(vec![("name", Value::from(c))])).unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+            }
             K_NSCALE => {
                 let p = self.nscale(obj.id);
                 Some(match field {
@@ -7199,6 +7401,8 @@ impl Host for Ctx<'_> {
                     "name" | "curAnim" if obj.id >> 8 == 1 => Value::str(e.anim.as_deref().unwrap_or(&e.face)),
                     "offset" => Value::Host(HostRef { kind: K_HUD, id: (obj.id & 0xFF) | 2 << 8 }),
                     "isPixel" => Value::Bool(false),
+                    // OpenFL's text field under a FlxText (scripts tune its rendering).
+                    "textField" => Value::object(vec![]),
                     "scale" => Value::object(vec![("x", Value::Float(1.0)), ("y", Value::Float(1.0))]),
                     // (Not drawn from: scripts may set it.)
                     "origin" => Value::object(vec![("x", Value::Float(r[2] as f64 / 2.0)), ("y", Value::Float(r[3] as f64 / 2.0))]),
@@ -7877,6 +8081,13 @@ impl Host for Ctx<'_> {
             }
             K_NOTE | K_HOLD => {
                 let (side, idx) = ((obj.id >> 32) as usize & 1, (obj.id & 0xFFFF_FFFF) as usize);
+                if obj.kind == K_NOTE && field == "frames" {
+                    if let Value::Str(k) = &v {
+                        let p = self.image_file(k).with_extension("");
+                        self.state.strum[side].note_art.insert(idx, (p, vec![], None));
+                    }
+                    return Ok(true);
+                }
                 let s = &mut self.state.strum[side];
                 let view = s.view(idx).cloned().unwrap_or_default();
                 let hold = obj.kind == K_HOLD;
@@ -8093,6 +8304,15 @@ impl Host for Ctx<'_> {
                                 (_, "angle") => c.hud_angle = x,
                                 (_, "x") => c.hud_offset[0] = x,
                                 _ => c.hud_offset[1] = x,
+                            }
+                        }
+                    }
+                    (1, "zoom") => {
+                        if let Some(w) = self.world.as_deref_mut() {
+                            let z = v.f();
+                            if z > 0.0 {
+                                w.camera.hud_zoom = z;
+                                w.camera.hud_zoom_base = z;
                             }
                         }
                     }
@@ -8788,6 +9008,39 @@ impl Host for Ctx<'_> {
                 Ok(Some(Value::Null))
             }
             // `healthBarBG.loadGraphic(key)`: the bar's backing becomes that image.
+            K_MODSTORE => {
+                let k = arg(&args, 0).to_string();
+                Ok(Some(match method {
+                    "set" => {
+                        self.state.mod_store.insert(k, arg(&args, 1).clone());
+                        Value::Null
+                    }
+                    "get" => self.state.mod_store.get(&k).cloned().unwrap_or(Value::Null),
+                    "exists" => Value::Bool(self.state.mod_store.contains_key(&k)),
+                    "remove" => Value::Bool(self.state.mod_store.remove(&k).is_some()),
+                    "keys" => Value::array(self.state.mod_store.keys().map(|k| Value::str(k)).collect()),
+                    "clear" => {
+                        self.state.mod_store.clear();
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                }))
+            }
+            K_NANIM => {
+                let (side, idx) = ((obj.id >> 32) as usize & 1, (obj.id & 0xFFFF_FFFF) as usize);
+                if let Some(art) = self.state.strum[side].note_art.get_mut(&idx) {
+                    match method {
+                        "addByPrefix" => {
+                            let name = arg(&args, 0).to_string();
+                            art.1.retain(|(n, _)| *n != name);
+                            art.1.push((name, arg(&args, 1).to_string()));
+                        }
+                        "play" => art.2 = Some(arg(&args, 0).to_string()),
+                        _ => {}
+                    }
+                }
+                Ok(Some(Value::Null))
+            }
             K_HUD if method == "loadGraphic" && obj.id >> 8 == 0 => {
                 if let Value::Str(k) = arg(&args, 0) {
                     let path = self.image_file(&k);
@@ -8831,6 +9084,31 @@ impl Host for Ctx<'_> {
                         }
                     }
                     "setPosition" => e.pos = [Some(arg(&args, 0).f() as f32), Some(arg(&args, 1).f() as f32)],
+                    // FlxSprite `setGraphicSize(w, h)`: 0 keeps the aspect ratio.
+                    "setGraphicSize" if obj.id >> 8 == 0 && (obj.id as usize == HUD_BAR || obj.id as usize == HUD_BAR_BG) => {
+                        let mut r = e.rect.get();
+                        let (mut w, mut h) = (arg(&args, 0).f() as f32, if args.len() > 1 { arg(&args, 1).f() as f32 } else { 0.0 });
+                        if w <= 0.0 && r[3] > 0.0 {
+                            w = h * r[2] / r[3];
+                        }
+                        if h <= 0.0 && r[2] > 0.0 {
+                            h = w * r[3] / r[2];
+                        }
+                        e.gsize = Some([w, h]);
+                        e.fit = false;
+                        let _ = &mut r;
+                    }
+                    "updateHitbox" if obj.id >> 8 == 0 && e.gsize.is_some() => {
+                        let g = e.gsize.unwrap_or_default();
+                        let mut r = e.rect.get();
+                        e.fit = true;
+                        r[2] = g[0];
+                        r[3] = g[1];
+                        e.rect.set(r);
+                        if obj.id as usize == HUD_BAR {
+                            e.size = [Some(g[0].floor()), Some(g[1].floor())];
+                        }
+                    }
                     "play" if obj.id >> 8 == 1 => e.anim = Some(arg(&args, 0).to_string()),
                     "playAnimation" => e.anim = Some(arg(&args, 0).to_string()),
                     "addByPrefix" if obj.id >> 8 == 1 => {
@@ -9621,6 +9899,12 @@ impl Host for Ctx<'_> {
             let i = self.note_style_host(&id);
             return Ok(Value::Host(HostRef { kind: K_NOTESTYLE, id: i as u64 }));
         }
+        if base == "FlxText" || base == "FunkinText" {
+            // `super(x, y, fieldWidth, text, size)`: a text object the class adds to.
+            let size = if args.len() > 4 { arg(&args, 4).f() } else { 8.0 };
+            let text = if arg(&args, 3).is_null() { String::new() } else { arg(&args, 3).to_string() };
+            return Ok(self.new_text(arg(&args, 0).f(), arg(&args, 1).f(), arg(&args, 2).f(), text, size));
+        }
         if base == "Strumline" {
             // Bound to a side when PlayState takes it (`playerStrumline = ...`).
             return Ok(Value::Host(HostRef { kind: K_STRUM, id: 0 }));
@@ -9954,4 +10238,10 @@ pub struct SplashLook {
     /// Hitbox (first frame, scaled).
     pub size: [f32; 2],
     pub scale: f32,
+}
+
+/// A colour with its alpha made full (FlxText keeps only a colour's RGB).
+fn opaque(mut c: [f32; 4]) -> [f32; 4] {
+    c[3] = 1.0;
+    c
 }

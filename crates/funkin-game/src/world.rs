@@ -398,6 +398,16 @@ pub fn apply_prop(a: &mut Actor, p: &StageProp) {
     a.angle = p.angle as f32;
     a.z_index = p.z_index;
     a.flip_x = p.flip_x;
+    a.flip_y = p.flip_y;
+    a.skew = [p.skew[0] as f32, p.skew[1] as f32];
+    a.zoom_factor = p.zoom_factor as f32;
+    a.blend = match p.blend.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("add") => crate::gfx::Blend::Add,
+        Some("multiply") => crate::gfx::Blend::Multiply,
+        Some("screen") => crate::gfx::Blend::Screen,
+        Some("subtract") => crate::gfx::Blend::Subtract,
+        _ => crate::gfx::Blend::Normal,
+    };
     a.apply_stage_matrix = p.atlas_settings.apply_stage_matrix;
     a.dance_every = p.dance_every;
 }

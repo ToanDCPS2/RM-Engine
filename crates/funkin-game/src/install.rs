@@ -115,6 +115,12 @@ pub struct Installed {
     pub folder: String,
     pub file: u64,
     pub file_added: u64,
+    pub name: String,
+    pub version: String,
+    /// When it was installed (Unix seconds).
+    pub installed: u64,
+    /// The mod's card from the browser (`summary` in the record), if saved.
+    pub summary: Option<serde_json::Value>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -130,6 +136,9 @@ struct Record {
     md5: String,
     url: String,
     installed: u64,
+    /// The browser's card for the mod (name, thumbnail, ...), for its Installed tab.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<serde_json::Value>,
 }
 
 /// Mods installed from GameBanana, by GameBanana mod id.
@@ -140,10 +149,27 @@ pub fn installed() -> HashMap<u64, Installed> {
         let Ok(text) = fs::read_to_string(e.path().join(RECORD)) else { continue };
         let Ok(r) = serde_json::from_str::<Record>(&text) else { continue };
         if r.mod_id != 0 {
-            out.insert(r.mod_id, Installed { folder: e.file_name().to_string_lossy().into_owned(), file: r.file, file_added: r.file_added });
+            out.insert(
+                r.mod_id,
+                Installed { folder: e.file_name().to_string_lossy().into_owned(), file: r.file, file_added: r.file_added, name: r.name, version: r.version, installed: r.installed, summary: r.summary },
+            );
         }
     }
     out
+}
+
+/// Keep the browser's card for the mod installed as `folder` in its record.
+pub fn save_summary(folder: &str, summary: &serde_json::Value) {
+    if folder.is_empty() || folder.contains(['/', '\\']) || folder == ".." {
+        return;
+    }
+    let path = mods::mods_dir().join(folder).join(RECORD);
+    let Ok(text) = fs::read_to_string(&path) else { return };
+    let Ok(mut r) = serde_json::from_str::<Record>(&text) else { return };
+    r.summary = Some(summary.clone());
+    if let Err(e) = fs::write(&path, serde_json::to_string_pretty(&r).unwrap_or_default()) {
+        log::warn!("{}: {e}", path.display());
+    }
 }
 
 /// A folder name Windows and Linux both accept, from a mod's name.
@@ -371,6 +397,7 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
             md5: file.md5.clone(),
             url: profile.page(),
             installed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            summary: None,
         };
         let json = serde_json::to_string_pretty(&record).unwrap_or_default();
         fs::write(out.join(RECORD), json).map_err(|e| format!("{}: {e}", out.display()))?;

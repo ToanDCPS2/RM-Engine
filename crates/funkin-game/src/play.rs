@@ -156,6 +156,8 @@ pub struct PlayPrefs {
     pub strumline_bg: f32,
     /// `Strumline.showNotesplash`.
     pub note_splashes: bool,
+    /// Options > Quant Notes.
+    pub quant_notes: bool,
     pub zoom_camera: bool,
     pub subtitles: bool,
     /// `Preferences.naughtyness` (uncensored cutscenes).
@@ -515,6 +517,13 @@ pub struct PlayScene {
     /// Psych Hurt Note heads (`notestyle::psych_hurt_notes`); loaded the first
     /// update when a strumline has one.
     hurt_notes: Option<Option<(crate::gfx::atlas::Atlas, [usize; 4])>>,
+    /// Note kinds with a note style of their own (`NoteKind.noteStyleId`): its notes and trails.
+    kind_skins: Option<std::collections::HashMap<String, NoteSkin>>,
+    /// Atlases scripts gave single notes (`note.frames = ...`).
+    art_atlases: std::collections::HashMap<std::path::PathBuf, Option<crate::gfx::atlas::Atlas>>,
+    /// Options > Quant Notes: Psych's RGB note sheet (`notestyle::psych_rgb_notes`),
+    /// loaded the first update.
+    quant_notes: Option<Option<(crate::gfx::atlas::Atlas, [usize; 4])>>,
     /// `vwooshNotes`: this is the song being restarted, kept only to draw its
     /// notes falling away; seconds since that began.
     ghost: Option<f32>,
@@ -868,6 +877,9 @@ impl PlayScene {
             restart: prefs.restart,
             vwoosh_cut: None,
             hurt_notes: None,
+            kind_skins: None,
+            art_atlases: Default::default(),
+            quant_notes: None,
             ghost: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             title,
@@ -1697,6 +1709,42 @@ impl PlayScene {
                 None
             });
         }
+        for side in 0..2 {
+            let paths: Vec<std::path::PathBuf> = self.scripts.state.strum[side].note_art.values().map(|a| a.0.clone()).filter(|p| !self.art_atlases.contains_key(p)).collect();
+            for p in paths {
+                let at = crate::gfx::atlas::Atlas::load(gfx, &p).map_err(|e| log::warn!("note art: {e}")).ok();
+                self.art_atlases.insert(p, at);
+            }
+        }
+        if self.kind_skins.is_none() {
+            let mut map = std::collections::HashMap::new();
+            for (kind, style) in self.scripts.note_kind_styles() {
+                let used = [&self.session.player, &self.session.opponent].iter().any(|l| l.notes.iter().any(|n| n.data.kind() == Some(kind.as_str())));
+                let exists = funkin_core::vfs::exists(&self.scripts.assets().root().join("data/notestyles").join(format!("{style}.json")));
+                if !used || !exists || style == skin.id {
+                    continue;
+                }
+                match NoteSkin::load(gfx, self.scripts.assets(), &style) {
+                    Ok(s) => {
+                        map.insert(kind, s);
+                    }
+                    Err(e) => log::warn!("note kind {kind}: note style {style}: {e}"),
+                }
+            }
+            self.kind_skins = Some(map);
+        }
+        if self.quant_notes.is_none() {
+            // Pixel note styles keep their own notes.
+            self.quant_notes = Some(if self.prefs.quant_notes && !skin.hold_pixel {
+                let q = crate::notestyle::psych_rgb_notes(gfx, self.scripts.assets());
+                if q.is_none() {
+                    log::warn!("Quant Notes: no psych/images/noteSkins/NOTE_assets (download the game files again)");
+                }
+                q
+            } else {
+                None
+            });
+        }
         let now = Instant::now();
         self.song_pos = self.song_time(audio, now);
         let pos = self.song_pos;
@@ -2103,7 +2151,9 @@ impl PlayScene {
             let which = if down { crate::scripting::SIG_KEY_DOWN } else { crate::scripting::SIG_KEY_UP };
             self.scripts.fire_signal(gfx, self.world.as_mut(), audio, which, vec![Value::Int(code), Value::Int(0), Value::Int((t * 1e6) as i64)]);
         }
+        let t0 = std::time::Instant::now();
         self.scripts.update(gfx, self.world.as_mut(), audio, elapsed);
+        crate::app::frame_time(3, t0);
         self.update_script_sub_state(gfx, audio, elapsed);
         self.take_script_splashes(skin);
         // Only meaningful inside a cancelled `onCountdownStart`.
@@ -2111,6 +2161,9 @@ impl PlayScene {
         if std::mem::take(&mut self.scripts.state.stop_countdown) {
             self.countdown_paused = true;
             self.countdown_shown = None;
+        }
+        if let Some(p) = self.scripts.state.pause_countdown.take() {
+            self.countdown_paused = p;
         }
         // `Countdown.skipCountdown()`: the song starts now.
         if std::mem::take(&mut self.scripts.state.skip_countdown) && self.song_pos < 0.0 {
@@ -2273,7 +2326,8 @@ impl PlayScene {
         }
         let handled = self.scripts.dispatch_note(gfx, self.world.as_mut(), audio, name, ev.clone());
         // A `noAnim` note kind's script plays the characters' animations itself.
-        if ev.field("eventCanceled").is_some_and(|v| v.truthy()) || self.scripts.note_kind_no_anim(kind) {
+        // `rmNoAnim`: a Codename note script's `cancelAnim()` (the hit still counts).
+        if ev.field("eventCanceled").is_some_and(|v| v.truthy()) || ev.field("rmNoAnim").is_some_and(|v| v.truthy()) || self.scripts.note_kind_no_anim(kind) {
             return ev;
         }
         // Psych's `noAnimation` / `noMissAnimation` on the note.
@@ -2320,6 +2374,7 @@ impl PlayScene {
                         gfx.set_transform(Affine::translate(ox as f32, oy as f32).then(&Affine::rotate_about(a, VIEW_W / 2.0, VIEW_H / 2.0)));
                     }
                     w.draw(gfx);
+                    self.scripts.draw_stage_texts(gfx, &w.camera);
                     gfx.set_transform(Affine::IDENTITY);
                 }
                 if let Some((c, d, at)) = self.script_flash {
@@ -3074,13 +3129,29 @@ impl PlayScene {
                                 None => cx - ln.hold_off[0],
                             };
                             let a = sa * ss.hold_alpha.get(&idx).copied().unwrap_or(1.0) * ss.part_alpha[crate::scripting::SG_HOLDS];
+                            // Quant Notes: the trail in its note's colour.
+                            let mut quant_params = crate::gfx::shader::ShaderParams::default();
+                            let quant_shader = if self.quant_notes.as_ref().is_some_and(|q| q.is_some()) {
+                                let c = crate::notestyle::quant_colour(crate::notestyle::quant_of(self.session.conductor.time_in_steps(n.strum_time()) / 4.0, self.session.conductor.beat_length_ms()));
+                                quant_params.set("col", c.iter().map(|v| *v as f64).collect());
+                                gfx.shader_program(crate::gfx::builtin_shaders::COLOURIZE_SHADER, false).ok()
+                            } else {
+                                None
+                            };
+                            if let Some(id) = quant_shader {
+                                gfx.set_shader(Some((id, &quant_params, Default::default())));
+                            }
+                            let hold_skin = n.data.kind().and_then(|k| self.kind_skins.as_ref()?.get(k)).unwrap_or(skin);
                             if warp.is_some() {
                                 // A trail lies on the highway: every corner projected.
                                 gfx.set_warp(lying);
-                                draw_hold(gfx, skin, ln, lane, x, near_y, far - near, sign, a);
+                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a);
                                 gfx.set_warp(upright);
                             } else {
-                                draw_hold(gfx, skin, ln, lane, x, near_y, far - near, sign, a);
+                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a);
+                            }
+                            if quant_shader.is_some() {
+                                gfx.set_shader(None);
                             }
                         }
                     }
@@ -3107,6 +3178,31 @@ impl PlayScene {
                                 gfx.set_shader(Some((id, &kept_params, Default::default())));
                             }
                             skin.notes.draw_centered_xf(gfx, ln.note_frames[lane], x, y, nsx, nsy, angle, [1.0, 1.0, 1.0, a * 0.5]);
+                            if shader.is_some() {
+                                gfx.set_shader(None);
+                            }
+                        } else if let Some((atlas, f)) = ss.note_art.get(&idx).and_then(|(p, anims, play)| {
+                            let at = self.art_atlases.get(p)?.as_ref()?;
+                            let prefix = &anims.iter().find(|(n, _)| Some(n) == play.as_ref())?.1;
+                            Some((at, *at.prefix(prefix).frames.first()?))
+                        }) {
+                            atlas.draw_centered_xf(gfx, f, x, y, nsx, nsy, angle, [1.0, 1.0, 1.0, a]);
+                        } else if let Some(ks) = n.data.kind().and_then(|k| self.kind_skins.as_ref()?.get(k)) {
+                            let k = ks.note_scale / ln.note_scale.max(0.01);
+                            ks.notes.draw_centered_xf(gfx, ks.note_frames[lane % 4], x, y, nsx * k, nsy * k, angle, [1.0, 1.0, 1.0, a]);
+                        } else if let Some((atlas, dirs)) = self.quant_notes.as_ref().and_then(|q| q.as_ref()) {
+                            let pal = crate::notestyle::quant_palette(crate::notestyle::quant_of(self.session.conductor.time_in_steps(n.strum_time()) / 4.0, self.session.conductor.beat_length_ms()));
+                            let mut params = crate::gfx::shader::ShaderParams::default();
+                            for (name, c) in ["rCol", "gCol", "bCol"].iter().zip(pal) {
+                                params.set(name, c.iter().map(|v| *v as f64).collect());
+                            }
+                            let shader = gfx.shader_program(crate::gfx::builtin_shaders::RGB_PALETTE_SHADER, false).ok();
+                            if let Some(id) = shader {
+                                gfx.set_shader(Some((id, &params, Default::default())));
+                            }
+                            // Psych's sheet is drawn at its own 0.7, scaled as the skin's notes are.
+                            let k = 0.7 / ln.note_scale.max(0.01);
+                            atlas.draw_centered_xf(gfx, dirs[lane % 4], x, y, nsx * k, nsy * k, angle, [1.0, 1.0, 1.0, a]);
                             if shader.is_some() {
                                 gfx.set_shader(None);
                             }
@@ -3310,6 +3406,22 @@ impl PlayScene {
 
     pub fn cutscene_advance(&mut self) {
         self.scripts.state.cutscene_advance = true;
+    }
+
+    /// `onPause` for scripts. True when one cancelled it to show its own
+    /// pause screen (a script substate), or one is already up.
+    pub fn script_pause(&mut self, gfx: &mut Gfx, audio: &Audio) -> bool {
+        if self.scripts.state.sub_state.is_some() || self.scripts.state.open_sub.is_some() {
+            return true;
+        }
+        let ev = crate::scripting::event(vec![("gitaroo", Value::Bool(false))]);
+        self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onPause", ev.clone());
+        ev.field("eventCanceled").is_some_and(|v| v.truthy())
+    }
+
+    /// A script has set `isInCutscene` (its own cutscene or dialogue is up).
+    pub fn script_cutscene(&self) -> bool {
+        self.scripts.state.in_cutscene
     }
 
     /// `PlayState.mayPauseGame` (a script's cutscene may forbid pausing).
@@ -3534,6 +3646,11 @@ fn update_cutscene(&mut self, gfx: &mut Gfx, audio: &Audio, elapsed: f64) {
                 }
             }
         }
+    }
+    // A restarted song skips its intro video (STARTING cutscenes): straight to
+    // what follows it, as when the video ends.
+    if self.restart && !restarted && self.scripts.state.video_type == 0 && self.scripts.state.video_request.take().is_some() {
+        self.scripts.state.video_finish = true;
     }
     if let Some(key) = self.scripts.state.video_request.take() {
         self.video_key = Some(key.clone());
@@ -3879,16 +3996,40 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
             }
             None => (skin.health_bar, bw, bh),
         };
+        let (tw, th) = (bw, bh);
+        // Hitbox (placement) and drawn size: `setGraphicSize` scales about the
+        // hitbox's centre until `updateHitbox` makes the new size the hitbox.
+        let (bw, bh) = match (bg.gsize, bg.fit) {
+            (Some(g), true) => (g[0], g[1]),
+            _ => (bw, bh),
+        };
+        let (dw, dh) = bg.gsize.map_or((tw, th), |g| (g[0], g[1]));
+        // A script putting the backing image over the bar (a frame with a hole).
+        let bg_front = bg.z.unwrap_or(800) > bar.z.unwrap_or(801);
         let by = bg.pos[1].unwrap_or(leather_bar_y(leather, self.prefs.forever_health_bar, self.prefs.downscroll));
         let bx = bg.pos[0].unwrap_or(((1280.0 - bw) / 2.0).floor());
         bg.rect.set([bx, by, bw, bh]);
         let ix = bar.pos[0].unwrap_or(bx + 4.0);
         let iy = bar.pos[1].unwrap_or(by + 4.0);
-        let iw = bar.size[0].unwrap_or((bw - 8.0).floor());
-        let ih = bar.size[1].unwrap_or((bh - 8.0).floor());
+        let iw = bar.size[0].unwrap_or((tw - 8.0).floor());
+        let ih = bar.size[1].unwrap_or((th - 8.0).floor());
         bar.rect.set([ix, iy, iw, ih]);
-        if bg.visible && !bg.removed {
-            gfx.sprite(tex, bx, by, 1.0, [1.0, 1.0, 1.0, bg.alpha]);
+        // The bar's drawn rectangle.
+        let (fw, fh) = bar.gsize.filter(|_| !bar.fit).map_or((iw, ih), |g| (g[0].floor(), g[1].floor()));
+        let (fx, fy) = (ix + ((iw - fw) / 2.0).round(), iy + ((ih - fh) / 2.0).round());
+        bar.drawn_x.set(bar.gsize.is_some().then_some([fx, fw]));
+        let draw_bg = |gfx: &mut Gfx| {
+            if bg.visible && !bg.removed {
+                let (x, y) = (bx + (bw - dw) / 2.0, by + (bh - dh) / 2.0);
+                if bg.gsize.is_some() {
+                    gfx.quad(tex, [0.0, 0.0, tw, th], [[x, y], [x + dw, y], [x + dw, y + dh], [x, y + dh]], [1.0, 1.0, 1.0, bg.alpha]);
+                } else {
+                    gfx.sprite(tex, bx, by, 1.0, [1.0, 1.0, 1.0, bg.alpha]);
+                }
+            }
+        };
+        if !bg_front {
+            draw_bg(gfx);
         }
         if bar.visible && !bar.removed {
             // Leather Engine: `createFilledBar(dad.barColor, boyfriend.barColor)`.
@@ -3901,11 +4042,14 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
             } else {
                 ([1.0, 0.0, 0.0], [0.4, 1.0, 0.2])
             };
-            gfx.rect(ix, iy, iw, ih, [empty[0], empty[1], empty[2], bar.alpha]);
-            let green = ((frac * 100.0).floor() * iw / 100.0).round();
+            gfx.rect(fx, fy, fw, fh, [empty[0], empty[1], empty[2], bar.alpha]);
+            let green = ((frac * 100.0).floor() * fw / 100.0).round();
             // A flipped bar (`healthBar.flipX`): the player's side fills from the left.
-            let gx = if bar.flip == Some(true) { ix } else { ix + iw - green };
-            gfx.rect(gx, iy, green, ih, [fill[0], fill[1], fill[2], bar.alpha]);
+            let gx = if bar.flip == Some(true) { fx } else { fx + fw - green };
+            gfx.rect(gx, fy, green, fh, [fill[0], fill[1], fill[2], bar.alpha]);
+        }
+        if bg_front {
+            draw_bg(gfx);
         }
         (bx, by, ix, iy, iw)
     };
@@ -3946,6 +4090,8 @@ fn draw_icon(&self, gfx: &mut Gfx, k: usize) {
     let Some(icon) = &self.icons[k] else { return };
     let hud = &self.scripts.state.hud;
     let [ix, iy, iw, _] = hud[crate::scripting::HUD_BAR].rect.get();
+    // A resized bar: the icons ride on what's drawn.
+    let [ix, iw] = hud[crate::scripting::HUD_BAR].drawn_x.get().unwrap_or([ix, iw]);
     let e = &hud[crate::scripting::HUD_ICON_P1 + k];
     let mut r = if self.prefs.psych_health_bar {
         icon.place_psych(ix, hud[crate::scripting::HUD_BAR_BG].rect.get()[1], iw, self.health_lerp)

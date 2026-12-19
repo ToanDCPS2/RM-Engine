@@ -561,8 +561,22 @@ impl Vm {
                     Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                         let b = self.pop();
                         let a = self.pop();
+                        // Haxe-style scripts: a Bool in arithmetic counts as 0 / 1
+                        // (HScript's `(h - 60) * !down`), but `+` with a string writes it out.
+                        let (a, b) = if loose && !matches!(a, Value::Str(_)) && !matches!(b, Value::Str(_)) {
+                            let num = |v: Value| match v {
+                                Value::Bool(x) => Value::Int(x as i64),
+                                v => v,
+                            };
+                            (num(a), num(b))
+                        } else {
+                            (a, b)
+                        };
                         let r = match builtins::binary(proto.code[ip], &a, &b) {
                             Ok(r) => r,
+                            // Haxe's dynamic `+` of a number and something else (an array, an
+                            // object) writes both out, as HScript does, instead of failing.
+                            Err(_) if loose && proto.code[ip] == Op::Add && !a.is_none() && !b.is_none() && !matches!(a, Value::Foreign(_)) && !matches!(b, Value::Foreign(_)) => Value::Str(format!("{a}{b}").into()),
                             // An engine value: the engine knows what it means.
                             // (In a Haxe-style script, `none` too: Haxe reads null as 0.)
                             Err(e) if matches!(a, Value::Foreign(_)) || matches!(b, Value::Foreign(_)) || (loose && (a.is_none() || b.is_none())) => match host.arith(self, builtins::op_symbol(proto.code[ip]), &a, &b)? {

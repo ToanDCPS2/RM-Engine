@@ -209,6 +209,9 @@ pub(crate) struct Ctx<'a> {
     pub report: BTreeMap<&'static str, BTreeSet<String>>,
     /// The mod has Lua scripts: charts keep the events they might handle.
     pub lua_events: bool,
+    /// Characters whose sprite is one of Psych's own base-game sheets that the
+    /// V-Slice game no longer has: the base game's own character stands in.
+    pub stand_ins: HashMap<String, &'static str>,
 }
 
 impl Ctx<'_> {
@@ -242,6 +245,34 @@ impl Ctx<'_> {
     pub fn base_character(&self, id: &str) -> bool {
         self.base_file(&format!("data/characters/{id}.json")).is_some()
     }
+}
+
+/// The base-game character drawn by one of Psych's own base sheets
+/// (`characters/Pico_FNF_assetss`), for a mod character still using it.
+pub(crate) fn psych_base_sheet(image: &str) -> Option<&'static str> {
+    let key = image.trim().trim_start_matches("shared:").trim_start_matches("characters/").to_ascii_lowercase();
+    Some(match key.as_str() {
+        "boyfriend" | "bf_assets" => "bf",
+        "gf_assets" => "gf",
+        "daddy_dearest" => "dad",
+        "pico_fnf_assetss" | "pico_fnf_assets" => "pico",
+        "spooky_kids_assets" => "spooky",
+        "mom_assets" | "momcar" => "mom-car",
+        "monster_assets" => "monster",
+        "monsterchristmas" => "monster-christmas",
+        "mom_dad_christmas_assets" => "parents-christmas",
+        "bfcar" => "bf-car",
+        "gfcar" => "gf-car",
+        "bfchristmas" => "bf-christmas",
+        "gfchristmas" => "gf-christmas",
+        "bfpixel" => "bf-pixel",
+        "gfpixel" => "gf-pixel",
+        "senpai" => "senpai",
+        "spirit" => "spirit",
+        "tankmancaptain" => "tankman",
+        "bfandgf" => "bf-holding-gf",
+        _ => return None,
+    })
 }
 
 /// Psych's built-in characters, by the V-Slice id that plays them.
@@ -298,6 +329,7 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         characters: BTreeMap::new(),
         report: BTreeMap::new(),
         lua_events: false,
+        stand_ins: HashMap::new(),
     };
     let result = run(&mut ctx, pack.as_ref(), progress);
     match result {
@@ -432,7 +464,16 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
             Some(json) => {
                 let role = roles.get(id).and_then(|m| m.iter().max_by_key(|(_, n)| **n).map(|(r, _)| *r));
                 if let Err(e) = character::convert(ctx, id, &json, role) {
-                    ctx.note("Characters", format!("{id}: {e}"));
+                    // Psych's own sheet for a base character, gone from V-Slice:
+                    // that character as the base game has it now.
+                    let img = json.get("image").and_then(|v| v.as_str()).unwrap_or("").split(',').next().unwrap_or("").to_owned();
+                    match psych_base_sheet(&img).filter(|b| ctx.base_character(b)) {
+                        Some(b) => {
+                            ctx.note("Characters", format!("{id}: uses Psych's old \"{img}\" sheet; the base game's {b} stands in"));
+                            ctx.stand_ins.insert(id.to_owned(), b);
+                        }
+                        None => ctx.note("Characters", format!("{id}: {e}")),
+                    }
                 }
             }
             None => ctx.note("Skipped", format!("characters/{id}.json: not valid JSON")),
@@ -565,6 +606,9 @@ pub(crate) fn resolve_character(ctx: &mut Ctx, id: Option<&str>, role: Role) -> 
     };
     if ctx.characters.contains_key(id) {
         return id.to_owned();
+    }
+    if let Some(b) = ctx.stand_ins.get(id) {
+        return (*b).to_owned();
     }
     if let Some(a) = base_alias(id).filter(|a| ctx.base_character(a)) {
         return a.to_owned();

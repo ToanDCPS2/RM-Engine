@@ -291,7 +291,10 @@ pub fn notes(c: &CneChart, lay: &Layout, stats: &mut NoteStats) -> Vec<SongNoteD
         } else if Some(i) == lay.opponent {
             4
         } else {
-            stats.extra_lines += s.notes.len();
+            // (Sung by the girlfriend's spot instead: `convert_events`.)
+            if !(s.key_count == 4 && lay.slots.get(i) == Some(&2) && lay.chars[2].is_some()) {
+                stats.extra_lines += s.notes.len();
+            }
             continue;
         };
         if s.characters.len() > 1 {
@@ -443,7 +446,9 @@ pub fn convert_events(
                 }
                 push(t, "ScrollSpeed", v);
             }
-            "Character Change" => {
+            // Codename's own, and the "Change Character" event scripts mods ship
+            // with the same params (strum line, character index, new character).
+            "Character Change" | "Change Character" if e.name == "Character Change" || (p(e, 0).is_some_and(Value::is_number) && p(e, 2).is_some_and(Value::is_string)) => {
                 let Some(s) = slot(f(e, 0, 0.0)) else { continue };
                 if f(e, 1, 0.0) != 0.0 {
                     *skipped.entry("Character Change (not the line's first character)".into()).or_default() += 1;
@@ -463,7 +468,14 @@ pub fn convert_events(
             "Continuous BPM Change" => notes.push("Continuous BPM Change (changes the BPM at once)".into()),
             // Time changes and note kinds.
             "BPM Change" | "Time Signature Change" | "Alt Animation Toggle" | "Unknown" | "" => {}
-            other => *skipped.entry(other.to_owned()).or_default() += 1,
+            // Run by the Codename layer (codename/CodenameScript.tape): a flash, and
+            // a call to a function of the mod's scripts.
+            "Camera Flash" | "HScript Call" => push(t, "CodenameEvent", json!({ "name": e.name, "params": e.params })),
+            other => {
+                // The mod's event script for it gets it (`onEvent`), if it has one.
+                push(t, "CodenameEvent", json!({ "name": other, "params": e.params }));
+                *skipped.entry(other.to_owned()).or_default() += 1;
+            }
         }
     }
     // Codename looks at strum line 0 until a camera event says otherwise.
@@ -471,6 +483,24 @@ pub fn convert_events(
         if let Some(&s) = lay.slots.first() {
             out.insert(0, SongEventData { time: 0.0, event_kind: "FocusCamera".into(), value: json!({ "char": s, "cneLine": 0 }) });
         }
+    }
+    // An extra strum line whose character stands in the girlfriend's spot
+    // (a duet partner, often a hidden line): V-Slice has two strum lines, so its
+    // notes become that character's sing animations.
+    let mut sung = 0;
+    for (i, l) in c.strum_lines.iter().enumerate() {
+        if Some(i) == lay.player || Some(i) == lay.opponent || l.key_count != 4 || lay.slots.get(i) != Some(&2) || lay.chars[2].is_none() {
+            continue;
+        }
+        for n in l.notes.iter().filter(|n| n.id >= 0) {
+            let dir = ["LEFT", "DOWN", "UP", "RIGHT"][(n.id % 4) as usize];
+            out.push(SongEventData { time: n.time, event_kind: "PlayAnimation".into(), value: json!({ "target": "gf", "anim": format!("sing{dir}"), "force": true }) });
+            sung += 1;
+        }
+    }
+    if sung > 0 {
+        notes.push(format!("{sung} notes of an extra strum line sung by the girlfriend's spot (no strums of its own)"));
+        out.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
     out
 }
@@ -693,8 +723,17 @@ pub fn write_song(ctx: &mut Ctx, s: &SongSource, [player, gf, opponent]: [&Strin
     crate::psych::write_text(&dir.join(format!("{id}-metadata.json")), &meta_out.serialize_json())?;
     crate::psych::write_text(&dir.join(format!("{id}-chart.json")), &chart.serialize_json())?;
 
-    let mut types: Vec<String> = stats.types.iter().map(|(k, n)| format!("{n} \"{k}\" notes")).collect();
+    // Note types the mod has a note script for run it (`data/notes/<type>.hx`).
+    let note_script = |k: &str| ["hx", "hscript", "hxs", "hsc"].iter().any(|e| ctx.src.join("data/notes").join(format!("{k}.{e}")).is_file());
+    let (mut scripted, mut types): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for (k, n) in &stats.types {
+        if note_script(k) { &mut scripted } else { &mut types }.push(format!("{n} \"{k}\" notes"));
+    }
     types.sort();
+    scripted.sort();
+    if !scripted.is_empty() {
+        ctx.note("Songs", format!("{id}: note types run by the mod's note scripts: {}", scripted.join(", ")));
+    }
     if !types.is_empty() {
         ctx.note("Songs", format!("{id}: note types that need scripts (they play as plain notes without one): {}", types.join(", ")));
     }
@@ -707,9 +746,15 @@ pub fn write_song(ctx: &mut Ctx, s: &SongSource, [player, gf, opponent]: [&Strin
     if stats.extra_chars {
         ctx.note("Songs", format!("{id}: strum lines with several characters keep only the first"));
     }
-    let ev: Vec<String> = skipped.iter().map(|(k, n)| format!("{k} x{n}")).collect();
-    if !ev.is_empty() {
-        ctx.note("Songs", format!("{id}: events not converted: {}", ev.join(", ")));
+    // Events the mod has an event script for go to that script.
+    let scripted = |k: &str| ["hx", "hscript", "hxs", "hsc", "HX", "pack"].iter().any(|e| ctx.src.join("data/events").join(format!("{k}.{e}")).is_file());
+    let (by_script, left): (Vec<_>, Vec<_>) = skipped.iter().partition(|(k, _)| scripted(k));
+    let list = |v: &[(&String, &usize)]| v.iter().map(|(k, n)| format!("{k} x{n}")).collect::<Vec<_>>().join(", ");
+    if !by_script.is_empty() {
+        ctx.note("Songs", format!("{id}: events for the mod's event scripts: {}", list(&by_script)));
+    }
+    if !left.is_empty() {
+        ctx.note("Songs", format!("{id}: events not converted: {}", list(&left)));
     }
     partial.sort();
     partial.dedup();
@@ -760,7 +805,8 @@ mod tests {
             [(0.0, 6, None), (600.0, 7, Some("alt".into())), (900.0, 5, Some("alt".into())), (2400.0, 2, Some("No Anim Note".into()))]
         );
         assert_eq!(n[1].length, 600.0);
-        assert_eq!(stats.extra_lines, 1);
+        // The extra line stands in the girlfriend's spot: she sings its note.
+        assert_eq!(stats.extra_lines, 0);
         assert_eq!(stats.types.get("No Anim Note"), Some(&1));
     }
 
@@ -775,8 +821,10 @@ mod tests {
         let kinds: Vec<_> = ev.iter().map(|e| (e.time, e.event_kind.as_str())).collect();
         assert_eq!(
             kinds,
-            [(0.0, "FocusCamera"), (1000.0, "FocusCamera"), (1200.0, "PlayAnimation"), (1600.0, "ZoomCamera"), (1700.0, "ScrollSpeed"), (1900.0, "ChangeCharacter")]
+            [(0.0, "FocusCamera"), (5.0, "PlayAnimation"), (1000.0, "FocusCamera"), (1200.0, "PlayAnimation"), (1600.0, "ZoomCamera"), (1700.0, "ScrollSpeed"), (1800.0, "CodenameEvent"), (1900.0, "ChangeCharacter")]
         );
+        assert_eq!(ev[1].value["target"], json!("gf"));
+        let ev: Vec<_> = ev.into_iter().filter(|e| e.time != 5.0).collect();
         // Line 1 is the player's (slot 0); line 0 the opponent's.
         assert_eq!(ev[0].value, json!({ "char": 0, "ease": "CLASSIC", "cneLine": 1 }));
         assert_eq!(ev[1].value, json!({ "char": 1, "ease": "quad", "easeDir": "Out", "duration": 8.0, "x": 10.0, "y": 0.0, "cneLine": 0 }));
@@ -784,8 +832,10 @@ mod tests {
         assert_eq!(ev[3].value, json!({ "zoom": 1.2, "mode": "stage", "ease": "sine", "easeDir": "InOut", "duration": 4.0 }));
         assert_eq!(ev[4].value["ease"], json!("INSTANT"));
         assert_eq!(ev[4].value["absolute"], json!(true));
-        assert_eq!(ev[5].value, json!({ "char": 1, "id": "pico" }));
-        assert_eq!(skipped.get("Camera Flash"), Some(&1));
+        // Camera Flash is run by the Codename layer.
+        assert_eq!(ev[5].value, json!({ "name": "Camera Flash", "params": [false, "#FFFFFF", 4, "camHUD"] }));
+        assert_eq!(ev[6].value, json!({ "char": 1, "id": "pico" }));
+        assert!(skipped.is_empty(), "{skipped:?}");
         let m = meta(Some(&json!({ "bpm": 100, "displayName": "Bopeebo" })), None);
         let tc = time_changes(&m, &c.events);
         assert_eq!(tc.iter().map(|t| (t.time_stamp, t.bpm)).collect::<Vec<_>>(), [(0.0, 100.0), (1500.0, 150.0)]);

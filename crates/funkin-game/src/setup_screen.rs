@@ -44,7 +44,7 @@ const CONTENTS: &[(&str, &str, &str)] = &[
 /// worked out from that list.
 const PSYCH_ROW: (&str, &str) = (
     "From Psych Engine, for Psych mods",
-    "Its dialogue box (speech bubble, sounds, Boyfriend's and Girlfriend's portraits), event icon and Hurt Note art.",
+    "Its dialogue box (speech bubble, sounds, Boyfriend's and Girlfriend's portraits), event icon, and its RGB note art (Hurt Notes and Quant Notes).",
 );
 
 /// The summary's box, and the height of each row in it.

@@ -47,6 +47,105 @@ pub fn translate(src: &str, file: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Names a function body declares (`var`, loop variables, `catch`, inner
+/// functions' parameters) and bare names it assigns to.
+fn names_in(e: &Expr, declared: &mut HashSet<String>, assigned: &mut BTreeSet<String>) {
+    let mut go = |x: &Expr| names_in(x, declared, assigned);
+    match &e.kind {
+        ExprKind::Assign(_, t, v) => {
+            if let ExprKind::Ident(n) = &t.kind {
+                assigned.insert(n.to_string());
+            } else {
+                names_in(t, declared, assigned);
+            }
+            names_in(v, declared, assigned);
+        }
+        ExprKind::Var(vs) => {
+            for (n, init) in vs {
+                declared.insert(n.to_string());
+                if let Some(i) = init {
+                    names_in(i, declared, assigned);
+                }
+            }
+        }
+        ExprKind::Function(def) => {
+            declared.insert(def.name.to_string());
+            declared.extend(def.args.iter().map(|a| a.name.to_string()));
+            names_in(&def.body, declared, assigned);
+        }
+        ExprKind::For(k, v, it, body) => {
+            if let Some(k) = k {
+                declared.insert(k.to_string());
+            }
+            declared.insert(v.to_string());
+            names_in(it, declared, assigned);
+            names_in(body, declared, assigned);
+        }
+        ExprKind::Try(b, catches) => {
+            names_in(b, declared, assigned);
+            for (n, c) in catches {
+                declared.insert(n.to_string());
+                names_in(c, declared, assigned);
+            }
+        }
+        ExprKind::Field(a, ..) | ExprKind::Unop(_, _, a) | ExprKind::Throw(a) | ExprKind::Comprehension(a) | ExprKind::Cast(a) | ExprKind::Is(a, _) => go(a),
+        ExprKind::Return(a) => {
+            if let Some(a) = a {
+                go(a);
+            }
+        }
+        ExprKind::Index(a, b) | ExprKind::Bin(_, a, b) | ExprKind::Range(a, b) | ExprKind::While(a, b, _) => {
+            go(a);
+            go(b);
+        }
+        ExprKind::Call(f, args) => {
+            go(f);
+            args.iter().for_each(go);
+        }
+        ExprKind::New(_, args) | ExprKind::Block(args) | ExprKind::Array(args) => args.iter().for_each(go),
+        ExprKind::Ternary(a, b, c) => {
+            go(a);
+            go(b);
+            go(c);
+        }
+        ExprKind::If(a, b, c) => {
+            go(a);
+            go(b);
+            if let Some(c) = c {
+                go(c);
+            }
+        }
+        ExprKind::Switch(a, cases, def) => {
+            go(a);
+            for c in cases {
+                c.values.iter().for_each(&mut go);
+                if let Some(g) = &c.guard {
+                    go(g);
+                }
+                go(&c.body);
+            }
+            if let Some(d) = def {
+                go(d);
+            }
+        }
+        ExprKind::Map(kv) => {
+            for (k, v) in kv {
+                go(k);
+                go(v);
+            }
+        }
+        ExprKind::Object(fs) => fs.iter().for_each(|(_, v)| go(v)),
+        ExprKind::Interp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr(x) = p {
+                    go(x);
+                }
+            }
+        }
+        ExprKind::Const(_) | ExprKind::Ident(_) | ExprKind::This | ExprKind::Super | ExprKind::Break | ExprKind::Continue => {}
+    }
+}
+
 /// `scripts/songs/bopeebo.hxc` → `scripts/songs/bopeebo.tape`.
 /// An expression whose value a function would give back as its last line
 /// (not a statement like `x++`, `var`, `if` or a loop).
@@ -226,6 +325,36 @@ impl Translator {
         self.class = c.name.to_string();
         self.statics = c.fields.iter().filter(|f| f.is_static).map(|f| f.name.to_string()).collect();
         self.members = c.fields.iter().filter(|f| !f.is_static).map(|f| f.name.to_string()).collect();
+        // HScript lets a method assign a name declared nowhere (`Button = ...`):
+        // it becomes a script variable. A capitalised one would otherwise be
+        // taken for an engine class (`use Button;`), so it gets a field of its
+        // own. (Lower-case ones already go to `self`, where an inherited
+        // property such as `visible` must stay reachable.)
+        let (mut declared, mut assigned) = (HashSet::new(), BTreeSet::new());
+        for f in &c.fields {
+            match &f.kind {
+                FieldKind::Var(Some(e)) => names_in(e, &mut declared, &mut assigned),
+                FieldKind::Var(None) => {}
+                FieldKind::Func(def) => {
+                    declared.extend(def.args.iter().map(|a| a.name.to_string()));
+                    names_in(&def.body, &mut declared, &mut assigned);
+                }
+            }
+        }
+        let implicit: Vec<String> = assigned
+            .into_iter()
+            .filter(|n| {
+                is_upper(n)
+                    && !declared.contains(n)
+                    && !self.members.contains(n)
+                    && !self.statics.contains(n)
+                    && !self.classes.contains(n)
+                    && !self.enums.contains(n)
+                    && !self.enum_values.contains_key(n)
+                    && !self.imports.iter().any(|(s, _)| s == n)
+            })
+            .collect();
+        self.members.extend(implicit.iter().cloned());
         let mut out = String::new();
         match &c.extends {
             Some(b) => {
@@ -237,6 +366,10 @@ impl Translator {
         }
         self.indent = 1;
         let mut first = true;
+        for n in &implicit {
+            let _ = writeln!(out, "    let mut {n};");
+            first = false;
+        }
         for f in &c.fields {
             if let FieldKind::Var(init) = &f.kind {
                 self.in_static = f.is_static;

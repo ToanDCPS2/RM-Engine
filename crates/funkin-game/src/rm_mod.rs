@@ -119,7 +119,12 @@ fn convert_into(src: &Path, out: &Path, progress: &Progress) -> Result<Outcome, 
                 Err(e) => {
                     // Kept as it is, for whoever fixes it by hand; it won't run.
                     write(&out.join(rel), None)?;
-                    failed.push(format!("{name}: {}", e.lines().next().unwrap_or("")));
+                    // The first line, plus the compiler's own error line when that
+                    // is all it says ("the translation doesn't compile:").
+                    let mut lines = e.lines().map(str::trim).filter(|l| !l.is_empty());
+                    let first = lines.next().unwrap_or("");
+                    let why = if first.ends_with(':') { format!("{first} {}", lines.next().unwrap_or("").trim_start_matches("error: ")) } else { first.to_owned() };
+                    failed.push(format!("{name}: {why}"));
                 }
             }
         } else if lower == "_polymod_meta.json" {

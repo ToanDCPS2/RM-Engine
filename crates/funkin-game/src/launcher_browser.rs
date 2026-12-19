@@ -25,8 +25,10 @@ use crate::install::{self, Install, Installed, Outcome};
 /// The sections: (GameBanana category, tab name).
 const SECTIONS: [(u32, &str); 3] = [(gb::PSYCH_CATEGORY, "Psych Engine"), (gb::VSLICE_CATEGORY, "V-Slice"), (gb::CODENAME_CATEGORY, "Codename")];
 /// The tabs: the sections, then the player's favourites.
-const TABS: [&str; 4] = [SECTIONS[0].1, SECTIONS[1].1, SECTIONS[2].1, "Favourites"];
+const TABS: [&str; 5] = [SECTIONS[0].1, SECTIONS[1].1, SECTIONS[2].1, "Favourites", "Installed"];
 const FAVS: usize = 3;
+/// The mods installed from GameBanana (from their install records).
+const INST: usize = 4;
 /// Where the favourites are kept, in the data folder.
 pub(super) const FAV_FILE: &str = "gamebanana_favourites.json";
 /// The footer: a line of text, then the link box.
@@ -68,6 +70,7 @@ pub(super) enum BHit {
     Reveal,
     File(usize),
     Install,
+    Uninstall,
     Cancel,
     OpenPage,
     CopyLink(usize),
@@ -172,6 +175,10 @@ struct Section {
 impl Section {
     fn favourites(all: Vec<ModSummary>) -> Self {
         Section { local: true, all, ..Section::new(0, TABS[FAVS]) }
+    }
+
+    fn installed(all: Vec<ModSummary>) -> Self {
+        Section { local: true, all, ..Section::new(0, TABS[INST]) }
     }
 
     fn new(category: u32, name: &'static str) -> Self {
@@ -523,7 +530,9 @@ impl Detail {
 
 pub(super) struct Browser {
     section: usize,
-    sections: [Section; 4],
+    sections: [Section; 5],
+    /// The open mod whose Uninstall was clicked once (a second click uninstalls it).
+    uninstall_armed: Option<u64>,
     /// Typing goes to the link box (else to the search).
     link_focus: bool,
     link: String,
@@ -561,7 +570,9 @@ impl Browser {
                 Section::new(SECTIONS[1].0, SECTIONS[1].1),
                 Section::new(SECTIONS[2].0, SECTIONS[2].1),
                 Section::favourites(load_favourites()),
+                Section::installed(installed_list(&install::installed())),
             ],
+            uninstall_armed: None,
             link_focus: false,
             link: String::new(),
             link_msg: None,
@@ -602,7 +613,7 @@ impl Browser {
     // --- Layout. ---
 
     fn section_rect(i: usize) -> [f32; 4] {
-        [PANEL_X + 12.0 + i as f32 * 124.0, TOP + 10.0, 118.0, 32.0]
+        [PANEL_X + 12.0 + i as f32 * 99.0, TOP + 10.0, 95.0, 32.0]
     }
 
     fn search_rect() -> [f32; 4] {
@@ -631,6 +642,12 @@ impl Browser {
     }
 
     /// The pop-up's Favourite button, beside "Open on GameBanana".
+    /// Uninstall, left of Close (an installed mod's details only).
+    fn uninstall_rect() -> [f32; 4] {
+        let (_, close, _) = Self::buttons();
+        [close[0] - 12.0 - 170.0, close[1], 170.0, close[3]]
+    }
+
     fn fav_rect() -> [f32; 4] {
         let (page, _, _) = Self::buttons();
         [page[0] + page[2] + 12.0, page[1], 190.0, page[3]]
@@ -697,6 +714,9 @@ impl Browser {
             }
             if rect_in(close, m) {
                 return Some(BHit::Close);
+            }
+            if d.done.is_none() && self.installed.contains_key(&d.summary.id) && rect_in(Self::uninstall_rect(), m) {
+                return Some(BHit::Uninstall);
             }
             if rect_in(install, m) {
                 return Some(if d.done.is_some() { BHit::Back } else { BHit::Install });
@@ -766,6 +786,9 @@ impl Browser {
     }
 
     pub fn click(&mut self, h: BHit) {
+        if h != BHit::Uninstall {
+            self.uninstall_armed = None;
+        }
         match h {
             BHit::Section(i) => {
                 self.section = i;
@@ -836,6 +859,7 @@ impl Browser {
                 }
             }
             BHit::Install => self.start_install(),
+            BHit::Uninstall => self.uninstall(),
             BHit::Cancel => self.cancel(),
             BHit::Back => {
                 if let Some(d) = self.detail.as_mut() {
@@ -873,6 +897,39 @@ impl Browser {
 
     pub(super) fn is_favourite(&self, id: u64) -> bool {
         self.sections[FAVS].all.iter().any(|m| m.id == id)
+    }
+
+    /// The install records changed: refresh what's installed and the Installed tab.
+    fn refresh_installed(&mut self) {
+        self.installed = install::installed();
+        let inst = &mut self.sections[INST];
+        inst.all = installed_list(&self.installed);
+        if inst.started {
+            let scroll = inst.scroll;
+            inst.reload();
+            inst.scroll = scroll;
+        }
+    }
+
+    /// Uninstall the open mod: the first click asks, the second removes its folder.
+    fn uninstall(&mut self) {
+        let Some(d) = &self.detail else { return };
+        let id = d.summary.id;
+        let Some(inst) = self.installed.get(&id).cloned() else { return };
+        if self.uninstall_armed != Some(id) {
+            self.uninstall_armed = Some(id);
+            return;
+        }
+        self.uninstall_armed = None;
+        let title = d.summary.name.clone();
+        match crate::menus::mods::uninstall(&crate::menus::mods::mods_dir(), &inst.folder) {
+            Ok(()) => {
+                self.notice = Some(format!("Uninstalled \"{title}\""));
+                self.changed = true;
+            }
+            Err(e) => self.notice = Some(format!("Couldn't uninstall \"{title}\": {e}")),
+        }
+        self.refresh_installed();
     }
 
     /// Star or unstar the open mod.
@@ -1098,6 +1155,16 @@ impl Browser {
             }
         }
         let mut finished = None;
+        // A mod installed before its card was kept: keep it once its page loads.
+        let card = self.detail.as_ref().and_then(|d| {
+            let p = d.profile.as_ref()?;
+            let i = self.installed.get(&p.id).filter(|i| i.summary.is_none())?;
+            Some((i.folder.clone(), card_of(p)))
+        });
+        if let Some((folder, card)) = card {
+            install::save_summary(&folder, &summary_json(&card));
+            self.refresh_installed();
+        }
         if let Some(d) = self.detail.as_mut() {
             d.poll();
             if d.reveal {
@@ -1158,7 +1225,13 @@ impl Browser {
                     }
                 };
                 if self.changed {
-                    self.installed = install::installed();
+                    if let Some(Done::Installed { folders, .. }) = &d.done {
+                        let json = summary_json(&d.summary);
+                        for f in folders {
+                            install::save_summary(f, &json);
+                        }
+                    }
+                    self.refresh_installed();
                 }
             }
         }
@@ -1173,18 +1246,26 @@ impl Browser {
         outline(gfx, [PANEL_X, TOP, PANEL_W, PANEL_H], 1.0, [1.0, 1.0, 1.0, 0.08]);
         for (i, name) in TABS.iter().enumerate() {
             let r = Self::section_rect(i);
-            let name = if i == FAVS && !self.sections[FAVS].all.is_empty() { format!("{name} ({})", self.sections[FAVS].all.len()) } else { (*name).to_owned() };
-            ui.button(gfx, r, &name, 15.0, hot == Some(BHit::Section(i)), i == self.section);
+            let n = self.sections[i].all.len();
+            let name = if self.sections[i].local && n > 0 { format!("{name} ({n})") } else { (*name).to_owned() };
+            let name = ui.fit(gfx, true, &name, 14.0, r[2] - 8.0);
+            ui.button(gfx, r, &name, 14.0, hot == Some(BHit::Section(i)), i == self.section);
         }
         // The search box (takes what's typed unless the link box has it).
-        let placeholder = if s.local { "Search favourites…" } else { "Search by name…" };
+        let placeholder = match self.section {
+            FAVS => "Search favourites…",
+            INST => "Search installed mods…",
+            _ => "Search by name…",
+        };
         self.text_box(ui, gfx, Self::search_rect(), &s.query, placeholder, !self.link_focus, hot == Some(BHit::Search));
         if s.local {
             let n = s.all.len();
-            let t = match n {
-                0 => String::new(),
-                1 => "1 favourite, kept on this PC".to_owned(),
-                n => format!("{n} favourites, kept on this PC"),
+            let t = match (self.section, n) {
+                (_, 0) => String::new(),
+                (INST, 1) => "1 mod installed from GameBanana".to_owned(),
+                (INST, n) => format!("{n} mods installed from GameBanana"),
+                (_, 1) => "1 favourite, kept on this PC".to_owned(),
+                (_, n) => format!("{n} favourites, kept on this PC"),
             };
             let r = Self::sort_rect();
             ui.text(gfx, false, &t, r[0] + 4.0, r[1] + 8.0, 15.0, FAINT);
@@ -1204,6 +1285,10 @@ impl Browser {
         if s.mods.is_empty() {
             let msg = if let Some(e) = &s.error {
                 e.clone()
+            } else if self.section == INST && s.applied.is_empty() {
+                "No mods installed from GameBanana yet. Mods installed here show up in this tab.".to_owned()
+            } else if self.section == INST {
+                format!("No installed mods with \"{}\" in their name.", s.applied)
             } else if s.local && s.applied.is_empty() {
                 "No favourites yet. Open a mod and press \"Favourite\" to keep it here.".to_owned()
             } else if s.local {
@@ -1467,6 +1552,14 @@ impl Browser {
             return;
         }
         ui.button(gfx, close, "Close", 17.0, hot == Some(BHit::Close), false);
+        if d.done.is_none() && self.installed.contains_key(&d.summary.id) {
+            let armed = self.uninstall_armed == Some(d.summary.id);
+            let u = Self::uninstall_rect();
+            ui.button(gfx, u, if armed { "Click to confirm" } else { "Uninstall" }, 17.0, hot == Some(BHit::Uninstall), false);
+            if armed {
+                outline(gfx, u, 2.0, [1.0, 0.45, 0.35, 1.0]);
+            }
+        }
         if let Some(done) = &d.done {
             let t = if matches!(done, Done::Failed(_)) { "Back" } else { "OK" };
             ui.button(gfx, install, t, 18.0, hot == Some(BHit::Back), true);
@@ -1692,37 +1785,93 @@ fn load_favourites() -> Vec<ModSummary> {
         log::warn!("{FAV_FILE}: not valid JSON; starting with no favourites");
         return Vec::new();
     };
-    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
-    let num_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let opt = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_owned);
     let mut out: Vec<ModSummary> = Vec::new();
     for m in v.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let id = num_of(m, "id");
-        if id == 0 || out.iter().any(|x| x.id == id) {
-            continue;
+        if let Some(s) = summary_from_json(m).filter(|s| !out.iter().any(|x| x.id == s.id)) {
+            out.push(s);
         }
-        out.push(ModSummary {
-            id,
-            name: str_of(m, "name"),
-            submitter: str_of(m, "submitter"),
-            category: str_of(m, "category"),
-            version: str_of(m, "version"),
-            likes: num_of(m, "likes"),
-            views: num_of(m, "views"),
-            added: num_of(m, "added"),
-            modified: num_of(m, "modified"),
-            image: m.get("image").filter(|i| i.is_object()).map(|i| Image { small: opt(i, "small"), thumb: opt(i, "thumb"), large: opt(i, "large"), full: opt(i, "full"), caption: String::new() }),
-            hidden: m.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
-            has_files: m.get("has_files").and_then(|x| x.as_bool()).unwrap_or(true),
-        });
     }
     out
 }
 
-fn save_favourites(favs: &[ModSummary]) {
-    let list: Vec<serde_json::Value> = favs
+/// A mod's card from its page.
+fn card_of(p: &ModProfile) -> ModSummary {
+    ModSummary {
+        id: p.id,
+        name: p.name.clone(),
+        submitter: p.submitter.clone(),
+        category: p.category.clone(),
+        version: p.version.clone(),
+        likes: p.likes,
+        views: p.views,
+        added: p.added,
+        modified: p.updated,
+        image: p.images.first().cloned(),
+        hidden: false,
+        has_files: true,
+    }
+}
+
+/// A mod's card, as saved in the favourites and install records.
+fn summary_from_json(m: &serde_json::Value) -> Option<ModSummary> {
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+    let num_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let opt = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_owned);
+    let id = num_of(m, "id");
+    (id != 0).then(|| ModSummary {
+        id,
+        name: str_of(m, "name"),
+        submitter: str_of(m, "submitter"),
+        category: str_of(m, "category"),
+        version: str_of(m, "version"),
+        likes: num_of(m, "likes"),
+        views: num_of(m, "views"),
+        added: num_of(m, "added"),
+        modified: num_of(m, "modified"),
+        image: m.get("image").filter(|i| i.is_object()).map(|i| Image { small: opt(i, "small"), thumb: opt(i, "thumb"), large: opt(i, "large"), full: opt(i, "full"), caption: String::new() }),
+        hidden: m.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false),
+        has_files: m.get("has_files").and_then(|x| x.as_bool()).unwrap_or(true),
+    })
+}
+
+/// The Installed tab's cards: each install record's saved card, or (for mods
+/// installed before cards were saved) its name and version.
+fn installed_list(inst: &HashMap<u64, Installed>) -> Vec<ModSummary> {
+    let mut out: Vec<(u64, ModSummary)> = inst
         .iter()
-        .map(|m| {
+        .map(|(&id, i)| {
+            let s = i.summary.as_ref().and_then(summary_from_json).filter(|s| s.id == id).unwrap_or_else(|| ModSummary {
+                id,
+                name: if i.name.is_empty() { i.folder.clone() } else { i.name.clone() },
+                submitter: String::new(),
+                category: String::new(),
+                version: i.version.clone(),
+                likes: 0,
+                views: 0,
+                added: 0,
+                modified: 0,
+                image: None,
+                hidden: false,
+                has_files: true,
+            });
+            (i.installed, s)
+        })
+        .collect();
+    // Newest installs first.
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    out.into_iter().map(|(_, s)| s).collect()
+}
+
+fn save_favourites(favs: &[ModSummary]) {
+    let list: Vec<serde_json::Value> = favs.iter().map(summary_json).collect();
+    let path = favourites_path();
+    let text = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into());
+    if let Err(e) = std::fs::create_dir_all(crate::settings::data_dir()).and_then(|_| std::fs::write(&path, text)) {
+        log::warn!("{}: {e}", path.display());
+    }
+}
+
+fn summary_json(m: &ModSummary) -> serde_json::Value {
             serde_json::json!({
                 "id": m.id,
                 "name": m.name,
@@ -1737,11 +1886,4 @@ fn save_favourites(favs: &[ModSummary]) {
                 "hidden": m.hidden,
                 "has_files": m.has_files,
             })
-        })
-        .collect();
-    let path = favourites_path();
-    let text = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into());
-    if let Err(e) = std::fs::create_dir_all(crate::settings::data_dir()).and_then(|_| std::fs::write(&path, text)) {
-        log::warn!("{}: {e}", path.display());
-    }
 }

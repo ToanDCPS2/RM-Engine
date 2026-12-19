@@ -668,7 +668,14 @@ impl Interp {
                 let b = i.base.borrow().clone();
                 match b {
                     Value::Host(_) => return self.iterate(host, &b),
-                    _ => return Err("can't iterate a script instance".into()),
+                    _ => {
+                        // A group-like instance walks its `members` (FlxTypedGroup).
+                        let m = i.fields.borrow().get("members").cloned();
+                        match m {
+                            Some(m @ Value::Array(_)) => return self.iterate(host, &m),
+                            _ => return Err("can't iterate a script instance".into()),
+                        }
+                    }
                 }
             }
             Value::Null => return Err("iterated null".into()),

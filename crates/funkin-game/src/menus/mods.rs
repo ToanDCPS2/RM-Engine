@@ -491,7 +491,7 @@ impl ModMenu {
                 if yes {
                     match std::fs::remove_dir_all(&src) {
                         Ok(()) => log::info!("deleted the original mod {}", src.display()),
-                        Err(e) => self.prompt = Some(Prompt::Message(format!("Couldn't delete \"{title}\": {e}"))),
+                        Err(e) => self.prompt = Some(Prompt::Message(format!("Couldn't uninstall \"{title}\": {e}"))),
                     }
                 }
                 self.reload_to = outcome.dir.file_name().map(|f| f.to_string_lossy().into_owned());
@@ -520,7 +520,7 @@ impl ModMenu {
     /// Delete a mod's folder and forget it in the mod list.
     fn uninstall(&mut self, folder: &str, title: &str) {
         if let Err(e) = uninstall(&self.dir, folder) {
-            self.prompt = Some(Prompt::Message(format!("Couldn't delete \"{title}\": {e}")));
+            self.prompt = Some(Prompt::Message(format!("Couldn't uninstall \"{title}\": {e}")));
             return;
         }
         self.disabled.remove(folder);
@@ -612,7 +612,7 @@ impl ModMenu {
         [PANEL_X + 26.0, y + 20.0 + 112.0 + 16.0, VIEW_W - PAD - PANEL_X - 46.0, 34.0]
     }
 
-    /// The details panel's "Delete mod" button, at its bottom.
+    /// The details panel's "Uninstall" button, at its bottom.
     fn delete_rect(&self) -> [f32; 4] {
         let bottom = VIEW_H - BOTTOM - 6.0;
         [PANEL_X + 26.0, bottom - 16.0 - 34.0, VIEW_W - PAD - PANEL_X - 46.0, 34.0]
@@ -952,10 +952,10 @@ impl ModMenu {
 
         let psych = self.mods.get(self.selected).is_some_and(|m| m.kind.convertible());
         let hint = match (self.open.is_some(), psych) {
-            (true, true) => "Arrows / click: pick    C: convert to RM Engine    Del: delete    Esc: hide details    Tab: back",
-            (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    Del: delete    L: launcher    Esc: hide details    Tab: back",
-            (false, true) => "Arrows: move    Enter / click: details    C: convert to RM Engine    Del: delete    Esc / Tab: back",
-            (false, false) => "Arrows: move    Enter: details    Space: on/off    [ ]: load order    Del: delete    L: launcher    Esc / Tab: back",
+            (true, true) => "Arrows / click: pick    C: convert to RM Engine    Del: uninstall    Esc: hide details    Tab: back",
+            (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    Del: uninstall    L: launcher    Esc: hide details    Tab: back",
+            (false, true) => "Arrows: move    Enter / click: details    C: convert to RM Engine    Del: uninstall    Esc / Tab: back",
+            (false, false) => "Arrows: move    Enter: details    Space: on/off    [ ]: load order    Del: uninstall    L: launcher    Esc / Tab: back",
         };
         let w = font.width(gfx, hint, 18.0);
         font.draw(gfx, hint, (VIEW_W - w) / 2.0, VIEW_H - 36.0, 18.0, [0.6, 0.6, 0.68, a]);
@@ -1009,10 +1009,10 @@ impl ModMenu {
                 if !outcome.notes.is_empty() {
                     centred(gfx, &format!("{} notes on what was left out are in its conversion-report.txt.", outcome.notes.len()), py + 90.0, 16.0, [0.55, 0.55, 0.62, a]);
                 }
-                centred(gfx, &format!("Delete the original {} mod? Its folder is removed for good.", outcome.from), py + 126.0, 20.0, [1.0, 0.82, 0.35, a]);
+                centred(gfx, &format!("Uninstall the original {} mod? Its folder is removed for good.", outcome.from), py + 126.0, 20.0, [1.0, 0.82, 0.35, a]);
                 for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
                     let on = (k == 0) == *yes;
-                    let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep both  (N)" };
+                    let label = if k == 0 { "Yes, uninstall it  (Y)" } else { "No, keep both  (N)" };
                     let fill = match (k, on) {
                         (0, true) => [0.62, 0.2, 0.24, a],
                         (_, true) => [0.3, 0.24, 0.5, a],
@@ -1027,12 +1027,12 @@ impl ModMenu {
                 }
             }
             Some(Prompt::Uninstall { title, yes, folder }) => {
-                centred(gfx, &format!("Delete \"{title}\"?"), py + 30.0, 28.0, white);
+                centred(gfx, &format!("Uninstall \"{title}\"?"), py + 30.0, 28.0, white);
                 centred(gfx, &format!("Its folder, mods/{folder}, is removed for good."), py + 80.0, 20.0, [1.0, 0.82, 0.35, a]);
                 centred(gfx, "This can't be undone.", py + 106.0, 20.0, [1.0, 0.82, 0.35, a]);
                 for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
                     let on = (k == 0) == *yes;
-                    let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep it  (N)" };
+                    let label = if k == 0 { "Yes, uninstall it  (Y)" } else { "No, keep it  (N)" };
                     let fill = match (k, on) {
                         (0, true) => [0.62, 0.2, 0.24, a],
                         (_, true) => [0.3, 0.24, 0.5, a],
@@ -1140,7 +1140,7 @@ impl ModMenu {
         // The delete button, then the description and contributors in what room is left.
         let [bx, by, bw, bh] = self.delete_rect();
         gfx.rect(bx, by, bw, bh, [0.42, 0.14, 0.17, a]);
-        font.draw(gfx, "Delete this mod  (Del)", bx + 12.0, by + (bh - font.line_height(18.0)) / 2.0, 18.0, white);
+        font.draw(gfx, "Uninstall this mod  (Del)", bx + 12.0, by + (bh - font.line_height(18.0)) / 2.0, 18.0, white);
         let bottom = by - 12.0;
         let desc = if m.description.trim().is_empty() { "No description." } else { m.description.trim() };
         let lines = wrap(gfx, font, desc, 18.0, inner);

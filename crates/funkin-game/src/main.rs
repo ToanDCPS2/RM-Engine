@@ -34,6 +34,7 @@ mod menus;
 mod mod_options;
 mod rm_mod;
 mod notestyle;
+mod skin_convert;
 #[cfg(feature = "importer")]
 mod setup_screen;
 mod launcher;

@@ -208,6 +208,10 @@ pub struct Actor {
     pub backdrop_spacing: [f32; 2],
     /// `FlxSkewedSprite.transformMatrix` once `matrixExposed`: replaces the rotation.
     pub transform: Option<Affine>,
+    /// `FlxSkewedSprite.skew`, in degrees.
+    pub skew: [f32; 2],
+    /// Codename's `zoomFactor`: how much of the camera's zoom applies (1 = all).
+    pub zoom_factor: f32,
     /// `blend` (OpenFL `BlendMode`).
     pub blend: crate::gfx::Blend,
     /// Animations the engine played, for a character script that overrides
@@ -337,6 +341,8 @@ impl Actor {
             backdrop_spacing: [0.0; 2],
             char_dance: false,
             transform: None,
+            skew: [0.0, 0.0],
+            zoom_factor: 1.0,
             blend: crate::gfx::Blend::Normal,
             anim_log: None,
             idle_suffix: String::new(),
@@ -1048,11 +1054,18 @@ impl Actor {
         let [cx, cy] = if self.centered { self.frame_size().map(|v| v / 2.0) } else { [0.0, 0.0] };
         let px = -cx + self.x - cam.scroll[0] as f32 * self.scroll[0] - offset[0] - (pose.anim_offsets[0] - self.global_offsets[0]) * sx;
         let py = -cy + self.y - cam.scroll[1] as f32 * self.scroll[1] - offset[1] - (pose.anim_offsets[1] - self.global_offsets[1]) * sy;
+        let mut rot = self.transform.unwrap_or_else(|| Affine::rotate_deg(self.angle));
+        if self.skew != [0.0, 0.0] && self.transform.is_none() {
+            // FlxSkewedSprite: scale, rotate, then skew.
+            rot = Affine([1.0, self.skew[1].to_radians().tan(), self.skew[0].to_radians().tan(), 1.0, 0.0, 0.0]).then(&rot);
+        }
         let local = Affine::translate(px + origin[0], py + origin[1])
-            .then(&self.transform.unwrap_or_else(|| Affine::rotate_deg(self.angle)))
+            .then(&rot)
             .then(&Affine::scale(sx, sy))
             .then(&Affine::translate(-origin[0], -origin[1]));
-        Affine::zoom_about(cam.zoom() as f32, VIEW_W / 2.0, VIEW_H / 2.0).then(&local)
+        // Codename's `zoomFactor`: the zoom becomes 1 + (zoom - 1) * factor.
+        let zoom = 1.0 + (cam.zoom() as f32 - 1.0) * self.zoom_factor;
+        Affine::zoom_about(zoom, VIEW_W / 2.0, VIEW_H / 2.0).then(&local)
     }
 
     /// The current frame's trim offset (flixel's `frame.offset`: where the
@@ -1205,6 +1218,30 @@ impl Actor {
     }
 
     fn draw_inner_aa(&self, gfx: &mut Gfx, cam: &GameCamera, alpha: f32, pose: &Pose, inject: &[(&str, Inject)]) {
+        // An Animate atlas under a frame-following shader (a stage's rim light):
+        // its limbs are flattened into one layer first and the shader runs on
+        // that, so only the character's own outline is lit, not every limb's
+        // edge (BF's mouth in Ugh Erect).
+        if let Some(s) = self.shader.as_ref().filter(|s| !self.animates.is_empty() && s.borrow().auto_frame) {
+            let mut s = s.borrow_mut();
+            if let Some(id) = s.program(gfx) {
+                let mut params = s.params.clone();
+                // The layer is the whole screen: every neighbour is in bounds.
+                params.set("uFrameBounds", vec![0.0, 0.0, 1.0, 1.0]);
+                if let Some(a) = s.drop_angle() {
+                    let r = (a as f64).to_radians();
+                    params.set("angCos", vec![r.cos()]);
+                    params.set("angSin", vec![r.sin()]);
+                }
+                drop(s);
+                gfx.begin_layer();
+                gfx.set_blend(self.blend);
+                self.draw_body(gfx, cam, alpha, pose, inject);
+                gfx.set_blend(crate::gfx::Blend::Normal);
+                gfx.end_layer(&[(id, &params)]);
+                return;
+            }
+        }
         if let Some(s) = &self.shader {
             let mut s = s.borrow_mut();
             if let Some(id) = s.program(gfx) {

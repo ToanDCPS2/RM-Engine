@@ -390,7 +390,49 @@ pub const ALL: &[(&str, &str)] = &[
     ("OverlayBlend", OVERLAY_BLEND_SHADER),
     ("TextureSwap", TEXTURE_SWAP_SHADER),
     ("HSV", HSV_SHADER),
+    ("RGBPalette", RGB_PALETTE_SHADER),
+    ("Colourize", COLOURIZE_SHADER),
 ];
+
+/// Psych's `RGBPalette`: each pixel's red, green and blue weigh three colours
+/// (Quant Notes recolour Psych's RGB note sheet with it).
+pub const RGB_PALETTE_SHADER: &str = r#"
+#pragma header
+uniform vec3 rCol;
+uniform vec3 gCol;
+uniform vec3 bCol;
+
+void main() {
+    vec4 c = flixel_texture2D(bitmap, openfl_TextureCoordv);
+    if (c.a <= 0.0) {
+        gl_FragColor = c;
+        return;
+    }
+    vec3 k = c.rgb / c.a;
+    vec3 o = min(k.r * rCol + k.g * gCol + k.b * bCol, vec3(1.0));
+    gl_FragColor = vec4(o * c.a, c.a);
+}
+"#;
+
+/// Recolours an already coloured sprite (a hold trail) to `col`: how coloured
+/// a pixel is picks between white and `col`, its brightness is kept.
+pub const COLOURIZE_SHADER: &str = r#"
+#pragma header
+uniform vec3 col;
+
+void main() {
+    vec4 c = flixel_texture2D(bitmap, openfl_TextureCoordv);
+    if (c.a <= 0.0) {
+        gl_FragColor = c;
+        return;
+    }
+    vec3 k = c.rgb / c.a;
+    float hi = max(k.r, max(k.g, k.b));
+    float lo = min(k.r, min(k.g, k.b));
+    float s = hi > 0.0 ? (hi - lo) / hi : 0.0;
+    gl_FragColor = vec4(hi * mix(vec3(1.0), col, s) * c.a, c.a);
+}
+"#;
 
 /// Hue / saturation / value adjust, like the original's `HSVShader` (notes'
 /// `desaturate()`) and `ColorSwap` (the title screen's hue shift). `hue` is

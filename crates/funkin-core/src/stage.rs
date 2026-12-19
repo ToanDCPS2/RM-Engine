@@ -188,6 +188,18 @@ pub struct StageProp {
     /// Tint, e.g. `#FFFFFF`.
     #[serde(default)]
     pub color: Option<String>,
+    /// RM Engine: a blend mode (`add`, `multiply`, `screen`, `subtract`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
+    /// RM Engine: Codename's skew in degrees (`skewx`, `skewy`).
+    #[serde(default, skip_serializing_if = "is_zero_pair")]
+    pub skew: [f64; 2],
+    /// RM Engine: Codename's `zoomfactor` (how much camera zoom the prop takes; 1 = all).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub zoom_factor: f64,
+    /// RM Engine: drawn upside down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_y: bool,
     /// Texture atlas options.
     #[serde(default)]
     pub atlas_settings: AtlasSettings,
@@ -278,4 +290,12 @@ mod asset_tests {
         }
         assert!(bad.is_empty(), "{bad:#?}");
     }
+}
+
+fn is_zero_pair(v: &[f64; 2]) -> bool {
+    *v == [0.0, 0.0]
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
 }

@@ -21,6 +21,7 @@ mod menus;
 mod stage;
 pub(crate) mod xml;
 
+use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ use crate::psych::{copy_file, song_path, walk, write_json, Ctx, Outcome, Progres
 
 /// HScript file extensions Codename runs.
 const SCRIPT_EXTS: [&str; 4] = ["hx", "hscript", "hxs", "hsc"];
+/// Event scripts can also come packed with their params (`.pack`).
+const EVENT_EXTS: [&str; 5] = ["hx", "hscript", "hxs", "hsc", "pack"];
 
 fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)
@@ -111,6 +114,7 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         characters: BTreeMap::new(),
         report: BTreeMap::new(),
         lua_events: false,
+        stand_ins: HashMap::new(),
     };
     match run(&mut ctx, progress) {
         Ok(mut outcome) => {
@@ -148,6 +152,11 @@ fn run(ctx: &mut Ctx, progress: &Progress) -> Result<Outcome, String> {
             let key = rel.rsplit_once('.').map_or(rel.as_str(), |(k, _)| k).to_owned();
             if ctx.base_file(&format!("shared/images/{rel}")).is_some() {
                 copy_file(&from, &ctx.out.join("shared/images").join(rel))?;
+            }
+            // Codename's health bar image (`game/healthBar`) is the engine's `healthBar`.
+            if rel.eq_ignore_ascii_case("game/healthBar.png") {
+                copy_file(&from, &ctx.out.join("shared/images/healthBar.png"))?;
+                ctx.note("Menus", "health bar image replaced");
             }
             ctx.mod_images.insert(key);
         }
@@ -276,6 +285,7 @@ fn run(ctx: &mut Ctx, progress: &Progress) -> Result<Outcome, String> {
     progress.set("Translating scripts");
     let scripts = script_list(src, &songs, &converted);
     hscript::convert(ctx, &scripts);
+    note_skins(ctx, src, &songs, &converted);
     list_left_out(ctx, &songs);
     progress.tick();
 
@@ -395,9 +405,58 @@ fn stage_sprite_names(src: &Path, id: &str) -> std::collections::BTreeSet<String
     out
 }
 
+/// Every file under `dir` with a script extension (folders too, as Codename reads them).
+fn scripts_under(dir: &Path) -> Vec<PathBuf> {
+    walk(dir).into_iter().filter(|r| SCRIPT_EXTS.iter().any(|e| r.to_lowercase().ends_with(&format!(".{e}")))).map(|r| dir.join(r)).collect()
+}
+
+/// The chart event names a song uses (any difficulty, and its `events.json`).
+fn song_event_names(s: &chart::SongSource) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = s.global_events.iter().map(|e| e.name.clone()).collect();
+    for (_, c) in &s.charts {
+        if let chart::Chart::Codename(c) = c {
+            out.extend(c.events.iter().map(|e| e.name.clone()));
+        }
+    }
+    out
+}
+
+/// The note types a song's charts name.
+fn song_note_types(s: &chart::SongSource) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (_, c) in &s.charts {
+        if let chart::Chart::Codename(c) = c {
+            out.extend(c.note_types.iter().map(|t| t.trim().to_owned()));
+        }
+    }
+    out
+}
+
 fn script_list(src: &Path, songs: &[chart::SongSource], converted: &[String]) -> Vec<hscript::Script> {
     let rel = |p: &Path| p.strip_prefix(src).unwrap_or(p).to_string_lossy().replace('\\', "/");
     let mut out = vec![];
+    let on: Vec<&chart::SongSource> = songs.iter().filter(|s| converted.contains(&s.id)).collect();
+    // Global scripts (`data/global.hx`, `data/globals/`): Codename runs them
+    // everywhere; here, in every song of the mod.
+    let mut globals: Vec<PathBuf> = SCRIPT_EXTS.iter().map(|e| src.join(format!("data/global.{e}"))).filter(|p| p.is_file()).collect();
+    globals.extend(scripts_under(&src.join("data/globals")).into_iter().filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("LIB_"))));
+    for p in globals {
+        out.push(hscript::Script { rel: rel(&p), scope: "song", target: converted.join(","), stage_names: Default::default() });
+    }
+    // Event scripts: in the songs whose charts have that event (as Codename loads them).
+    for (name, p) in files_with_ext(&src.join("data/events"), &EVENT_EXTS) {
+        let target: Vec<String> = on.iter().filter(|s| song_event_names(s).contains(&name)).map(|s| s.id.clone()).collect();
+        if !target.is_empty() {
+            out.push(hscript::Script { rel: rel(&p), scope: "song", target: target.join(","), stage_names: Default::default() });
+        }
+    }
+    // Note type scripts: in the songs whose charts have that note type.
+    for (name, p) in files_with_ext(&src.join("data/notes"), &SCRIPT_EXTS) {
+        let target: Vec<String> = on.iter().filter(|s| song_note_types(s).contains(name.trim())).map(|s| s.id.clone()).collect();
+        if !target.is_empty() {
+            out.push(hscript::Script { rel: rel(&p), scope: "song", target: target.join(","), stage_names: Default::default() });
+        }
+    }
     for s in songs.iter().filter(|s| converted.contains(&s.id)) {
         for (_, p) in files_with_ext(&s.dir.join("scripts"), &SCRIPT_EXTS) {
             out.push(hscript::Script { rel: rel(&p), scope: "song", target: s.id.clone(), stage_names: Default::default() });
@@ -417,12 +476,39 @@ fn list_left_out(ctx: &mut Ctx, songs: &[chart::SongSource]) {
     let src = ctx.src.to_path_buf();
     let scripts = |dir: &Path| files_with_ext(dir, &SCRIPT_EXTS);
     for (name, _) in scripts(&src.join("data")) {
-        ctx.note("Scripts", format!("data/{name}: global script not converted yet"));
+        if name != "global" {
+            ctx.note("Scripts", format!("data/{name}: script not converted (Codename doesn't run it by itself)"));
+        }
     }
-    for (label, dir) in [("state script", "data/states"), ("global script", "data/scripts"), ("note type script", "data/notes"), ("event script", "data/events"), ("script", "scripts")] {
+    let used_events: BTreeSet<String> = songs.iter().flat_map(song_event_names).collect();
+    let used_types: BTreeSet<String> = songs.iter().flat_map(song_note_types).collect();
+    for (name, _) in files_with_ext(&src.join("data/events"), &EVENT_EXTS) {
+        if !used_events.contains(&name) {
+            ctx.note("Scripts", format!("data/events/{name}: event script not translated (no song uses the event)"));
+        }
+    }
+    for (name, _) in scripts(&src.join("data/notes")) {
+        if !used_types.contains(name.trim()) {
+            ctx.note("Scripts", format!("data/notes/{name}: note type script not translated (no song uses the note type)"));
+        }
+    }
+    // `data/scripts/` files some script imports (translated with it).
+    let mut imports = BTreeSet::new();
+    for p in walk(&src).iter().filter(|p| SCRIPT_EXTS.iter().any(|e| p.to_lowercase().ends_with(&format!(".{e}")))) {
+        if let Ok(t) = fs::read(src.join(p)) {
+            imports.extend(hscript::imported_scripts(&String::from_utf8_lossy(&t)));
+        }
+    }
+    let imported: BTreeSet<String> = walk(&src.join("data/scripts"))
+        .into_iter()
+        .filter(|r| imports.contains(&format!("data/scripts/{}", r.rsplit_once('.').map_or(r.as_str(), |(s, _)| s))))
+        .collect();
+    for (label, dir) in [("state script", "data/states"), ("script that nothing imports (stage and character XML <script> nodes aren't supported yet)", "data/scripts"), ("script", "scripts")] {
         for rel in walk(&src.join(dir)) {
             if SCRIPT_EXTS.iter().any(|e| rel.to_lowercase().ends_with(&format!(".{e}"))) {
-                if dir == "data/states" {
+                if dir == "data/scripts" && imported.contains(&rel) {
+                    continue;
+                } else if dir == "data/states" {
                     // Custom scripted menus are out of scope: only in-level scripts run.
                     ctx.note("Scripts", format!("{dir}/{rel}: custom menu script (not supported)"));
                 } else {
@@ -438,8 +524,75 @@ fn list_left_out(ctx: &mut Ctx, songs: &[chart::SongSource]) {
     if !walk(&src.join("data/dialogue")).is_empty() || songs.iter().any(|s| s.dir.join("dialogue.xml").is_file()) {
         ctx.note("Skipped", "dialogue (data/dialogue, songs/*/dialogue.xml) isn't converted");
     }
-    if !walk(&src.join("data/notes")).is_empty() || !walk(&src.join("images/game/notes")).is_empty() {
-        ctx.note("Skipped", "custom note skins and note types need scripts; the default notes are used");
+}
+
+/// A string literal assigned to `field` (`e.noteSprite = "game/notes/x"`).
+fn assigned_literal(text: &str, field: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(i) = rest.find(field) {
+        let after = rest[i + field.len()..].trim_start();
+        let before_ok = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric();
+        if before_ok && after.starts_with('=') && !after.starts_with("==") {
+            let v = after[1..].trim_start();
+            if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                if let Some(end) = v[1..].find(q) {
+                    return Some(v[1..1 + end].to_owned());
+                }
+            }
+        }
+        rest = &rest[i + field.len()..];
+    }
+    None
+}
+
+/// Custom note skins: the mod's replacement for `game/notes/default`, and
+/// scripts that set `noteSprite` / a strum's `sprite` to a sheet in
+/// `onNoteCreation` / `onStrumCreation`, for the songs they run in.
+fn note_skins(ctx: &mut Ctx, src: &Path, songs: &[chart::SongSource], converted: &[String]) {
+    let mut per_song: std::collections::BTreeMap<String, (String, Option<String>)> = Default::default();
+    let has_sheet = |k: &str| src.join(format!("images/{k}.png")).is_file() && src.join(format!("images/{k}.xml")).is_file();
+    if has_sheet("game/notes/default") {
+        for id in converted {
+            per_song.insert(id.clone(), ("game/notes/default".into(), None));
+        }
+    }
+    for s in script_list(src, songs, converted) {
+        let Ok(text) = fs::read_to_string(src.join(&s.rel)) else { continue };
+        let note = text.contains("onNoteCreation").then(|| assigned_literal(&text, "noteSprite")).flatten();
+        let strum = text.contains("onStrumCreation").then(|| assigned_literal(&text, ".sprite")).flatten();
+        let Some(key) = note.clone().or(strum.clone()).map(|k| k.trim_end_matches(".png").to_owned()) else { continue };
+        if !has_sheet(&key) {
+            ctx.note("Skipped", format!("{}: note skin {key} isn't in the mod's images", s.rel));
+            continue;
+        }
+        let strum = strum.map(|k| k.trim_end_matches(".png").to_owned()).filter(|k| *k != key && has_sheet(k));
+        for id in s.target.split(',').filter(|t| !t.is_empty()) {
+            per_song.insert(id.to_owned(), (key.clone(), strum.clone()));
+        }
+    }
+    let mut made: std::collections::BTreeMap<(String, Option<String>), Option<String>> = Default::default();
+    for (id, (key, strum)) in per_song {
+        let style = made
+            .entry((key.clone(), strum.clone()))
+            .or_insert_with(|| match crate::skin_convert::sparrow_style_with(&ctx.out, &key, &key, strum.as_deref(), false) {
+                Ok(st) => Some(st),
+                Err(e) => {
+                    ctx.note("Skipped", format!("note skin {key}: {e}"));
+                    None
+                }
+            })
+            .clone();
+        let Some(style) = style else { continue };
+        let path = ctx.out.join(format!("data/songs/{id}/{id}-metadata.json"));
+        let Some(mut v) = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
+        let pd = &mut v["playData"];
+        if pd.get("noteStyle").and_then(|n| n.as_str()) == Some("pixel") {
+            continue;
+        }
+        pd["noteStyle"] = json!(style);
+        if write_json(&path, &v).is_ok() {
+            ctx.note("Songs", format!("{id}: note skin {key}"));
+        }
     }
 }
 
@@ -448,8 +601,8 @@ fn write_report(ctx: &Ctx, o: &Outcome) -> Result<(), String> {
         "Converted from the Codename Engine mod \"{}\" by RM Engine.\n\n{} songs, {} characters, {} stages, {} story weeks.\n\n\
          This conversion carries the mod's data: songs, charts and their built-in events,\n\
          characters, stages and weeks. Its song and stage HScript is translated to Mixtape\n\
-         (see Scripts below); its other scripts (global, state, character, note and event\n\
-         scripts) aren't converted yet.\n",
+         (see Scripts below), along with its global, event and note type scripts; its state\n\
+         and character scripts aren't converted yet.\n",
         ctx.title, o.songs, o.characters, o.stages, o.weeks
     );
     for (section, lines) in &ctx.report {

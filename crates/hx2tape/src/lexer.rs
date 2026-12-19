@@ -127,10 +127,13 @@ impl<'a> Lexer<'a> {
         self.text[s..self.i].to_owned()
     }
 
-    /// A `#if` condition: `name`, `!cond`, `(a && b || c)`.
+    /// A `#if` condition: `name`, `!cond` or `(a && b || c)`. As in Haxe,
+    /// `&&` and `||` only join conditions inside parentheses: in
+    /// `#if FEATURE || (x) #end` the condition is `FEATURE` alone and
+    /// `|| (x)` is code.
     fn cond_expr(&mut self) -> Result<bool, LexError> {
         self.skip_space()?;
-        self.cond_or()
+        self.cond_atom()
     }
     fn cond_or(&mut self) -> Result<bool, LexError> {
         let mut v = self.cond_and()?;

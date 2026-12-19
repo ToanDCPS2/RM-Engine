@@ -219,6 +219,8 @@ pub fn draw_region(gfx: &mut Gfx, texture: TexId, f: &Frame, dst: [[f32; 2]; 4],
 /// Haxe's parser accepts, so this scans `<SubTexture .../>` tags directly.
 pub(crate) fn parse_sparrow(text: &str) -> Vec<Frame> {
     let mut frames = Vec::new();
+    // Flixel keeps the first frame of a name (`addAtlasFrame` returns the one it has).
+    let mut seen = std::collections::HashSet::new();
     let mut rest = text;
     while let Some(start) = rest.find("<SubTexture") {
         rest = &rest[start + "<SubTexture".len()..];
@@ -248,6 +250,10 @@ pub(crate) fn parse_sparrow(text: &str) -> Vec<Frame> {
         // `width`/`height` give the region as stored; a rotated frame is h x w upright.
         let (sw, sh) = (num("width").unwrap_or(0.0), num("height").unwrap_or(0.0));
         let (w, h) = if rotated { (sh, sw) } else { (sw, sh) };
+        let name = get("name").unwrap_or_default();
+        if !name.is_empty() && !seen.insert(name.to_owned()) {
+            continue;
+        }
         frames.push(Frame {
             name: get("name").unwrap_or_default().to_owned(),
             x: num("x").unwrap_or(0.0),
