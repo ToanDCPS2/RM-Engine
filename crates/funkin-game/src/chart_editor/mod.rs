@@ -1383,7 +1383,7 @@ impl ChartEditor {
             let dir = funkin_core::play::NoteDirection::from_index(n.data.rem_euclid(4) as usize);
             for (i, p) in self.previews.iter_mut().enumerate() {
                 if let (Some(p), Some(dir)) = (p, dir) {
-                    p.ch.on_note(true, player, dir, n.kind.as_deref().unwrap_or(""));
+                    p.ch.on_note(true, player, dir, n.kind.as_deref().unwrap_or(""), false);
                     if player == (i == 0) {
                         p.ch.hold_timer = -n.length / 1000.0;
                     }

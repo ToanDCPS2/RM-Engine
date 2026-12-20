@@ -97,6 +97,15 @@ pub struct NoteSkin {
     /// The receptor hitbox: the atlas's first frame, scaled.
     pub strum_size: (f32, f32),
     pub hold: TexId,
+    /// Per direction, where its hold's body and end are across `hold`
+    /// (0..1: body left, right, end left, right) and down it (body top,
+    /// bottom, end top, bottom). V-Slice's graphic has a column each, full height.
+    pub hold_u: [[f32; 4]; 4],
+    pub hold_v: [[f32; 4]; 4],
+    /// Psych's holds (`holdNote.sparrow`): the body is stretched to the
+    /// trail's length and the end drawn at its own height, where V-Slice
+    /// tiles the body.
+    pub hold_stretch: bool,
     pub hold_scale: f32,
     pub hold_off: [f32; 2],
     pub hold_pixel: bool,
@@ -179,8 +188,18 @@ impl NoteSkin {
             a.texture_filtered(gfx, path, !style.is_pixel(key)).map_err(|e| log::warn!("{e}")).ok()
         };
 
-        // Notes.
-        let notes = atlas(gfx, "note")?;
+        // Notes. A sheet drawn for Psych's RGB shader (`note.rgb`, the
+        // palette per direction) is coloured as it loads.
+        let palette = style.own("note", &["rgb"]).and_then(parse_palette);
+        let rgb_atlas = |gfx: &mut Gfx, key: &str, pal: [[u32; 3]; 4]| -> Result<Atlas, String> {
+            let path = style.asset_path(key).ok_or_else(|| format!("note style {id}: no {key}"))?;
+            rgb_sheet(gfx, a, path, pal)
+        };
+        let notes = match palette {
+            Some(pal) => rgb_atlas(gfx, "note", pal)?,
+            None => atlas(gfx, "note")?,
+        };
+        let same_sheet = |key: &str| style.asset_path(key) == style.asset_path("note");
         let note_scale = style.scale("note");
         let note_frames = DIRS.map(|d| {
             let prefix = style.str("note", &["data", d, "prefix"]).unwrap_or("");
@@ -188,7 +207,11 @@ impl NoteSkin {
         });
 
         // Receptors.
-        let strum = atlas(gfx, "noteStrumline")?;
+        let strum = match palette {
+            Some(_) if same_sheet("noteStrumline") => Atlas { texture: notes.texture, frames: notes.frames.clone() },
+            Some(pal) => rgb_atlas(gfx, "noteStrumline", pal)?,
+            None => atlas(gfx, "noteStrumline")?,
+        };
         let strum_scale = style.scale("noteStrumline");
         let anim = |d: &str, kind: &str| strum.prefix(style.str("noteStrumline", &["data", &format!("{d}{kind}"), "prefix"]).unwrap_or("\u{0}"));
         let statics = DIRS.map(|d| anim(d, "Static"));
@@ -196,8 +219,47 @@ impl NoteSkin {
         let confirms = DIRS.map(|d| anim(d, "Confirm"));
         let strum_size = strum.frames.first().map(|f| (f.frame_w * strum_scale, f.frame_h * strum_scale)).unwrap_or((0.0, 0.0));
 
-        // Hold trails.
-        let hold = tex(gfx, "holdNote").ok_or_else(|| format!("note style {id}: no hold note graphic"))?;
+        // Hold trails: V-Slice's graphic (a body and an end column per
+        // direction), or a Psych sheet's `purple hold piece` / `purple hold end`
+        // frames (`holdNote.sparrow`, the frame names in `data.<dir>.piece / end`).
+        let sparrow_hold = style.own("holdNote", &["sparrow"]).and_then(|v| v.as_bool()).unwrap_or(false);
+        let note_h = notes.frames.get(note_frames[0]).map_or(0.0, |f| f.frame_h * note_scale);
+        let (hold, hold_u, hold_v, hold_off) = if sparrow_hold {
+            let sheet = match palette {
+                Some(_) if same_sheet("holdNote") => Atlas { texture: notes.texture, frames: notes.frames.clone() },
+                Some(pal) => rgb_atlas(gfx, "holdNote", pal)?,
+                None => atlas(gfx, "holdNote")?,
+            };
+            let (tw, th) = gfx.texture_size(sheet.texture);
+            let mut u = [[0.0; 4]; 4];
+            let mut v = [[0.0; 4]; 4];
+            for (i, d) in DIRS.iter().enumerate() {
+                let frame = |part: &str| {
+                    let name = style.str("holdNote", &["data", d, part]).unwrap_or("\u{0}");
+                    sheet.prefix(name).frames.first().map(|&f| &sheet.frames[f]).ok_or_else(|| format!("note style {id}: no {d} hold {part} ({name})"))
+                };
+                let (p, e) = (frame("piece")?, frame("end")?);
+                if p.rotated || e.rotated {
+                    log::warn!("note style {id}: {d} hold frames are rotated in the sheet; they'll look wrong");
+                }
+                u[i] = [p.x / tw, (p.x + p.w) / tw, e.x / tw, (e.x + e.w) / tw];
+                // Sampled half a texel inside each frame, so smoothing doesn't
+                // pull in the sheet's empty space where the body meets the end
+                // (a dark seam); the body also drops its soft last row, as
+                // Psych's pieces overlap it.
+                let soft = if p.h > 4.0 { 1.5 } else { 0.5 };
+                v[i] = [(p.y + 0.5) / th, (p.y + p.h - soft) / th, (e.y + 0.5) / th, (e.y + e.h) / th];
+            }
+            // Psych centres a hold on its note and starts it at the note's middle.
+            (sheet.texture, u, v, [NOTE_NUDGE, STRUMLINE_SIZE / 2.0 - note_h / 2.0])
+        } else {
+            let hold = tex(gfx, "holdNote").ok_or_else(|| format!("note style {id}: no hold note graphic"))?;
+            let u = std::array::from_fn(|l| {
+                let c = l as f32 * 0.25;
+                [c, c + 0.125, c + 0.125, c + 0.25]
+            });
+            (hold, u, [[0.0, 1.0, 0.0, 1.0]; 4], style.offsets("holdNote"))
+        };
 
         // Hold covers.
         let mut covers = Vec::new();
@@ -301,8 +363,11 @@ impl NoteSkin {
             strum_off: style.offsets("noteStrumline"),
             strum_size,
             hold,
+            hold_u,
+            hold_v,
+            hold_stretch: sparrow_hold,
             hold_scale: style.scale("holdNote"),
-            hold_off: style.offsets("holdNote"),
+            hold_off,
             hold_pixel: style.is_pixel("holdNote"),
             ratings,
             rating_sizes,
@@ -329,6 +394,37 @@ impl NoteSkin {
             id,
         })
     }
+}
+
+/// Where V-Slice's strumline puts notes (see `play.rs`).
+const STRUMLINE_SIZE: f32 = 104.0;
+const NOTE_NUDGE: f32 = 2.0;
+
+/// `note.rgb`: four directions' (body, highlight, outline) colours, `0xRRGGBB`.
+fn parse_palette(v: &Value) -> Option<[[u32; 3]; 4]> {
+    let rows = v.as_array().filter(|r| r.len() == 4)?;
+    let mut out = [[0u32; 3]; 4];
+    for (o, r) in out.iter_mut().zip(rows) {
+        let r = r.as_array().filter(|r| r.len() == 3)?;
+        for (c, x) in o.iter_mut().zip(r) {
+            *c = x.as_u64()? as u32;
+        }
+    }
+    Some(out)
+}
+
+/// A Sparrow sheet drawn for Psych's RGB shader, coloured with `pal`
+/// (see [`crate::skin_convert::recolour_sheet`]).
+fn rgb_sheet(gfx: &mut Gfx, a: &Assets, path: &str, pal: [[u32; 3]; 4]) -> Result<Atlas, String> {
+    let png = a.image_path(path);
+    let bytes = funkin_core::vfs::read(&png).map_err(|e| format!("{}: {e}", png.display()))?;
+    let xml_path = png.with_extension("xml");
+    let xml = funkin_core::vfs::read_to_string(&xml_path).map_err(|e| format!("{}: {e}", xml_path.display()))?;
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("{}: {e}", png.display()))?.to_rgba8();
+    let (img, xml) = crate::skin_convert::recolour_sheet(img, &xml, pal);
+    let (w, h) = img.dimensions();
+    let texture = gfx.upload_rgba(w, h, &img);
+    Ok(Atlas { texture, frames: crate::gfx::atlas::parse_sparrow(&xml) })
 }
 
 /// Psych Engine's Hurt Note head art: its RGB-coded note sheet

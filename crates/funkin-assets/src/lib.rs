@@ -24,6 +24,7 @@ pub mod fonts;
 pub mod gamebanana;
 pub mod import;
 pub mod marker;
+pub mod update;
 pub mod paths;
 pub mod validate;
 

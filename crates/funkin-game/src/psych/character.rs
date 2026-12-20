@@ -195,6 +195,8 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
         "psychPosition": [pos[0], pos[1]],
         "psychCameraPosition": [cam[0], cam[1]],
         "psychSize": [fw0 * s, fh0 * s],
+        // The slot shift the offsets were built with (PsychLua's luaCharDelta).
+        "psychShift": [k[0], k[1]],
         "cameraOffsets": [round(cx), round(cy)],
         "isPixel": pixel,
         "danceEvery": if has("danceLeft") && has("danceRight") { 1 } else { 2 },

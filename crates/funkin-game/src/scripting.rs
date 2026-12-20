@@ -41,6 +41,8 @@ const K_FOLLOW: u32 = 20;
 const K_VSIGNAL: u32 = 21;
 /// `PlayState.playerStrumline` (id 0) / `opponentStrumline` (1); `| 2` for one of its members.
 const K_STRUM: u32 = 22;
+/// A script-made `Strumline` no side has taken yet (see `construct_base`).
+const STRUM_UNBOUND: u64 = 2;
 /// A shader (`new AdjustColorShader()`...; id indexes `HostState::shaders`).
 const K_SHADER: u32 = 23;
 /// `new ShaderFilter(shader)` (id = the shader's) / `new BlurFilter()` ([`NO_FILTER`]).
@@ -103,6 +105,8 @@ const K_NSCALE: u32 = 44;
 const SCALE_LINE: u64 = 1 << 62;
 /// With `side << 8 | lane`: a receptor's `scale`.
 const SCALE_LANE: u64 = 1 << 61;
+/// With `SCALE_LINE`: `strumlineScale`, the strumline's scale as a multiple of its note style's.
+const SCALE_MULT: u64 = 1 << 60;
 
 /// A strumline's child groups (`strumline.members` in this order).
 pub const SG_STRUMS: usize = 0;
@@ -136,6 +140,8 @@ pub struct NoteView {
 pub struct StrumState {
     /// `x` / `y` moved from where the engine puts the strumline.
     pub off: [f32; 2],
+    /// `zIndex` as scripts set it (the HUD keeps its own order).
+    pub z_index: i64,
     pub alpha: f32,
     pub visible: bool,
     /// `scale.set(...)`: the receptors' scale (absolute, like FlxSpriteGroup's).
@@ -200,6 +206,7 @@ impl Default for StrumState {
     fn default() -> Self {
         Self {
             off: [0.0; 2],
+            z_index: 0,
             alpha: 1.0,
             visible: true,
             scale: None,
@@ -495,6 +502,12 @@ const CLASSES: &[&str] = &[
     // Psych mods' `runHaxeCode` (psych/PsychLua.tape).
     "PsychRuntime",
     "SortUtil", "AttractState",
+    // RM Engine's per-mod save files (`FlxSave`, Psych's `initSaveData`).
+    "ModSave",
+    // The music's spectrum for script `SpectralAnalyzer`s (VSliceExtras.tape).
+    "RMVis",
+    // funkin.util.tools.IntTools.
+    "IntTools",
 ];
 
 /// Engine screens a script class can extend: made as a sprite group the
@@ -755,6 +768,8 @@ pub(crate) struct Group {
     /// `maxSize` (0: unlimited) and `recycle`'s rotating `_marker`.
     max_size: usize,
     marker: usize,
+    /// `cameras`, once set: given to every member (and members added later).
+    cams: Option<Value>,
 }
 
 /// A group's `maxSize` from its constructor: `FlxSpriteGroup(x, y, maxSize)`,
@@ -814,11 +829,22 @@ pub struct HostState {
     pub(crate) char_fwd: Vec<(u64, String)>,
     /// Script `ABotVis` visualizers.
     pub(crate) vis: Vec<VisBars>,
+    /// The music's 7-bar spectrum for script `SpectralAnalyzer`s, worked out
+    /// once one has asked for it.
+    pub(crate) music_levels: crate::spectrum::Analyzer<7>,
+    /// Sprites' `clipRect`s (script `FlxRect`s), by sprite id.
+    pub(crate) clip_rects: HashMap<u64, Value>,
+    /// `PlayState.isGameOverState`: the player died (and no script cancelled it).
+    pub(crate) game_over: bool,
+    pub(crate) want_levels: bool,
     /// Character id -> the script class for it (bound when `fetchCharacter` makes one).
     pub(crate) char_classes: HashMap<String, String>,
     pub(crate) texts: Vec<ScriptText>,
     /// `healthBar.createFilledBar(empty, fill)`: the health bar's colours.
     pub hud_bar_colors: Option<([f32; 3], [f32; 3])>,
+    /// Psych's `triggerEvent` of a built-in event the play scene handles
+    /// (scroll speed, health icons): run after this update.
+    pub psych_events: Vec<funkin_core::song::SongEventData>,
     /// Psych's `exitSong` / `restartSong`, done after this update.
     pub psych_exit: bool,
     pub psych_restart: bool,
@@ -2031,6 +2057,9 @@ impl Scripts {
     /// Script `ABotVis` bars: `drawFFT` from the instrumental at `pos_ms`.
     pub fn update_vis(&mut self, world: &mut World, pcm: &crate::audio::Pcm, pos_ms: f64) {
         let st = &mut self.state;
+        if st.want_levels {
+            st.music_levels.update(pcm, pos_ms);
+        }
         for v in &mut st.vis {
             v.analyzer.update(pcm, pos_ms);
             let shown = st.groups.get(v.group).is_some_and(|g| !g.hidden);
@@ -2740,6 +2769,22 @@ impl Scripts {
                     }
                 }
             }
+            ctx.sync_clip_rects();
+            // Character scripts' own `draw()` (Nene's speaker visualiser draws its bars there).
+            let drawers: Vec<Value> = ctx
+                .state
+                .bound
+                .iter()
+                .filter(|b| matches!(b, Value::Instance(i) if i.class.has_method("draw") && i.base_ref().is_some_and(|r| r.kind == K_SPRITE && r.id & CHAR != 0)))
+                .cloned()
+                .collect();
+            for c in &drawers {
+                if let Err(e) = interp.call_method(&mut ctx, c, "draw", vec![]) {
+                    if failed.insert(format!("chardraw:{e}")) {
+                        log::warn!("script character draw: {e}");
+                    }
+                }
+            }
             // Script-class sprites on the stage (FlxSprite.update).
             // (Killed ones don't: `exists` is false.)
             let ups: Vec<Value> = ctx.state.updatables.iter().filter(|u| !Ctx::sprite_id(u).is_some_and(|id| ctx.state.killed.contains(&id))).cloned().collect();
@@ -2931,6 +2976,10 @@ const PREF_ZOOM: u32 = 2;
 const PREF_DOWNSCROLL: u32 = 4;
 const PREF_MIDDLESCROLL: u32 = 8;
 const PREF_SUBTITLES: u32 = 16;
+/// Options > Performance Mode.
+const PREF_PERFORMANCE: u32 = 32;
+/// Options > Note Splash Opacity, percent (Psych's `splashAlpha`).
+static SPLASH_OPACITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 fn pref(bit: u32) -> bool {
     PREFS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
@@ -2938,11 +2987,12 @@ fn pref(bit: u32) -> bool {
 
 /// Tell scripts the current preferences.
 pub fn set_prefs(s: &crate::settings::Settings) {
-    let bits = [(s.flashing_lights, PREF_FLASHING), (s.zoom_camera, PREF_ZOOM), (s.downscroll, PREF_DOWNSCROLL), (s.middlescroll, PREF_MIDDLESCROLL), (s.subtitles, PREF_SUBTITLES)]
+    let bits = [(s.flashing_lights, PREF_FLASHING), (s.zoom_camera, PREF_ZOOM), (s.downscroll, PREF_DOWNSCROLL), (s.middlescroll, PREF_MIDDLESCROLL), (s.subtitles, PREF_SUBTITLES), (s.performance_mode, PREF_PERFORMANCE)]
         .iter()
         .filter(|(on, _)| *on)
         .fold(0, |a, (_, b)| a | b);
     PREFS.store(bits, std::sync::atomic::Ordering::Relaxed);
+    SPLASH_OPACITY.store(if s.note_splashes { s.note_splash_opacity.clamp(0, 100) as u32 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     let binds = [
         ("NOTE_LEFT", crate::settings::Control::NoteLeft),
         ("NOTE_DOWN", crate::settings::Control::NoteDown),
@@ -3131,6 +3181,148 @@ fn same_value(a: &Value, b: &Value) -> bool {
     a.same_function(b)
 }
 
+/// A string argument, `""` for none.
+fn opt_str(a: &[Value], i: usize) -> String {
+    match a.get(i) {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// New: mods' own save data, one file per save in a folder per mod:
+/// `<data>/mod-saves/<mod folder>/<path>/<name>.json`. The mod is the one
+/// whose script opened the save (`_shared` when no mod's script did).
+pub mod mod_saves {
+    use super::{json_to_value, value_to_json, Value};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    thread_local! {
+        /// Saves opened this run, by file: the data scripts change.
+        static OPEN: RefCell<HashMap<PathBuf, Value>> = RefCell::new(HashMap::new());
+        /// `FlxG.save` for each mod.
+        static FLXG: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    }
+
+    /// A safe file or folder name: characters Windows or Linux won't take become `_`.
+    fn clean(s: &str) -> String {
+        let s: String = s.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+        let s = s.trim_matches(|c| c == '.' || c == ' ').to_owned();
+        if s.is_empty() { "_".into() } else { s }
+    }
+
+    /// The folder of the mod whose script is running now, `""` for none.
+    pub fn owner() -> String {
+        funkin_script::running_files()
+            .iter()
+            .find_map(|f| funkin_core::vfs::from_mod(std::path::Path::new(f)))
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            // A converted mod's folder is `<name> (RM Engine)`: its saves go under `<name>`.
+            .map(|n| n.strip_suffix(" (RM Engine)").map(str::to_owned).unwrap_or(n))
+            .unwrap_or_default()
+    }
+
+    /// Where the mods' saves are kept.
+    pub fn root() -> PathBuf {
+        crate::settings::data_dir().join("mod-saves")
+    }
+
+    fn file(owner: &str, path: &str, name: &str) -> PathBuf {
+        let mut p = root().join(if owner.is_empty() { "_shared".to_owned() } else { clean(owner) });
+        for seg in path.split(['/', '\\']).filter(|s| !s.trim().is_empty()) {
+            p = p.join(clean(seg));
+        }
+        p.join(format!("{}.json", clean(name)))
+    }
+
+    /// A save's data (the same object for every script that opens it).
+    pub fn load(owner: &str, path: &str, name: &str) -> Value {
+        let f = file(owner, path, name);
+        OPEN.with(|o| {
+            o.borrow_mut()
+                .entry(f.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(&f)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .filter(|j| j.is_object())
+                        .map(|j| json_to_value(&j))
+                        .unwrap_or_else(|| Value::object(vec![]))
+                })
+                .clone()
+        })
+    }
+
+    fn write(f: &PathBuf, data: &Value) -> bool {
+        let r = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(f, serde_json::to_string_pretty(&value_to_json(data)).unwrap_or_default()));
+        if let Err(e) = &r {
+            log::warn!("mod save {}: {e}", f.display());
+        }
+        r.is_ok()
+    }
+
+    /// Write a save (`data`, which becomes its data from now on).
+    pub fn flush(owner: &str, path: &str, name: &str, data: &Value) -> bool {
+        let f = file(owner, path, name);
+        OPEN.with(|o| o.borrow_mut().insert(f.clone(), data.clone()));
+        write(&f, data)
+    }
+
+    /// Delete a save; its new, empty data.
+    pub fn erase(owner: &str, path: &str, name: &str) -> Value {
+        let f = file(owner, path, name);
+        let _ = std::fs::remove_file(&f);
+        let d = Value::object(vec![]);
+        OPEN.with(|o| o.borrow_mut().insert(f, d.clone()));
+        d
+    }
+
+    /// Write every save opened this run (when the game closes, as Flixel does).
+    pub fn flush_all() {
+        let open: Vec<(PathBuf, Value)> = OPEN.with(|o| o.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        for (f, d) in open {
+            write(&f, &d);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn save_names_stay_in_their_folder() {
+            assert_eq!(super::clean("My Mod"), "My Mod");
+            assert_eq!(super::clean(".."), "_");
+            assert_eq!(super::clean("a:b?c"), "a_b_c");
+            let f = super::file("Whitty", "../../x", "save");
+            assert!(f.starts_with(super::root().join("Whitty")), "{}", f.display());
+        }
+    }
+
+    /// `FlxG.save` for the mod whose script asks: `data`, `flush()`, `erase()`.
+    pub fn flxg_save() -> Value {
+        let owner = owner();
+        FLXG.with(|m| {
+            m.borrow_mut()
+                .entry(owner.clone())
+                .or_insert_with(|| {
+                    let data = load(&owner, "", "save");
+                    let (o1, o2) = (owner.clone(), owner.clone());
+                    let flush = Value::native(move |_, _, _, _| {
+                        let d = load(&o1, "", "save");
+                        Ok(Value::Bool(flush(&o1, "", "save", &d)))
+                    });
+                    let erase = Value::native(move |_, _, _, _| {
+                        erase(&o2, "", "save");
+                        Ok(Value::Bool(true))
+                    });
+                    let obj = Value::object(vec![("data", data), ("flush", flush), ("erase", erase), ("isBound", Value::Bool(true))]);
+                    obj
+                })
+                .clone()
+        })
+    }
+}
+
 thread_local! {
     /// `Save.instance` (its `modOptions` live in `mod_options.json`).
     static SAVE: Value = {
@@ -3190,12 +3382,20 @@ thread_local! {
                 None => Value::Null,
             })
         });
-        Value::object(vec![("modOptions", opts), ("flush", flush), ("hasBeatenSong", beaten), ("hasBeatenLevel", beaten_level), ("getLevelScore", level_score)])
+        // `isSongFavorited("song:variation")`: a favourite in freeplay.
+        let favorited = Value::native(|_, _, _, a| {
+            let id = arg(&a, 0).to_string();
+            let id = if id.contains(':') { id } else { format!("{id}:default") };
+            Ok(Value::Bool(SONG_FAVORITES.with(|s| s.borrow().contains(&id))))
+        });
+        Value::object(vec![("modOptions", opts), ("flush", flush), ("hasBeatenSong", beaten), ("hasBeatenLevel", beaten_level), ("getLevelScore", level_score), ("isSongFavorited", favorited)])
     };
     /// Saved best week scores, `level:difficulty` (for `Save.hasBeatenLevel`).
     static LEVEL_SCORES: RefCell<HashMap<String, i64>> = RefCell::new(HashMap::new());
     /// Saved best scores, `song:difficulty:variation` (for `Save.hasBeatenSong`).
     static SONG_SCORES: RefCell<HashMap<String, i64>> = RefCell::new(HashMap::new());
+    /// Freeplay's favourite songs, `song:variation` (for `Save.isSongFavorited`).
+    static SONG_FAVORITES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The week's tallies before this song (`Highscore.talliesLevel`, story mode).
     static CAMPAIGN_TALLIES: std::cell::Cell<funkin_core::scoring::Tallies> = std::cell::Cell::new(Default::default());
 }
@@ -3238,6 +3438,11 @@ fn tallies_of(v: &Value) -> funkin_core::scoring::Tallies {
 }
 
 /// Tell scripts about the saved song scores (`song:difficulty:variation` → best score).
+/// Tell scripts which songs are favourites in freeplay (`song:variation`).
+pub fn set_song_favorites(favs: impl IntoIterator<Item = String>) {
+    SONG_FAVORITES.with(|s| *s.borrow_mut() = favs.into_iter().collect());
+}
+
 pub fn set_song_scores(scores: HashMap<String, i64>) {
     SONG_SCORES.with(|s| *s.borrow_mut() = scores);
 }
@@ -4680,6 +4885,8 @@ impl Ctx<'_> {
             ("TitleState", "initialized") => Value::Bool(TITLE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed)),
             ("FlxTransitionableState", "skipNextTransIn" | "skipNextTransOut") => Value::Bool(false),
             ("FlxG", "keys") => Value::Host(HostRef { kind: K_KEYS, id: 0 }),
+            // The game's save, as Psych and Codename scripts use it: one per mod.
+            ("FlxG", "save") => mod_saves::flxg_save(),
             ("FlxG", "onMobile") => Value::Bool(false),
             ("PlayState", "instance") => Value::Host(HostRef { kind: K_PLAYSTATE, id: 0 }),
             ("ModStore", "stores") => Value::Host(HostRef { kind: K_MODSTORE, id: 0 }),
@@ -4813,7 +5020,9 @@ impl Ctx<'_> {
             ("Preferences", "downscroll") => Value::Bool(pref(PREF_DOWNSCROLL)),
             ("Preferences", "middlescroll") => Value::Bool(pref(PREF_MIDDLESCROLL)),
             ("Preferences", "subtitles") => Value::Bool(pref(PREF_SUBTITLES)),
-            ("Preferences", "lowQuality") => Value::Bool(false),
+            ("Preferences", "lowQuality") => Value::Bool(pref(PREF_PERFORMANCE)),
+            ("Preferences", "shaders") => Value::Bool(!pref(PREF_PERFORMANCE)),
+            ("Preferences", "splashAlpha") => Value::Float(SPLASH_OPACITY.load(std::sync::atomic::Ordering::Relaxed) as f64 / 100.0),
             _ => {
                 let _ = interp;
                 return None;
@@ -4929,6 +5138,23 @@ impl Ctx<'_> {
                 v
             }
             ("ModStore", "get") => self.state.mod_store.get(&arg(&a, 0).to_string()).cloned().unwrap_or(Value::Null),
+            // `FlxEase.<name>(t)` called directly, and RM Engine's `FlxEase.ease(name, t)`
+            // for an ease kept as a value (eases reach scripts as their names).
+            ("FlxEase", "ease") => Value::Float(funkin_core::camera::ease(&arg(&a, 0).to_string(), arg(&a, 1).f())),
+            ("FlxEase", e) if funkin_core::camera::ease_exists(e) => Value::Float(funkin_core::camera::ease(e, arg(&a, 0).f())),
+            // New: each mod's own save files (`FlxSave`, Psych's `initSaveData`).
+            // A stand-in camera for `RenderTexture.drawToCamera` (VSliceExtras.tape):
+            // a timeline drawn to it notes its frame there.
+            ("IntTools", "clamp") => Value::Int(arg(&a, 0).i().max(arg(&a, 1).i()).min(arg(&a, 2).i())),
+            ("RMVis", "camera") => Value::object(vec![("__frame", Value::Int(0))]),
+            ("RMVis", "levels") => {
+                self.state.want_levels = true;
+                Value::array(self.state.music_levels.levels.iter().map(|&l| Value::Float(l as f64)).collect())
+            }
+            ("ModSave", "owner") => Value::str(&mod_saves::owner()),
+            ("ModSave", "load") => mod_saves::load(&arg(&a, 0).to_string(), &opt_str(&a, 1), &arg(&a, 2).to_string()),
+            ("ModSave", "flush") => Value::Bool(mod_saves::flush(&arg(&a, 0).to_string(), &opt_str(&a, 1), &arg(&a, 2).to_string(), &arg(&a, 3))),
+            ("ModSave", "erase") => mod_saves::erase(&arg(&a, 0).to_string(), &opt_str(&a, 1), &arg(&a, 2).to_string()),
             // funkin.util.SortUtil: the defaults first (in their order), then the rest alphabetically.
             ("SortUtil", "defaultsThenAlphabetically" | "defaultThenAlphabetically") => {
                 let defaults: Vec<String> = match arg(&a, 0) {
@@ -5625,7 +5851,12 @@ impl Ctx<'_> {
     fn nscale(&self, id: u64) -> [f32; 2] {
         if id & SCALE_LINE != 0 {
             let s = &self.state.strum[(id & 1) as usize];
-            return s.scale.unwrap_or([s.skin_scale[0]; 2]);
+            let p = s.scale.unwrap_or([s.skin_scale[0]; 2]);
+            if id & SCALE_MULT != 0 {
+                let k = if s.skin_scale[0] > 0.0 { s.skin_scale[0] } else { 1.0 };
+                return [p[0] / k, p[1] / k];
+            }
+            return p;
         }
         if id & SCALE_LANE != 0 {
             let s = &self.state.strum[(id >> 8) as usize & 1];
@@ -5637,7 +5868,9 @@ impl Ctx<'_> {
 
     fn set_nscale(&mut self, id: u64, p: [f32; 2]) {
         if id & SCALE_LINE != 0 {
-            self.state.strum[(id & 1) as usize].scale = Some(p);
+            let s = &mut self.state.strum[(id & 1) as usize];
+            let p = if id & SCALE_MULT != 0 { [p[0] * s.skin_scale[0], p[1] * s.skin_scale[0]] } else { p };
+            s.scale = Some(p);
             return;
         }
         if id & SCALE_LANE != 0 {
@@ -5658,7 +5891,27 @@ impl Ctx<'_> {
         }
     }
 
+    /// Copy each sprite's `clipRect` (as scripts tween it) to what it draws.
+    fn sync_clip_rects(&mut self) {
+        let rects: Vec<(u64, Value)> = self.state.clip_rects.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (id, v) in rects {
+            let num = |n: &str| -> f32 {
+                match &v {
+                    Value::Instance(i) => i.fields.borrow().get(n).map_or(0.0, |x| x.f() as f32),
+                    other => other.field(n).map_or(0.0, |x| x.f() as f32),
+                }
+            };
+            let r = [num("x"), num("y"), num("width"), num("height")];
+            if let Some(a) = self.actor(id) {
+                a.clip = Some(r);
+            }
+        }
+    }
+
     fn sprite_get(&mut self, id: u64, field: &str) -> Option<Value> {
+        if field == "clipRect" {
+            return Some(self.state.clip_rects.get(&id).cloned().unwrap_or(Value::Null));
+        }
         let killed = self.state.killed.contains(&id);
         if field == "bitmap" && self.state.videos.contains_key(&id) {
             return Some(Value::Host(HostRef { kind: K_VBITMAP, id }));
@@ -5731,7 +5984,7 @@ impl Ctx<'_> {
         if field == "library" {
             // `library.getSymbol(name).timeline.getLayer(i).forEachFrame(f -> f.forEachElement(e -> e.visible = false))`:
             // the element hides the symbol's art when it's made invisible.
-            let get_symbol = Value::native(move |_, _, _, a| {
+            let get_symbol = Value::native(move |interp, host, _, a| {
                 let name = arg(&a, 0).to_string();
                 let el = Value::object(vec![("visible", Value::Bool(true)), ("__sprite", Value::Int(id as i64)), ("__symbol", Value::str(&name))]);
                 let for_each_el = {
@@ -5752,7 +6005,29 @@ impl Ctx<'_> {
                         Ok(Value::Null)
                     }),
                 )]);
-                let timeline = Value::object(vec![("getLayer", Value::native(move |_, _, _, _| Ok(layer.clone())))]);
+                let len = host.call(interp, HostRef { kind: K_SPRITE, id }, "__symbol_len", vec![Value::str(&name)])?.map_or(1, |v| v.i()).max(1);
+                let bounds = || Value::object(vec![("x", Value::Float(0.0)), ("y", Value::Float(0.0)), ("width", Value::Float(1.0)), ("height", Value::Float(1.0))]);
+                let sprite = Value::Host(HostRef { kind: K_SPRITE, id });
+                // What the flixel-animate stand-ins (VSliceExtras.tape) need:
+                // its symbol and sprite, length, and `draw`, which tells the
+                // stand-in camera which frame it would draw.
+                let timeline = Value::object(vec![
+                    ("getLayer", Value::native(move |_, _, _, _| Ok(layer.clone()))),
+                    ("name", Value::str(&name)),
+                    ("parent", sprite),
+                    ("frameCount", Value::Int(len)),
+                    ("currentFrame", Value::Int(0)),
+                    ("_bounds", bounds()),
+                    ("getWholeBounds", Value::native(move |_, _, _, _| Ok(bounds()))),
+                    (
+                        "draw",
+                        Value::native(|_, _, this, a| {
+                            let f = this.and_then(|t| t.field("currentFrame")).unwrap_or(Value::Int(0));
+                            arg(&a, 0).set_field("__frame", f);
+                            Ok(Value::Null)
+                        }),
+                    ),
+                ]);
                 Ok(Value::object(vec![("timeline", timeline)]))
             });
             return Some(Value::object(vec![("getSymbol", get_symbol)]));
@@ -5962,11 +6237,15 @@ impl Ctx<'_> {
         // BaseCharacter.set_x / set_y move the camera focus point along.
         if id & CHAR != 0 && (field == "x" || field == "y") {
             let axis = (field == "y") as usize;
-            if let Some(c) = self.world.as_deref_mut().and_then(|w| w.chars.get_mut((id & 0xFF) as usize)?.as_mut()) {
+            let slot = (id & 0xFF) as usize;
+            if let Some(w) = self.world.as_deref_mut().filter(|w| w.chars.get(slot).is_some_and(Option::is_some)) {
+                let c = w.chars[slot].as_mut().unwrap();
                 let pos = if axis == 0 { &mut c.actor.x } else { &mut c.actor.y };
                 let to = v.f() as f32;
-                c.focus[axis] += (to - *pos) as f64;
+                let mut d = [0.0; 2];
+                d[axis] = (to - *pos) as f64;
                 *pos = to;
+                w.char_moved(slot, d);
                 return true;
             }
         }
@@ -6054,7 +6333,18 @@ impl Ctx<'_> {
             "idleSuffix" => a.idle_suffix = if v.is_null() { String::new() } else { v.to_string() },
             "shouldAlternate" => a.should_alternate = if v.is_null() { None } else { Some(v.truthy()) },
             "antialiasing" => a.pixelated = !v.truthy(),
-            "active" | "useRenderTexture" | "flipY" | "pixelPerfectRender" | "pixelPerfectPosition" | "moves" | "immovable" | "solid" | "origin" | "clipRect" => {}
+            "active" | "useRenderTexture" | "flipY" | "pixelPerfectRender" | "pixelPerfectPosition" | "moves" | "immovable" | "solid" | "origin" => {}
+            // `clipRect`: kept (a live `FlxRect`, read every frame by `sync_clip_rects`).
+            "clipRect" => {
+                if v.is_null() {
+                    self.state.clip_rects.remove(&id);
+                    if let Some(a) = self.actor(id) {
+                        a.clip = None;
+                    }
+                } else {
+                    self.state.clip_rects.insert(id, v.clone());
+                }
+            }
             _ => return false,
         }
         if reorder {
@@ -6108,6 +6398,31 @@ impl Ctx<'_> {
                 let name = arg(a, 0).to_string();
                 if let Some(act) = self.actor(id) {
                     act.hide_symbols(&name, true);
+                }
+                return Some(Value::Null);
+            }
+            // flixel-animate stand-ins (VSliceExtras.tape `AtlasInstance`): a
+            // symbol shown at one of its own frames (`none` clears), or hidden.
+            "__symbol_frame" => {
+                let name = arg(a, 0).to_string();
+                let f = match arg(a, 1) {
+                    Value::Null => None,
+                    v => Some(v.i().max(0) as u32),
+                };
+                if let Some(act) = self.actor(id) {
+                    act.symbol_state(&name, Some(f), None);
+                }
+                return Some(Value::Null);
+            }
+            "__symbol_len" => {
+                let name = arg(a, 0).to_string();
+                return Some(Value::Int(self.actor(id).and_then(|act| act.symbol_len(&name)).unwrap_or(1) as i64));
+            }
+            "__symbol_visible" => {
+                let name = arg(a, 0).to_string();
+                let on = arg(a, 1).truthy();
+                if let Some(act) = self.actor(id) {
+                    act.symbol_state(&name, None, Some(on));
                 }
                 return Some(Value::Null);
             }
@@ -6295,8 +6610,11 @@ impl Ctx<'_> {
                         Some(Value::Str(s)) => s.to_string(),
                         _ => String::new(),
                     };
-                    if let Some(c) = self.world.as_deref_mut().and_then(|w| w.chars.get_mut((id & 0xFF) as usize)?.as_mut()) {
-                        c.on_note(method == "onNoteHit", must, dir, &kind);
+                    if let Some(w) = self.world.as_deref_mut() {
+                        let psych = w.psych;
+                        if let Some(c) = w.chars.get_mut((id & 0xFF) as usize).and_then(Option::as_mut) {
+                            c.on_note(method == "onNoteHit", must, dir, &kind, psych);
+                        }
                     }
                 }
                 return Some(Value::Null);
@@ -6453,12 +6771,13 @@ impl Ctx<'_> {
             "resetPosition" if id & CHAR != 0 => {
                 // Bopper.resetPosition; BaseCharacter's x/y setters move the camera focus along.
                 let slot = (id & 0xFF) as usize;
-                if let Some(c) = self.world.as_deref_mut().and_then(|w| w.chars[slot].as_mut()) {
-                    let [dx, dy] = [c.original[0] - c.actor.x, c.original[1] - c.actor.y];
-                    c.actor.x = c.original[0];
-                    c.actor.y = c.original[1];
-                    c.focus[0] += dx as f64;
-                    c.focus[1] += dy as f64;
+                if let Some(w) = self.world.as_deref_mut() {
+                    if let Some(c) = w.chars[slot].as_mut() {
+                        let [dx, dy] = [c.original[0] - c.actor.x, c.original[1] - c.actor.y];
+                        c.actor.x = c.original[0];
+                        c.actor.y = c.original[1];
+                        w.char_moved(slot, [dx as f64, dy as f64]);
+                    }
                 }
                 Value::Null
             }
@@ -6880,6 +7199,7 @@ impl Ctx<'_> {
             // The song's live tallies (misses, combo, hits), for the Psych and Codename layers.
             "rmTallies" => tallies_value(&self.state.tallies),
             "isPracticeMode" => Value::Bool(self.state.practice),
+            "isGameOverState" => Value::Bool(self.state.game_over),
             "isChartingMode" | "isMinimalMode" | "disableKeys" | "isGamePaused" | "justUnpaused" | "startingSong" => Value::Bool(false),
             "subState" => self.state.sub_state.clone().unwrap_or(Value::Null),
             "persistentUpdate" | "persistentDraw" => Value::Bool(true),
@@ -7142,8 +7462,17 @@ impl Host for Ctx<'_> {
                     "scale" => Value::Host(HostRef { kind: K_NSCALE, id: SCALE_LINE | side as u64 }),
                     "isPlayer" => Value::Bool(side == 0),
                     "isDownscroll" => Value::Bool(s.downscroll),
+                    "notesFollowStrums" => Value::Bool(s.notes_follow),
                     "noteSpacingScale" => Value::Float(s.spacing as f64),
-                    "strumlineScale" => Value::object(vec![("x", Value::Float(1.0)), ("y", Value::Float(1.0))]),
+                    "strumlineScale" => Value::Host(HostRef { kind: K_NSCALE, id: SCALE_LINE | SCALE_MULT | side as u64 }),
+                    "zIndex" => Value::Int(s.z_index),
+                    // `onNoteIncoming` (a signal PlayState listens on): the engine
+                    // already spawns notes for whichever strumline holds the side.
+                    "onNoteIncoming" => Value::object(vec![
+                        ("add", Value::native(|_, _, _, _| Ok(Value::Null))),
+                        ("remove", Value::native(|_, _, _, _| Ok(Value::Null))),
+                        ("dispatch", Value::native(|_, _, _, _| Ok(Value::Null))),
+                    ]),
                     "showNotesplash" => Value::Bool(true),
                     "conductorInUse" => Value::Host(HostRef { kind: K_CONDUCTOR, id: 0 }),
                     "noteData" => match &self.state.strum_note_data[side] {
@@ -7501,6 +7830,7 @@ impl Host for Ctx<'_> {
                     "numFrames" => Value::Int(a.frame_count() as i64),
                     "frameRate" => Value::Float(a.frame_rate() as f64),
                     "paused" => Value::Bool(a.paused),
+                    "looped" => Value::Bool(a.looped()),
                     "reversed" => Value::Bool(false),
                     _ => Value::Null,
                 })
@@ -7672,10 +8002,15 @@ impl Host for Ctx<'_> {
             }
             K_FILTER | K_BITMAP | K_CONTROLS | K_TMGR | K_TWMGR => true,
             K_CURANIM => {
-                if field == "curFrame" {
-                    if let Some(a) = self.actor(obj.id) {
-                        a.frame_override = None;
-                        a.set_frame_number(v.i().max(0) as usize);
+                if let Some(a) = self.actor(obj.id) {
+                    match field {
+                        "curFrame" => {
+                            a.frame_override = None;
+                            a.set_frame_number(v.i().max(0) as usize);
+                        }
+                        "looped" => a.set_looped(v.truthy()),
+                        "paused" => a.paused = v.truthy(),
+                        _ => {}
                     }
                 }
                 true
@@ -7737,6 +8072,17 @@ impl Host for Ctx<'_> {
                 true
             }
             // Other fields aren't the group's: a script class's undeclared variable stays its own.
+            K_GROUP if field == "cameras" || field == "camera" => {
+                let Some(g) = self.state.groups.get_mut(obj.id as usize) else { return Ok(false) };
+                g.cams = Some(v.clone());
+                let members = g.members.clone();
+                for m in &members {
+                    if let Some(id) = Self::sprite_id(m) {
+                        self.sprite_set(id, field, &v);
+                    }
+                }
+                true
+            }
             K_GROUP if field != "zIndex" => false,
             K_GROUP => {
                 if field == "zIndex" {
@@ -8009,13 +8355,19 @@ impl Host for Ctx<'_> {
                 }
                 true
             }
+            // Not on screen yet: setting it up (x, y, cameras...) changes nothing.
+            K_STRUM if obj.id & STRUM_UNBOUND != 0 => true,
             K_STRUM => {
                 let s = &mut self.state.strum[(obj.id & 1) as usize];
                 match field {
                     "visible" => s.visible = v.truthy(),
                     "alpha" => s.alpha = v.f() as f32,
+                    "zIndex" => s.z_index = v.i(),
                     "x" => s.off[0] = v.f() as f32 - s.base[0],
                     "y" => s.off[1] = v.f() as f32 - s.base[1],
+                    // RM Engine: notes, trails, covers and splashes go where their
+                    // receptor went (V-Slice leaves them on the lane). For modcharts.
+                    "notesFollowStrums" => s.notes_follow = v.truthy(),
                     "cameras" | "camera" => {
                         let cam = match v {
                             Value::Array(a) => a.borrow().iter().find_map(|c| match c {
@@ -8735,6 +9087,12 @@ impl Host for Ctx<'_> {
                 }
                 Ok(Some(Value::Host(obj)))
             }
+            // Not taken by a side yet: its methods change nothing (`applyNoteData`
+            // would otherwise land on the player's notes).
+            K_STRUM if obj.id & STRUM_UNBOUND != 0 => Ok(Some(match method {
+                "getXPos" => Value::Float(arg(&args, 0).f() * 112.0),
+                _ => Value::Null,
+            })),
             K_STRUM => {
                 let side = (obj.id & 1) as usize;
                 let lane = || arg(&args, 0).i().max(0) as usize;
@@ -8744,6 +9102,11 @@ impl Host for Ctx<'_> {
                         return Ok(Some(Value::Null));
                     }
                     "getXPos" => return Ok(Some(Value::Float(arg(&args, 0).f() * 112.0 * self.state.strum[side].spacing as f64))),
+                    // `getByIndex(i)` / `getByDirection(dir)`: that lane's arrow (`StrumlineNote`).
+                    "getByIndex" | "getByDirection" => {
+                        let l = lane();
+                        return Ok(Some(if l < self.state.strum[side].keys { Value::Host(HostRef { kind: K_RECEPTOR, id: (side as u64) << 8 | l as u64 }) } else { Value::Null }));
+                    }
                     "destroy" | "clean" | "kill" | "fadeInArrows" | "fadeOutArrows" | "enterMiniMode" | "refresh" => return Ok(Some(Value::Null)),
                     "applyNoteData" => {
                         let notes: Vec<funkin_core::song::SongNoteData> = match arg(&args, 0) {
@@ -9224,6 +9587,39 @@ impl Host for Ctx<'_> {
                     "startConversation" => crate::dialogue::start(interp, self, &arg(&args, 0).to_string()),
                     // PsychLua's `startDialogue(file, music)`: `data/psych/<song>/<file>.json`.
                     "psychExitSong" => self.state.psych_exit = true,
+                    // PsychLua's `triggerEvent(name, value1, value2)` for Psych's built-in events.
+                    "psychTriggerEvent" => {
+                        let raw = [(0.0, arg(&args, 0).to_string(), opt_str(&args, 1), opt_str(&args, 2))];
+                        let tcs = self.state.chart_meta.as_ref().map(|m| m.time_changes.clone()).unwrap_or_default();
+                        let mut skipped = HashMap::new();
+                        let evs = crate::psych::chart::convert_events(&raw, &tcs, &mut skipped, &mut |id, _| id.to_owned());
+                        let step_ms = 15_000.0 / tcs.first().map_or(100.0, |t| t.bpm).max(1.0);
+                        for ev in evs {
+                            match ev.event_kind.as_str() {
+                                // At once, as Psych: the script may move the new character next.
+                                "ChangeCharacter" => {
+                                    let v = ev.value_as_struct("id");
+                                    let slot = v.get("char").and_then(|c| c.as_i64()).unwrap_or(0).clamp(0, 2) as usize;
+                                    let id = v.get("id").and_then(|c| c.as_str()).unwrap_or("").to_owned();
+                                    if let (Some(w), Some(gfx)) = (self.world.as_deref_mut(), self.gfx.as_deref_mut()) {
+                                        if !w.chars[slot].as_ref().is_some_and(|c| c.id == id) {
+                                            match w.load_for_slot(gfx, self.assets, slot, &id) {
+                                                Ok(c) => w.put_character(slot, c),
+                                                Err(e) => log::warn!("Change Character {id}: {e}"),
+                                            }
+                                        }
+                                    }
+                                }
+                                // The play scene's own (scroll speed, icons): after this update.
+                                "ScrollSpeed" | "SetHealthIcon" => self.state.psych_events.push(ev),
+                                _ => {
+                                    if let Some(w) = self.world.as_deref_mut() {
+                                        w.handle_event(&ev, step_ms);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "psychRestartSong" => self.state.psych_restart = true,
                     "psychNotesFollowStrums" => {
                         for s in &mut self.state.strum {
@@ -9515,7 +9911,10 @@ impl Host for Ctx<'_> {
                         } else {
                             grp.members.retain(|x| !x.equals(&m));
                         }
-                        let (added, z, pos, scroll) = (grp.added, grp.z, grp.pos, grp.scroll);
+                        let (added, z, pos, scroll, cams) = (grp.added, grp.z, grp.pos, grp.scroll, grp.cams.clone());
+                        if let (true, Some(c), Some(id)) = (add, &cams, Self::sprite_id(&m)) {
+                            self.sprite_set(id, "cameras", c);
+                        }
                         // `preAdd`: a member's position is relative to the group's,
                         // and it takes the group's scroll factor.
                         if add {
@@ -9906,8 +10305,9 @@ impl Host for Ctx<'_> {
             return Ok(self.new_text(arg(&args, 0).f(), arg(&args, 1).f(), arg(&args, 2).f(), text, size));
         }
         if base == "Strumline" {
-            // Bound to a side when PlayState takes it (`playerStrumline = ...`).
-            return Ok(Value::Host(HostRef { kind: K_STRUM, id: 0 }));
+            // Bound to a side when PlayState takes it (`playerStrumline = ...`);
+            // until then (`STRUM_UNBOUND`) it reads as the player's and changes nothing.
+            return Ok(Value::Host(HostRef { kind: K_STRUM, id: STRUM_UNBOUND }));
         }
         if base == "NoteKind" || base == "ScriptedNoteKind" {
             // super(noteKind, description, noteStyleId, params, noanim, suffix)

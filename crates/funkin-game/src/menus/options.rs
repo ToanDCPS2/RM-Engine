@@ -41,6 +41,8 @@ enum Page {
     ModPrefs,
     /// New: STRUMLINE POSITION.
     StrumPos,
+    /// New: NOTE SKIN (the player's own note skin and colours).
+    NoteSkin,
 }
 
 /// The preference categories (each a page off the main list).
@@ -59,8 +61,8 @@ const CATS: [(&str, Cat); 5] = [("GAMEPLAY", Cat::Gameplay), ("DISPLAY", Cat::Di
 /// Which category a preference is in.
 pub(crate) fn category(name: &str) -> Cat {
     match name {
-        "Naughtyness" | "Downscroll" | "Camera Zooms" | "Subtitles" | "Strumline Background" => Cat::Gameplay,
-        "Antialiasing" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
+        "Naughtyness" | "Downscroll" | "Camera Zooms" | "Subtitles" | "Video Cutscenes" | "Strumline Background" => Cat::Gameplay,
+        "Antialiasing" | "Performance Mode" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
         "Volume" | "Mute" => Cat::Audio,
         "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" => Cat::System,
         _ => Cat::Engine,
@@ -127,6 +129,7 @@ pub(crate) fn pref_blocked(name: &str, s: &Settings) -> bool {
         "Note Highway" => s.drum_mode,
         "Angled Highway Notes" => !s.note_highway || s.drum_mode,
         "Drum Mode" => s.note_highway,
+        "Note Splash Opacity" => !s.note_splashes,
         _ => false,
     }
 }
@@ -175,11 +178,22 @@ pub(crate) fn prefs() -> Vec<Pref> {
             kind: Check(|s| s.drum_mode, |s, v| s.drum_mode = v),
         },
         Pref { name: "Note Splashes", desc: "When enabled, hitting a note perfectly makes it splash, and held notes glow at the receptor.", kind: Check(|s| s.note_splashes, |s, v| s.note_splashes = v) },
+        Pref {
+            name: "Note Splash Opacity",
+            desc: "How see-through note splashes and hold covers are. Needs Note Splashes on.",
+            kind: Num { get: |s| s.note_splash_opacity, set: |s, v| s.note_splash_opacity = v, min: 0, max: 100, step: 10, pct: true },
+        },
+        Pref {
+            name: "Performance Mode",
+            desc: "For slow computers: skips stage, script and camera shaders, and asks mod scripts for their low-quality version.",
+            kind: Check(|s| s.performance_mode, |s, v| s.performance_mode = v),
+        },
         Pref { name: "Antialiasing", desc: "When disabled, graphics are drawn without smoothing. Can look sharper and run faster on slow computers.", kind: Check(|s| s.antialiasing, |s, v| s.antialiasing = v) },
         Pref { name: "Strumline Background", desc: "Show a semi-transparent background behind the strumline.", kind: Num { get: |s| s.strumline_background, set: |s, v| s.strumline_background = v, min: 0, max: 100, step: 10, pct: true } },
         Pref { name: "Flashing Lights", desc: "When disabled, flashing effects are dampened. Useful for people with photosensitive epilepsy.", kind: Check(|s| s.flashing_lights, |s, v| s.flashing_lights = v) },
         Pref { name: "Camera Zooms", desc: "When enabled, the camera bounces during songs.", kind: Check(|s| s.zoom_camera, |s, v| s.zoom_camera = v) },
         Pref { name: "Subtitles", desc: "When enabled, subtitles appear during some songs and cutscenes.", kind: Check(|s| s.subtitles, |s, v| s.subtitles = v) },
+        Pref { name: "Video Cutscenes", desc: "When disabled, songs skip their video cutscenes and go straight on.", kind: Check(|s| s.video_cutscenes, |s, v| s.video_cutscenes = v) },
         Pref {
             name: "Debug Display",
             desc: "When enabled, FPS and other debug stats are displayed.",
@@ -513,6 +527,7 @@ pub struct Options {
     prompt: Option<usize>,
     off: Offsets,
     strum: super::strum_pos::StrumPos,
+    skin_page: super::note_skin::NoteSkinPage,
     /// Switch to the offsets page once the menu music has faded (scene time).
     to_offsets_at: Option<f32>,
     drums: Option<Arc<Track>>,
@@ -644,6 +659,7 @@ impl Options {
             prompt: None,
             off: Offsets::default(),
             strum: super::strum_pos::StrumPos::new(settings),
+            skin_page: super::note_skin::NoteSkinPage::new(settings),
             to_offsets_at: None,
             first_time: false,
             drums: None,
@@ -661,7 +677,7 @@ impl Options {
     /// The main list: the categories, MODS (when a mod adds options), then the rest.
     fn main_items(&self) -> Vec<&'static str> {
         // STRUMLINE POSITION leads to its own screen, so it's first.
-        let mut v: Vec<&'static str> = vec!["STRUMLINE POSITION"];
+        let mut v: Vec<&'static str> = vec!["STRUMLINE POSITION", "NOTE SKIN"];
         v.extend(CATS.iter().map(|c| c.0));
         if self.mods.is_some() {
             v.push("MODS");
@@ -843,6 +859,33 @@ impl Options {
         }
         if matches!(raw, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
             self.strum.shift = true;
+            self.skin_page.shift = true;
+        }
+        // NOTE SKIN reads raw keys too (hex digits, Ctrl+C / Ctrl+V).
+        if self.page == Page::NoteSkin && !self.busy() && self.prompt.is_none() {
+            use super::note_skin::SkinKey;
+            if matches!(menu, Some(KeyCode::ArrowLeft | KeyCode::ArrowRight)) && !repeat && self.skin_page.on_number_row() {
+                self.hold.press(menu == Some(KeyCode::ArrowRight));
+            }
+            match self.skin_page.key(raw, menu, repeat, settings) {
+                SkinKey::None => {}
+                SkinKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
+                SkinKey::Changed => {
+                    self.sfx(audio, &self.scroll_sfx, 0.4);
+                    self.dirty = true;
+                }
+                SkinKey::Refused => self.back(audio),
+                SkinKey::Back => {
+                    // Make the chosen skin now, so the next song has it.
+                    if self.skin_page.changed {
+                        crate::note_skins::prepare_or_warn(assets, settings);
+                        self.dirty = true;
+                    }
+                    self.back(audio);
+                    self.page = Page::Main;
+                }
+            }
+            return MenuAction::None;
         }
         let Some(code) = menu else { return MenuAction::None };
         if self.busy() {
@@ -995,6 +1038,8 @@ impl Options {
                     }
                 }
             }
+            // Handled above, before the UI-key check.
+            Page::NoteSkin => {}
             Page::Offsets => match code {
                 KeyCode::ArrowUp | KeyCode::ArrowDown => {
                     self.off.sel = nav(self.off.sel, OFFSET_ITEMS.len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
@@ -1027,7 +1072,9 @@ impl Options {
         }
         if matches!(raw, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
             self.strum.shift = false;
+            self.skin_page.shift = false;
         }
+        self.skin_page.key_up(raw);
         if matches!(menu, Some(KeyCode::ArrowLeft)) {
             self.hold.release(false);
         }
@@ -1083,6 +1130,9 @@ impl Options {
             return;
         }
         let Some(p) = self.pref_list.get(self.pref_sel) else { return };
+        if pref_blocked(p.name, settings) {
+            return;
+        }
         match &p.kind {
             PrefKind::Num { get, set, min, max, step, .. } => {
                 let v = (get(settings) + dir * step).clamp(*min, *max);
@@ -1127,6 +1177,10 @@ impl Options {
                 "STRUMLINE POSITION" => {
                     self.strum = super::strum_pos::StrumPos::new(settings);
                     self.page = Page::StrumPos;
+                }
+                "NOTE SKIN" => {
+                    self.skin_page = super::note_skin::NoteSkinPage::new(settings);
+                    self.page = Page::NoteSkin;
                 }
                 "CONTROLS" => {
                     self.page = Page::Controls;
@@ -1405,6 +1459,11 @@ impl Options {
                         self.dirty = true;
                     }
                 }
+                Page::NoteSkin => {
+                    if self.skin_page.step(settings, steps) {
+                        self.dirty = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1438,6 +1497,7 @@ impl Options {
                 self.update_offsets(dt, pos, settings, audio);
             }
             Page::StrumPos => self.strum.update(dt),
+            Page::NoteSkin => self.skin_page.update(dt, assets),
             Page::Main => {
                 let target = list_scroll_target(self.main_sel, self.main_items().len());
                 self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
@@ -1684,6 +1744,7 @@ impl Options {
             Page::Controls => self.draw_controls(gfx, fonts, settings),
             Page::Offsets => self.draw_offsets(gfx, fonts, skin, settings),
             Page::StrumPos => self.strum.draw(gfx, fonts, skin, settings),
+            Page::NoteSkin => self.skin_page.draw(gfx, fonts, settings),
         }
         if let Some(sel) = self.prompt {
             // Prompt: a dimmed screen, the yellow box, the text and two buttons.

@@ -12,6 +12,8 @@ use std::thread::JoinHandle;
 use winit::keyboard::KeyCode;
 
 use crate::assets::Assets;
+use crate::gfx::atlas::{Anim, Atlas};
+use crate::gfx::text::Font as AtlasFont;
 use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, MaskOp, TexId, VIEW_H, VIEW_W};
 use crate::logo;
@@ -25,25 +27,28 @@ use crate::settings::Settings;
 #[path = "launcher_browser.rs"]
 mod browser;
 
-const RUST: Color = [0.78, 0.36, 0.12, 1.0];
-const RUST_HI: Color = [0.93, 0.50, 0.20, 1.0];
+// The game's menu colours: the note arrows' purple, blue, green and red.
+const RUST: Color = [0.76, 0.29, 0.60, 1.0];
+const RUST_HI: Color = [0.90, 0.40, 0.74, 1.0];
+const PLAY: Color = [0.07, 0.72, 0.18, 1.0];
+const PLAY_HI: Color = [0.16, 0.86, 0.28, 1.0];
 const STEEL: Color = [0.86, 0.86, 0.89, 1.0];
 const DIM: Color = [0.62, 0.58, 0.55, 1.0];
 const FAINT: Color = [0.45, 0.42, 0.40, 1.0];
-const PANEL: Color = [0.07, 0.06, 0.06, 0.82];
+const PANEL: Color = [0.0, 0.0, 0.0, 0.72];
 const ROW_HOT: Color = [1.0, 1.0, 1.0, 0.06];
-const BUTTON: Color = [0.20, 0.17, 0.16, 1.0];
-const BUTTON_HOT: Color = [0.32, 0.27, 0.25, 1.0];
-const ON: Color = [0.25, 0.70, 0.36, 1.0];
+const BUTTON: Color = [0.16, 0.13, 0.22, 1.0];
+const BUTTON_HOT: Color = [0.0, 0.62, 0.72, 1.0];
+const ON: Color = [0.07, 0.72, 0.18, 1.0];
 const OFF: Color = [0.30, 0.28, 0.27, 1.0];
-const DANGER: Color = [0.62, 0.16, 0.14, 1.0];
-const DANGER_HI: Color = [0.80, 0.24, 0.20, 1.0];
+const DANGER: Color = [0.80, 0.16, 0.19, 1.0];
+const DANGER_HI: Color = [0.98, 0.22, 0.25, 1.0];
 
 /// What "Erase saved data" removes from the data folder: scores, unlocks and
 /// favourites, settings and controls, the mod list and mod options, and the
 /// chart editor's preferences and backups. The game files (`install.json`,
 /// the packed and extracted assets, fonts) are kept, so setup isn't redone.
-const SAVED_DATA: [&str; 9] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "chart_editor.json", "character_editor.json", "backups", browser::FAV_FILE];
+const SAVED_DATA: [&str; 11] = ["save.json", "settings.json", "mods.json", "mods.json.bak", "mod_options.json", "mod-saves", "chart_editor.json", "character_editor.json", "backups", browser::FAV_FILE, browser::PREFS_FILE];
 
 /// Erase [`SAVED_DATA`]; the names that couldn't be removed.
 fn erase_saved_data() -> Vec<String> {
@@ -119,9 +124,56 @@ enum Hit {
     Erase,
     EraseYes,
     EraseNo,
+    /// The new-release line: install it, read its notes, restart into it.
+    Update,
+    ReleaseNotes,
+    Restart,
+}
+
+/// New: whether a newer RM Engine release is out, and updating to it.
+#[cfg(feature = "importer")]
+enum Update {
+    Checking(std::sync::mpsc::Receiver<Option<funkin_assets::update::Release>>),
+    None,
+    Available(funkin_assets::update::Release),
+    /// Bytes done and total, and the thread.
+    Installing(funkin_assets::update::Release, Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>, Option<JoinHandle<Result<(), String>>>),
+    Installed(String),
+    Failed(funkin_assets::update::Release, String),
+}
+
+#[cfg(feature = "importer")]
+impl Update {
+    /// Ask GitHub on a thread (no answer, no line).
+    fn check() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+            let r = funkin_assets::update::check().map_err(|e| log::info!("update check: {e}")).ok().flatten();
+            let _ = tx.send(r);
+        });
+        if spawned.is_ok() {
+            Update::Checking(rx)
+        } else {
+            Update::None
+        }
+    }
 }
 
 /// A UI font: the system's, else the game's VCR.
+/// The game's own UI font, as in its menus (from the game files).
+fn vcr_font(assets: &Assets) -> Option<TtfFont> {
+    assets.ttf_path("vcr.ttf").or_else(|| assets.ttf_path("VCR_OSD_Mono.ttf")).and_then(|p| TtfFont::load(&p).ok())
+}
+
+/// VCR has no middle dot: a separator it can draw.
+fn vcr_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('·') {
+        s.replace('·', "|").into()
+    } else {
+        s.into()
+    }
+}
+
 fn system_font(assets: &Assets, bold: bool) -> Option<TtfFont> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let win = std::env::var_os("WINDIR").map(|w| PathBuf::from(w).join("Fonts")).unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
@@ -178,8 +230,17 @@ fn inside(r: [f32; 4], (x, y): (f32, f32)) -> bool {
 pub struct Launcher {
     /// Ctrl is held (Ctrl+V pastes, Ctrl+Backspace erases a word).
     pub ctrl: bool,
+    /// The game's logo (`logoBumpin`) and its bump, or the RM logo without the game files.
+    fnf_logo: Option<(Atlas, Anim)>,
     logo: TexId,
     backdrop: TexId,
+    /// The main menu's backgrounds: `menuBG` (yellow) and `menuDesat` (tinted for the browser).
+    menu_bg: Option<TexId>,
+    menu_desat: Option<TexId>,
+    /// The game's bold Alphabet font, for headings.
+    alphabet: Option<AtlasFont>,
+    /// Text sizes are multiplied by this: the game's VCR font is wide.
+    font_scale: f32,
     font: Option<TtfFont>,
     bold: Option<TtfFont>,
     /// The texture scopes to free when it closes.
@@ -209,6 +270,8 @@ pub struct Launcher {
     notice: Option<(String, f32)>,
     /// Mods being converted into RM Engine mods, one after another.
     convert: Option<Convert>,
+    #[cfg(feature = "importer")]
+    update: Update,
 }
 
 /// Converting mods on another thread: (folder, kind) left to do, the one running.
@@ -224,6 +287,17 @@ impl Launcher {
         let tex_mark = gfx.texture_mark();
         let logo = gfx.upload_rgba(logo::LOGO_W, logo::LOGO_H, &logo::render_logo());
         let backdrop = gfx.upload_rgba(320, 180, &logo::render_backdrop(320, 180));
+        // The game's logo, backgrounds and font: an enabled mod's replacements
+        // restyle the launcher too.
+        let fnf_logo = assets.atlas(gfx, "default:logoBumpin").ok().and_then(|a| {
+            let anim = a.prefix("logo bumpin");
+            (!anim.frames.is_empty()).then_some((a, anim))
+        });
+        let menu_bg = assets.texture(gfx, "default:menuBG").ok();
+        let menu_desat = assets.texture(gfx, "default:menuDesat").ok();
+        let alphabet = assets.font(gfx, "bold", true).ok();
+        let vcr = vcr_font(assets);
+        let font_scale = if vcr.is_some() { 0.86 } else { 1.0 };
         gfx.end_scope();
         let mods = mods::list_in_order();
         let disabled = mods::disabled_mods();
@@ -234,10 +308,15 @@ impl Launcher {
         #[cfg(not(feature = "importer"))]
         let browser_mark = 0;
         Self {
+            fnf_logo,
             logo,
             backdrop,
-            font: system_font(assets, false),
-            bold: system_font(assets, true),
+            menu_bg,
+            menu_desat,
+            alphabet,
+            font: vcr.or_else(|| system_font(assets, false)),
+            bold: if font_scale < 1.0 { None } else { system_font(assets, true) },
+            font_scale,
             tex_marks: [tex_mark, icon_mark, browser_mark],
             view: 0,
             #[cfg(feature = "importer")]
@@ -257,6 +336,8 @@ impl Launcher {
             confirm_delete: None,
             ctrl: false,
             notice: None,
+            #[cfg(feature = "importer")]
+            update: Update::check(),
             convert: None,
         }
     }
@@ -414,6 +495,21 @@ impl Launcher {
         ]
     }
 
+    /// The new-release line under the version: its text's left edge, and the buttons.
+    fn update_x() -> f32 {
+        22.0 + logo::LOGO_W as f32 * 0.24 + 18.0
+    }
+
+    #[cfg(feature = "importer")]
+    fn update_buttons(&self) -> Vec<(Hit, [f32; 4], &'static str)> {
+        let (x, y) = (Self::update_x() + 210.0, 98.0);
+        match &self.update {
+            Update::Available(_) | Update::Failed(..) => vec![(Hit::Update, [x, y, 96.0, 26.0], "Update"), (Hit::ReleaseNotes, [x + 104.0, y, 130.0, 26.0], "What's new")],
+            Update::Installed(_) => vec![(Hit::Restart, [x, y, 120.0, 26.0], "Restart now")],
+            _ => vec![],
+        }
+    }
+
     fn skip_rect() -> [f32; 4] {
         [MODS_X, VIEW_H - 74.0, 28.0, 28.0]
     }
@@ -443,6 +539,12 @@ impl Launcher {
         #[cfg(feature = "importer")]
         if self.view == 1 && self.browser.modal() {
             return self.browser.hit(m).map(Hit::Browser);
+        }
+        #[cfg(feature = "importer")]
+        for (h, r, _) in self.update_buttons() {
+            if inside(r, m) {
+                return Some(h);
+            }
         }
         let header = if self.view == 0 { Self::header_buttons().to_vec() } else { Vec::new() };
         for (h, r, _) in Self::view_tabs().into_iter().chain(header).chain(Self::bottom_buttons()) {
@@ -628,6 +730,24 @@ impl Launcher {
             Hit::AllOff => self.set_all(false),
             Hit::OpenMods => crate::chart_editor::open_folder(&mods::mods_dir()),
             Hit::OpenData => crate::chart_editor::open_folder(&crate::settings::data_dir()),
+            #[cfg(feature = "importer")]
+            Hit::Update => self.start_update(),
+            #[cfg(feature = "importer")]
+            Hit::ReleaseNotes => {
+                if let Update::Available(r) | Update::Failed(r, _) = &self.update {
+                    crate::menus::main_menu::open_url(&r.page);
+                }
+            }
+            #[cfg(feature = "importer")]
+            Hit::Restart => {
+                // The new binary, with the same arguments; this one closes.
+                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args().skip(1)).env_remove("RUSTED_MIC_DEV").spawn()) {
+                    Ok(_) => return LauncherAction::Quit,
+                    Err(e) => self.notice = Some((format!("Couldn't restart: {e}. Start RM Engine again."), self.time)),
+                }
+            }
+            #[cfg(not(feature = "importer"))]
+            Hit::Update | Hit::ReleaseNotes | Hit::Restart => {}
             Hit::Skip => {
                 self.settings.show_launcher = !self.settings.show_launcher;
                 self.settings.save();
@@ -699,9 +819,81 @@ impl Launcher {
         }
     }
 
+    /// Download and install the newer release on a thread.
+    #[cfg(feature = "importer")]
+    fn start_update(&mut self) {
+        let r = match &self.update {
+            Update::Available(r) | Update::Failed(r, _) => r.clone(),
+            _ => return,
+        };
+        if r.asset.is_none() {
+            crate::menus::main_menu::open_url(&r.page);
+            self.notice = Some(("No download for this system: opened the release page".into(), self.time));
+            return;
+        }
+        let prog = Arc::new((std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)));
+        let (p2, r2) = (prog.clone(), r.clone());
+        let h = std::thread::Builder::new().name("update".into()).spawn(move || {
+            use std::sync::atomic::Ordering::Relaxed;
+            funkin_assets::update::install(&r2, |done, total| {
+                p2.0.store(done, Relaxed);
+                p2.1.store(total, Relaxed);
+            })
+        });
+        match h {
+            Ok(h) => self.update = Update::Installing(r, prog, Some(h)),
+            Err(e) => self.update = Update::Failed(r, e.to_string()),
+        }
+    }
+
+    /// The new-release line, under the version.
+    #[cfg(feature = "importer")]
+    fn draw_update(&self, gfx: &mut Gfx, hot: Option<Hit>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (x, y) = (Self::update_x(), 101.0);
+        let line = match &self.update {
+            Update::Available(r) => Some((format!("RM Engine {} is out!", r.version), [0.45, 0.85, 0.55, 1.0])),
+            Update::Installing(_, p, _) => {
+                let (d, t) = (p.0.load(Relaxed), p.1.load(Relaxed));
+                let pct = if t > 0 { d * 100 / t } else { 0 };
+                Some((format!("Downloading the update… {pct}%"), DIM))
+            }
+            Update::Installed(v) => Some((format!("Updated to {v}"), [0.45, 0.85, 0.55, 1.0])),
+            Update::Failed(_, e) => Some((self.fit(gfx, false, &format!("Update failed: {e}"), 15.0, 200.0), [0.95, 0.45, 0.40, 1.0])),
+            _ => None,
+        };
+        if let Some((t, c)) = line {
+            self.text(gfx, true, &t, x, y, 15.0, c);
+        }
+        for (h, r, t) in self.update_buttons() {
+            self.button(gfx, r, t, 14.0, hot == Some(h), h != Hit::ReleaseNotes);
+        }
+    }
+
     /// `gfx` (the launcher's own) reloads the mod icons after a conversion.
     pub fn update(&mut self, dt: f32, mut gfx: Option<&mut Gfx>) {
         self.time += dt;
+        #[cfg(feature = "importer")]
+        {
+            let next = match &mut self.update {
+                Update::Checking(rx) => match rx.try_recv() {
+                    Ok(Some(r)) => Some(Update::Available(r)),
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Update::None),
+                    Err(_) => None,
+                },
+                Update::Installing(r, _, h) if h.as_ref().is_some_and(|h| h.is_finished()) => {
+                    let res = h.take().unwrap().join().unwrap_or_else(|_| Err("the update stopped unexpectedly".into()));
+                    Some(match res {
+                        Ok(()) => Update::Installed(r.version.clone()),
+                        Err(e) => Update::Failed(r.clone(), e),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(n) = next {
+                self.update = n;
+            }
+        }
         #[cfg(feature = "importer")]
         {
             self.browser.update(self.time, self.view == 1, gfx.as_deref_mut());
@@ -758,47 +950,59 @@ impl Launcher {
 
     #[allow(clippy::too_many_arguments)]
     fn text(&self, gfx: &mut Gfx, bold: bool, s: &str, x: f32, y: f32, size: f32, color: Color) -> f32 {
+        let size2 = size * self.font_scale;
         match self.font(bold) {
-            Some(f) => f.draw(gfx, s, x, y, size, color),
+            // Kept on the same middle line as at the full size.
+            Some(f) => f.draw(gfx, &vcr_safe(s), x, y + (f.line_height(size) - f.line_height(size2)) / 2.0, size2, color),
             None => 0.0,
         }
     }
 
     fn width(&self, gfx: &mut Gfx, bold: bool, s: &str, size: f32) -> f32 {
-        self.font(bold).map_or(0.0, |f| f.width(gfx, s, size))
+        self.font(bold).map_or(0.0, |f| f.width(gfx, &vcr_safe(s), size * self.font_scale))
     }
 
     /// Text centred in a rectangle.
     #[allow(clippy::too_many_arguments)]
     fn label(&self, gfx: &mut Gfx, bold: bool, s: &str, r: [f32; 4], size: f32, color: Color) {
         let Some(f) = self.font(bold) else { return };
-        let w = f.width(gfx, s, size);
+        let (s, size) = (vcr_safe(s), size * self.font_scale);
+        let w = f.width(gfx, &s, size);
         let h = f.line_height(size);
-        f.draw(gfx, s, r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0, size, color);
+        f.draw(gfx, &s, r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0, size, color);
     }
 
     fn fit(&self, gfx: &mut Gfx, bold: bool, s: &str, size: f32, width: f32) -> String {
         match self.font(bold) {
-            Some(f) => mods::ellipsize(gfx, f, s, size, width),
+            Some(f) => mods::ellipsize(gfx, f, &vcr_safe(s), size * self.font_scale, width),
             None => s.to_owned(),
         }
     }
 
     fn button(&self, gfx: &mut Gfx, r: [f32; 4], text: &str, size: f32, hot: bool, primary: bool) {
+        let play = text == "PLAY";
         let fill = match (primary, hot) {
+            (true, true) if play => PLAY_HI,
+            (true, false) if play => PLAY,
             (true, true) => RUST_HI,
             (true, false) => RUST,
             (false, true) => BUTTON_HOT,
             (false, false) => BUTTON,
         };
+        // A drop shadow and a thick black border, like the game's boxes.
+        gfx.rect(r[0] + 4.0, r[1] + 4.0, r[2], r[3], [0.0, 0.0, 0.0, 0.45]);
         gfx.rect(r[0], r[1], r[2], r[3], fill);
-        outline(gfx, r, 2.0, [0.0, 0.0, 0.0, 0.55]);
-        self.label(gfx, true, text, r, size, if primary { [1.0, 0.97, 0.93, 1.0] } else { STEEL });
+        outline(gfx, r, 3.0, [0.0, 0.0, 0.0, 1.0]);
+        if play && self.alphabet.is_some() {
+            self.heading_centered(gfx, text, r, 0.62);
+        } else {
+            self.label(gfx, true, text, r, size, [1.0; 4]);
+        }
     }
 
     fn checkbox(gfx: &mut Gfx, r: [f32; 4], on: bool, enabled: bool) {
         gfx.rect(r[0], r[1], r[2], r[3], if on && enabled { ON } else { [0.12, 0.11, 0.10, 1.0] });
-        outline(gfx, r, 2.0, if enabled { [0.55, 0.52, 0.50, 1.0] } else { [0.3, 0.28, 0.27, 1.0] });
+        outline(gfx, r, 3.0, if enabled { [0.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 0.0, 0.5] });
         if on && enabled {
             // A tick, from two bars.
             let (x, y, s) = (r[0], r[1], r[2] / 26.0);
@@ -823,28 +1027,106 @@ impl Launcher {
         gfx.mask(MaskOp::Done);
     }
 
+    /// A box like the game's: a drop shadow, see-through black, a thick black border.
+    fn panel(gfx: &mut Gfx, r: [f32; 4]) {
+        gfx.rect(r[0] + 6.0, r[1] + 6.0, r[2], r[3], [0.0, 0.0, 0.0, 0.35]);
+        gfx.rect(r[0], r[1], r[2], r[3], PANEL);
+        outline(gfx, r, 4.0, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Text in the game's bold Alphabet font, its top-left at (x, y).
+    fn heading(&self, gfx: &mut Gfx, s: &str, x: f32, y: f32, scale: f32) -> f32 {
+        match &self.alphabet {
+            Some(f) => {
+                f.set_time(self.time);
+                f.draw(gfx, s, x, y, scale, [1.0; 4])
+            }
+            None => 0.0,
+        }
+    }
+
+    fn heading_centered(&self, gfx: &mut Gfx, s: &str, r: [f32; 4], scale: f32) {
+        if let Some(f) = &self.alphabet {
+            let w = f.width(s, scale);
+            let h = f.max_height * scale;
+            self.heading(gfx, s, r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - h) / 2.0, scale);
+        }
+    }
+
+    /// A panel's title: Alphabet when the game files have it.
+    fn panel_title(&self, gfx: &mut Gfx, s: &str, x: f32, y: f32) {
+        if self.alphabet.is_some() {
+            self.heading(gfx, s, x - 4.0, y - 2.0, 0.48);
+        } else {
+            self.text(gfx, true, s, x, y, 26.0, STEEL);
+        }
+    }
+
+    /// Text with a black outline, readable on the bright backgrounds.
+    fn outlined(&self, gfx: &mut Gfx, s: &str, x: f32, y: f32, size: f32, color: Color) {
+        let k = [0.0, 0.0, 0.0, color[3]];
+        let d = (size / 9.0).clamp(1.0, 2.0);
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] {
+            self.text(gfx, false, s, x + dx * d, y + dy * d, size, k);
+        }
+        self.text(gfx, false, s, x, y, size, color);
+    }
+
     pub fn draw(&self, gfx: &mut Gfx) {
         gfx.begin([0.03, 0.02, 0.02, 1.0]);
-        gfx.image(self.backdrop, [0.0, 0.0, 320.0, 180.0], 0.0, 0.0, VIEW_W, VIEW_H, [1.0; 4]);
-        gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 0.35]);
+        // The main menu's yellow background; the browser gets freeplay's purple.
+        let bg = if self.view == 1 { self.menu_desat.map(|t| (t, [0.57, 0.44, 0.99, 1.0])) } else { None }.or(self.menu_bg.map(|t| (t, [1.0; 4])));
+        match bg {
+            Some((t, tint)) => {
+                let (w, h) = gfx.texture_size(t);
+                // Cover the window, with a slow drift like the menus' scroll.
+                let s = (VIEW_W / w).max(VIEW_H / h) * 1.08;
+                let dx = (self.time * 0.25).sin() * 20.0;
+                gfx.image(t, [0.0, 0.0, w, h], (VIEW_W - w * s) / 2.0 + dx, (VIEW_H - h * s) / 2.0, w * s, h * s, tint);
+            }
+            None => {
+                gfx.image(self.backdrop, [0.0, 0.0, 320.0, 180.0], 0.0, 0.0, VIEW_W, VIEW_H, [1.0; 4]);
+                gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 0.35]);
+            }
+        }
         let hot = self.hit();
 
         // Header: the logo, the title, the version and where things are.
-        let s = 0.24;
-        let (lw, lh) = (logo::LOGO_W as f32 * s, logo::LOGO_H as f32 * s);
-        let bob = (self.time * 1.6).sin() * 2.0;
-        gfx.image(self.logo, [0.0, 0.0, logo::LOGO_W as f32, logo::LOGO_H as f32], 22.0, 8.0 + bob, lw, lh, [1.0; 4]);
-        self.text(gfx, true, "Launcher", 22.0 + lw + 16.0, 26.0, 36.0, STEEL);
+        let lw = match &self.fnf_logo {
+            Some((atlas, anim)) => {
+                // The title screen's bump, on the menu music's beat (102 BPM).
+                let beat = 60.0 / 102.0;
+                let f = anim.frame_at(self.time % beat, 24.0, false).unwrap_or(anim.frames[0]);
+                let s = 0.2;
+                atlas.draw(gfx, f, 12.0, -6.0, s, [1.0; 4]);
+                atlas.frames[anim.frames[0]].frame_w * s
+            }
+            None => {
+                let s = 0.24;
+                let (lw, lh) = (logo::LOGO_W as f32 * s, logo::LOGO_H as f32 * s);
+                let bob = (self.time * 1.6).sin() * 2.0;
+                gfx.image(self.logo, [0.0, 0.0, logo::LOGO_W as f32, logo::LOGO_H as f32], 22.0, 8.0 + bob, lw, lh, [1.0; 4]);
+                lw + 10.0
+            }
+        };
+        let tx = 12.0 + lw + 8.0;
+        if self.alphabet.is_some() {
+            self.heading(gfx, "Launcher", tx, 18.0, 0.8);
+        } else {
+            self.text(gfx, true, "Launcher", tx, 26.0, 36.0, STEEL);
+        }
         let version = format!("RM Engine {}  ·  based on Funkin' v{}", env!("CARGO_PKG_VERSION"), crate::BASED_ON);
-        self.text(gfx, false, &version, 22.0 + lw + 18.0, 76.0, 17.0, DIM);
+        self.outlined(gfx, &version, tx + 2.0, 80.0, 17.0, [1.0; 4]);
+        #[cfg(feature = "importer")]
+        self.draw_update(gfx, hot);
         let assets = format!("Game files: {}", self.assets_root.display());
         let assets = self.fit(gfx, false, &assets, 15.0, 520.0);
         let w = self.width(gfx, false, &assets, 15.0);
-        self.text(gfx, false, &assets, VIEW_W - 32.0 - w, 34.0, 15.0, FAINT);
+        self.outlined(gfx, &assets, VIEW_W - 32.0 - w, 34.0, 15.0, [1.0, 1.0, 1.0, 0.85]);
         let enabled = self.on.iter().filter(|o| **o).count();
         let summary = format!("{enabled} of {} mods on", self.loadable());
         let w = self.width(gfx, false, &summary, 17.0);
-        self.text(gfx, false, &summary, VIEW_W - 32.0 - w, 60.0, 17.0, DIM);
+        self.outlined(gfx, &summary, VIEW_W - 32.0 - w, 60.0, 17.0, [1.0; 4]);
 
         for (h, r, t) in Self::view_tabs() {
             self.button(gfx, r, t, 15.0, hot == Some(h), h == Hit::View(self.view));
@@ -865,16 +1147,16 @@ impl Launcher {
         // Footer.
         let r = Self::skip_rect();
         Self::checkbox(gfx, r, !self.settings.show_launcher, true);
-        let lc = if hot == Some(Hit::Skip) { STEEL } else { [0.78, 0.76, 0.74, 1.0] };
-        self.text(gfx, false, "Skip the launcher next time", r[0] + 40.0, r[1] + 1.0, 19.0, lc);
-        self.text(gfx, false, "(turn it back on from the in-game Mods menu)", r[0] + 40.0, r[1] + 26.0, 14.0, FAINT);
+        let lc = if hot == Some(Hit::Skip) { [1.0; 4] } else { [0.92, 0.92, 0.92, 1.0] };
+        self.outlined(gfx, "Skip the launcher next time", r[0] + 40.0, r[1] + 1.0, 19.0, lc);
+        self.outlined(gfx, "(turn it back on from the in-game Mods menu)", r[0] + 40.0, r[1] + 26.0, 14.0, [1.0, 1.0, 1.0, 0.8]);
         for (h, r, t) in Self::bottom_buttons() {
             let primary = h == Hit::Play;
             self.button(gfx, r, t, if primary { 28.0 } else { 18.0 }, hot == Some(h), primary);
         }
         let keys = if self.view == 1 { "Type to search    Esc: back" } else { "Enter: play    Esc: quit" };
         let w = self.width(gfx, false, keys, 14.0);
-        self.text(gfx, false, keys, VIEW_W - 32.0 - w, VIEW_H - 26.0, 14.0, FAINT);
+        self.outlined(gfx, keys, VIEW_W - 32.0 - w, VIEW_H - 26.0, 14.0, [1.0, 1.0, 1.0, 0.8]);
         if let Some((n, at)) = &self.notice {
             let a = (1.0 - (self.time - at - 3.0) / 0.5).clamp(0.0, 1.0);
             if a > 0.0 {
@@ -946,9 +1228,8 @@ impl Launcher {
     }
 
     fn draw_mods(&self, gfx: &mut Gfx, hot: Option<Hit>) {
-        gfx.rect(MODS_X, TOP, MODS_W, PANEL_H, PANEL);
-        outline(gfx, [MODS_X, TOP, MODS_W, PANEL_H], 1.0, [1.0, 1.0, 1.0, 0.08]);
-        self.text(gfx, true, "Mods", MODS_X + 16.0, TOP + 10.0, 26.0, STEEL);
+        Self::panel(gfx, [MODS_X, TOP, MODS_W, PANEL_H]);
+        self.panel_title(gfx, "Mods", MODS_X + 16.0, TOP + 10.0);
         for (h, r, t) in Self::header_buttons() {
             self.button(gfx, r, t, 15.0, hot == Some(h), false);
         }
@@ -1035,9 +1316,8 @@ impl Launcher {
     }
 
     fn draw_settings(&self, gfx: &mut Gfx, hot: Option<Hit>) {
-        gfx.rect(SET_X, TOP, SET_W, PANEL_H, PANEL);
-        outline(gfx, [SET_X, TOP, SET_W, PANEL_H], 1.0, [1.0, 1.0, 1.0, 0.08]);
-        self.text(gfx, true, "Settings", SET_X + 16.0, TOP + 10.0, 26.0, STEEL);
+        Self::panel(gfx, [SET_X, TOP, SET_W, PANEL_H]);
+        self.panel_title(gfx, "Settings", SET_X + 16.0, TOP + 10.0);
         let hint = "Scroll for more";
         let w = self.width(gfx, false, hint, 14.0);
         self.text(gfx, false, hint, SET_X + SET_W - 16.0 - w, TOP + 20.0, 14.0, FAINT);

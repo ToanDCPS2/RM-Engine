@@ -186,6 +186,11 @@ pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str) -
             if !shown(v) {
                 continue;
             }
+            // A mix shipped as a teaser (no notes in any difficulty and no events,
+            // like Whitty X-PANSION's locked Ballistic Pico Mix) isn't playable.
+            if v.chart.events.is_empty() && v.metadata.play_data.difficulties.iter().all(|d| v.chart.notes(d).is_none_or(<[_]>::is_empty)) {
+                continue;
+            }
             let pd = &v.metadata.play_data;
             for d in &pd.difficulties {
                 if v.chart.notes(d).is_some() && !charts.iter().any(|(cd, _)| cd == d) {

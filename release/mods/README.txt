@@ -11,6 +11,14 @@ converts the other kinds into RM Engine mods:
     Lua and HScript scripts translated to Mixtape). Mod support is still in
     active development, so some mods may not work right yet.
 
+The example mod
+---------------
+"RM Engine Showcase" comes with the game. It's off until you turn it on (in
+the launcher, or TAB in the game's main menu). It adds a story week of
+Daddy Dearest's Erect songs on Nightmare, full of effects made with Mixtape
+scripts. Its scripts/songs folder shows how each one is made: copy what you
+like into your own mod. Turn Performance Mode off to see its shaders.
+
 Installing a mod
 ----------------
 1. Download the mod and unpack it (zip, 7z, ...).

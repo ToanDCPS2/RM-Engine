@@ -56,10 +56,44 @@ struct ModList {
     /// Load order, by folder name (first loads first; later ones win).
     /// Mods not listed load after these, by folder name.
     order: Vec<String>,
+    /// Mods whose metadata asks to start switched off (`"rm_engine_off_by_default":
+    /// true`, like the example mod that ships with the game) that have been
+    /// switched off once already: from then on the player's choice stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    started_off: Vec<String>,
 }
 
 fn read_mod_list() -> ModList {
-    std::fs::read_to_string(mod_list_path()).ok().and_then(|t| serde_json::from_str::<ModList>(&t).ok()).unwrap_or_default()
+    let mut l = std::fs::read_to_string(mod_list_path()).ok().and_then(|t| serde_json::from_str::<ModList>(&t).ok()).unwrap_or_default();
+    // Switch off, once, the mods that ask to start off.
+    let mut changed = false;
+    for folder in off_by_default_mods() {
+        if !l.started_off.iter().any(|f| f.eq_ignore_ascii_case(&folder)) {
+            if !l.disabled.iter().any(|f| f.eq_ignore_ascii_case(&folder)) {
+                l.disabled.push(folder.clone());
+            }
+            l.started_off.push(folder);
+            changed = true;
+        }
+    }
+    if changed {
+        write_mod_list(&l);
+    }
+    l
+}
+
+/// Folders in the mods folder whose metadata has `"rm_engine_off_by_default": true`.
+fn off_by_default_mods() -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(mods_dir()) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| {
+            std::fs::read_to_string(e.path().join("_polymod_meta.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+                .is_some_and(|j| j.get("rm_engine_off_by_default").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 fn write_mod_list(l: &ModList) {

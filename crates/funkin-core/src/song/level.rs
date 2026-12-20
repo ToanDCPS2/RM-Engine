@@ -29,6 +29,11 @@ pub struct LevelData {
     /// last level's showing).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_props: bool,
+    /// RM Engine: the difficulties the level offers in story mode, in order.
+    /// Without it, story mode offers easy, normal and hard as V-Slice does;
+    /// with it, any the songs have (an Erect week on "nightmare").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulties: Option<Vec<String>>,
     #[serde(skip)]
     pub id: String,
 }

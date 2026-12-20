@@ -209,12 +209,32 @@ pub fn mods() -> Vec<PathBuf> {
     MODS.read().unwrap().as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
 }
 
-/// `path` relative to the mods' asset root, and the mod folders.
+/// (asset root, folders): files the engine keeps for the player (their own
+/// note skin, Psych Engine's note skins fetched later), layered under every mod.
+static USER_LAYER: RwLock<Option<(PathBuf, Vec<PathBuf>)>> = RwLock::new(None);
+
+/// Layer `dirs` over `root`, below the mods (their files have names no mod uses).
+pub fn set_user_layer(root: &Path, dirs: &[PathBuf]) {
+    *USER_LAYER.write().unwrap() = Some((root.to_owned(), dirs.to_vec()));
+}
+
+/// `path` relative to the mods' asset root, and the mod folders (the user
+/// layer first, lowest).
 fn mod_rel(path: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let user = USER_LAYER.read().unwrap().clone();
     let guard = MODS.read().unwrap();
-    let (root, mods) = guard.as_ref()?;
-    let rel = path.strip_prefix(root).ok()?.to_owned();
-    Some((rel, mods.clone()))
+    let (root, mods) = match (guard.as_ref(), &user) {
+        (Some((root, mods)), Some((uroot, udirs))) if uroot == root => {
+            let mut all = udirs.clone();
+            all.extend(mods.iter().cloned());
+            (root.clone(), all)
+        }
+        (Some((root, mods)), _) => (root.clone(), mods.clone()),
+        (None, Some((uroot, udirs))) => (uroot.clone(), udirs.clone()),
+        (None, None) => return None,
+    };
+    let rel = path.strip_prefix(&root).ok()?.to_owned();
+    Some((rel, mods))
 }
 
 /// The highest mod's own copy of `path`.

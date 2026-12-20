@@ -371,6 +371,10 @@ impl ShaderInst {
 
     /// The program to draw with, built on first use.
     pub fn program(&mut self, gfx: &mut Gfx) -> Option<ShaderId> {
+        // Options > Performance Mode: drawn as if it had no shader.
+        if !gfx.script_shaders {
+            return None;
+        }
         for (name, path) in std::mem::take(&mut self.pending) {
             match gfx.load_texture(&path) {
                 Ok(t) => {

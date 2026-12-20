@@ -270,6 +270,20 @@ pub fn change_character_slot(v1: &str) -> usize {
     }
 }
 
+/// `Alt Idle Animation`'s `value1`: the opponent unless it names bf / gf
+/// (or is 1 / 2), as in Psych's `triggerEvent`.
+pub fn alt_idle_slot(v1: &str) -> usize {
+    match v1.trim().to_lowercase().as_str() {
+        "gf" | "girlfriend" => 2,
+        "boyfriend" | "bf" => 0,
+        other => match other.parse::<i64>() {
+            Ok(1) => 0,
+            Ok(2) => 2,
+            _ => 1,
+        },
+    }
+}
+
 /// Psych events that V-Slice has a built-in event for, and Change
 /// Character (as `ChangeCharacter`, which this game adds; `resolve` maps a
 /// Psych character id for a slot to ours). The rest are counted in
@@ -328,6 +342,9 @@ pub fn convert_events(
                 if !id.is_empty() {
                     out.push(SongEventData { time: t, event_kind: "ChangeCharacter".into(), value: json!({ "char": slot, "id": id }) });
                 }
+            }
+            "Alt Idle Animation" => {
+                out.push(SongEventData { time: t, event_kind: "AltIdleAnimation".into(), value: json!({ "char": alt_idle_slot(v1), "suffix": v2.trim() }) });
             }
             "Add Camera Zoom" => {
                 let num = |v: &str, d: f64| v.trim().parse::<f64>().ok().filter(|x| !x.is_nan()).unwrap_or(d);

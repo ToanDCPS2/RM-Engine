@@ -352,21 +352,34 @@ impl ChartEditor {
             return;
         }
         let (tw, th) = gfx.texture_size(skin.hold);
-        let lane = data.rem_euclid(4) as f32;
+        let lane = data.rem_euclid(4) as usize;
         let zoom = skin.hold_scale * 0.7 * (G / STRUMLINE_PX);
         let (end_offset, bottom_clip) = if skin.hold_pixel { (1.0, 1.0) } else { (0.5, 0.9) };
-        let col_w = tw / 8.0;
+        let [b0, b1, c0, c1] = skin.hold_u[lane];
+        let [bv0, bv1, cv0, cv1] = skin.hold_v[lane];
+        let col_w = (b1 - b0) * tw;
         let w = col_w * zoom;
         let cx = x + G / 2.0;
         let y0 = y + G / 2.0;
         let tile = th * zoom;
         let color = [1.0, 1.0, 1.0, alpha];
         let (x0, x1) = (cx - w / 2.0, cx + w / 2.0);
-        let (u_body, u_cap) = (lane * 2.0 * col_w, (lane * 2.0 + 1.0) * col_w);
-        let mut seg = |u: f32, d0: f32, d1: f32, v0: f32, v1: f32| {
+        let (u_body, u_cap) = ((b0 * tw, col_w), (c0 * tw, (c1 - c0) * tw));
+        let mut seg = |(u, cw): (f32, f32), d0: f32, d1: f32, v0: f32, v1: f32| {
             let (a, b) = (y0 + d0, y0 + d1);
-            gfx.quad(skin.hold, [u, v0 * th, col_w, (v1 - v0) * th], [[x0, a], [x1, a], [x1, b], [x0, b]], color);
+            gfx.quad(skin.hold, [u, v0 * th, cw, (v1 - v0) * th], [[x0, a], [x1, a], [x1, b], [x0, b]], color);
         };
+        if skin.hold_stretch {
+            // Psych: the piece stretched, the end at its own height.
+            let cap_h = (cv1 - cv0) * th * zoom;
+            let body = len_px - cap_h;
+            if body > 0.0 {
+                seg(u_body, 0.0, (body + 1.5).min(len_px), bv0, bv1);
+            }
+            let shown = (len_px / cap_h.max(1e-3)).min(1.0);
+            seg(u_cap, body.max(0.0), len_px, cv1 - (cv1 - cv0) * shown, cv1);
+            return;
+        }
         let bottom_h = tile * end_offset;
         let part = len_px - bottom_h;
         if part > 0.0 {

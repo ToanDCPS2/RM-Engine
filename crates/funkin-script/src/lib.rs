@@ -16,6 +16,7 @@ pub mod value;
 use std::rc::Rc;
 
 pub use builtins::random;
+pub use tape::running_files;
 pub use interp::{FieldInfo, Instance, Interp, ScriptClass};
 pub use value::{HostRef, Value};
 

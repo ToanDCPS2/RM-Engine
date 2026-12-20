@@ -102,6 +102,18 @@ impl TapeRt {
     }
 }
 
+/// The script files running now (innermost first), when the engine was
+/// called from a script; empty otherwise.
+pub fn running_files() -> Vec<String> {
+    let cur = CUR_VM.with(|c| c.get());
+    if cur.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `cur` is the machine that lent itself to the engine call
+    // running now (see `Bridge::lend`); it's only read here.
+    unsafe { (*cur).running_files() }
+}
+
 /// Run a Mixtape function from the engine side.
 fn call_tape(interp: &mut Interp, host: &mut dyn Host, rt: &Rc<TapeRt>, f: &mt::Value, args: Vec<mt::Value>) -> Result<Value, String> {
     let cur = CUR_VM.with(|c| c.get());

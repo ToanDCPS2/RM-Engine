@@ -285,6 +285,11 @@ pub struct Gfx {
     nearest: wgpu::Sampler,
     /// Options > Antialiasing: off samples every texture nearest-neighbour.
     pub antialiasing: bool,
+    /// Options > Performance Mode off: stage, script and camera shaders run
+    /// (see `ShaderInst::program`). The engine's own shaders always do.
+    pub script_shaders: bool,
+    /// See [`Gfx::adopt_from`].
+    adopt_from: Option<usize>,
     cache: HashMap<(PathBuf, bool), TexId>,
     transform: Affine,
     warp: Option<Warp>,
@@ -585,6 +590,8 @@ impl Gfx {
             vbuf_cap,
             nearest,
             antialiasing: true,
+            script_shaders: true,
+            adopt_from: None,
             cache: HashMap::new(),
             transform: Affine::IDENTITY,
             warp: None,
@@ -749,6 +756,12 @@ impl Gfx {
     pub fn load_texture_filtered(&mut self, path: &Path, smooth: bool) -> Result<TexId, String> {
         let key = (path.to_path_buf(), smooth);
         if let Some(&t) = self.cache.get(&key) {
+            // A restarted song taking over the art of the run it replaces.
+            if let (Some(old), Some(Some(g))) = (self.adopt_from, self.textures.get_mut(t.0)) {
+                if g.scope == old && self.scope != 0 {
+                    g.scope = self.scope;
+                }
+            }
             return Ok(t);
         }
         let bytes = funkin_core::vfs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -790,6 +803,13 @@ impl Gfx {
         std::mem::take(&mut self.scope)
     }
 
+    /// Until [`Gfx::release_textures`] frees `scope`, cached textures of it
+    /// that are loaded again move to the open scope instead of being decoded
+    /// anew (a restarted song reuses the art of the run it replaces).
+    pub fn adopt_from(&mut self, scope: usize) {
+        self.adopt_from = (scope != 0).then_some(scope);
+    }
+
     /// Free every texture of a scope from [`Gfx::texture_mark`].
     pub fn release_textures(&mut self, scope: usize) {
         if scope == 0 {
@@ -797,6 +817,9 @@ impl Gfx {
         }
         if self.scope == scope {
             self.scope = 0;
+        }
+        if self.adopt_from == Some(scope) {
+            self.adopt_from = None;
         }
         for (i, t) in self.textures.iter_mut().enumerate() {
             if t.as_ref().is_some_and(|t| t.scope == scope) {

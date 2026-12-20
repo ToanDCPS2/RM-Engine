@@ -229,6 +229,19 @@ impl Default for Vm {
 }
 
 impl Vm {
+    /// The files (module names) of the functions running now, innermost first.
+    pub fn running_files(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in self.frames.iter().rev() {
+            if let Some(m) = self.modules.get(f.closure.proto.module) {
+                if out.last() != Some(&m.name) {
+                    out.push(m.name.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn new() -> Self {
         let mut vm = Vm {
             stack: Vec::with_capacity(256),

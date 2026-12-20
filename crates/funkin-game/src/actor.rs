@@ -184,6 +184,12 @@ pub struct Actor {
     pub paused: bool,
     /// Pin the current animation to a frame (`curAnim.curFrame = n`).
     pub frame_override: Option<usize>,
+    /// `clipRect`: only this part of the frame (x, y, w, h in its pixels) draws.
+    pub clip: Option<[f32; 4]>,
+    /// A character in a converted Psych song: its scale when loaded. Psych
+    /// keeps animation offsets unscaled and shrinks about the frame's middle
+    /// when a script rescales it (`scaleObject`); this engine scales them.
+    pub psych_scale0: Option<[f32; 2]>,
     /// A script's `antialiasing = false`.
     pub pixelated: bool,
     /// Props force-restart their idle on every bop; characters don't.
@@ -331,6 +337,8 @@ impl Actor {
             raw: None,
             paused: false,
             frame_override: None,
+            clip: None,
+            psych_scale0: None,
             should_bop: true,
             centered: false,
             shader: None,
@@ -723,14 +731,44 @@ impl Actor {
         }
     }
 
+    /// Symbol `name` in every atlas: forced to frame `f` (`None` clears), shown or hidden.
+    pub fn symbol_state(&mut self, name: &str, f: Option<Option<u32>>, visible: Option<bool>) {
+        for (a, _) in &mut self.animates {
+            if let Some(f) = f {
+                a.set_symbol_frame(name, f);
+            }
+            match visible {
+                Some(true) => a.show_symbol(name),
+                Some(false) => a.hide_symbols(name, true),
+                None => {}
+            }
+        }
+    }
+
+    /// The length in frames of symbol `name` (in the first atlas that has it).
+    pub fn symbol_len(&self, name: &str) -> Option<u32> {
+        self.animates.iter().find_map(|(a, _)| a.symbol_len(name))
+    }
+
     pub fn atlas_mut(&mut self) -> Option<&mut crate::gfx::animate::AnimateAtlas> {
         self.animates.first_mut().map(|(a, _)| a)
+    }
+
+    /// `curAnim.looped`.
+    pub fn looped(&self) -> bool {
+        self.cur.is_some_and(|i| self.anims[i].looped)
     }
 
     /// `curAnim.looped = on`.
     pub fn set_looped(&mut self, on: bool) {
         if let Some(i) = self.cur {
-            self.anims[i].looped = on;
+            let d = &mut self.anims[i];
+            // Turned off mid-loop: as in Flixel, the loop playing now still finishes.
+            if d.looped && !on && d.fps > 0.0 && d.seq.len() > 0 {
+                let cycle = d.seq.len() as f32 / d.fps;
+                self.time = self.time.rem_euclid(cycle);
+            }
+            d.looped = on;
         }
     }
 
@@ -1052,8 +1090,14 @@ impl Actor {
         let origin = self.origin.unwrap_or([hw / 2.0, hh / 2.0]);
         let offset = self.flx_offset();
         let [cx, cy] = if self.centered { self.frame_size().map(|v| v / 2.0) } else { [0.0, 0.0] };
-        let px = -cx + self.x - cam.scroll[0] as f32 * self.scroll[0] - offset[0] - (pose.anim_offsets[0] - self.global_offsets[0]) * sx;
-        let py = -cy + self.y - cam.scroll[1] as f32 * self.scroll[1] - offset[1] - (pose.anim_offsets[1] - self.global_offsets[1]) * sy;
+        let mut px = -cx + self.x - cam.scroll[0] as f32 * self.scroll[0] - offset[0] - (pose.anim_offsets[0] - self.global_offsets[0]) * sx;
+        let mut py = -cy + self.y - cam.scroll[1] as f32 * self.scroll[1] - offset[1] - (pose.anim_offsets[1] - self.global_offsets[1]) * sy;
+        // Rescaled Psych character: where Psych draws it (the same at the load
+        // scale). Both shrink about the middle; Psych keeps the offsets unscaled.
+        if let Some([s0x, s0y]) = self.psych_scale0 {
+            px += (sx - s0x) * (pose.anim_offsets[0] - self.global_offsets[0]);
+            py += (sy - s0y) * (pose.anim_offsets[1] - self.global_offsets[1]);
+        }
         let mut rot = self.transform.unwrap_or_else(|| Affine::rotate_deg(self.angle));
         if self.skew != [0.0, 0.0] && self.transform.is_none() {
             // FlxSkewedSprite: scale, rotate, then skew.
@@ -1269,6 +1313,26 @@ impl Actor {
         if alpha <= 0.0 {
             return;
         }
+        // `clipRect`: drawn through a mask of that rectangle.
+        if let Some([x, y, w, h]) = self.clip {
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let dst = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| m.apply(p));
+            let white = gfx.white();
+            gfx.mask(crate::gfx::MaskOp::Begin);
+            gfx.quad(white, [0.0, 0.0, 1.0, 1.0], dst, [1.0; 4]);
+            gfx.mask(crate::gfx::MaskOp::Content);
+            self.draw_body_m_unclipped(gfx, m, alpha, pose, inject);
+            gfx.mask(crate::gfx::MaskOp::End);
+            gfx.quad(white, [0.0, 0.0, 1.0, 1.0], dst, [1.0; 4]);
+            gfx.mask(crate::gfx::MaskOp::Done);
+            return;
+        }
+        self.draw_body_m_unclipped(gfx, m, alpha, pose, inject);
+    }
+
+    fn draw_body_m_unclipped(&self, gfx: &mut Gfx, m: Affine, alpha: f32, pose: &Pose, inject: &[(&str, Inject)]) {
         if self.color_offset != [0.0; 4] {
             let prev = gfx.color_offset;
             gfx.color_offset = self.color_offset;

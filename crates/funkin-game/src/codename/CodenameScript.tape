@@ -394,8 +394,8 @@ class CneOptions {
     let mut camZoomOnBeat { get } = true;
     let mut ghostTapping = true;
     let mut antialiasing = true;
-    let mut lowMemoryMode = false;
-    let mut gameplayShaders = true;
+    let mut lowMemoryMode { get } = false;
+    let mut gameplayShaders { get } = true;
     let mut colorHealthBar = true;
     let mut naughtyness = true;
     let mut week6PixelPerfect = true;
@@ -411,6 +411,8 @@ class CneOptions {
     fn get_downscroll(&mut self) { Preferences::downscroll }
     fn get_flashingMenu(&mut self) { Preferences::flashingLights }
     fn get_camZoomOnBeat(&mut self) { Preferences::zoomCamera }
+    fn get_lowMemoryMode(&mut self) { Preferences::lowQuality }
+    fn get_gameplayShaders(&mut self) { Preferences::shaders }
 }
 
 // `CoolUtil`: the helpers scripts use most.

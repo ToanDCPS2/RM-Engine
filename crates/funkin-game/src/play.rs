@@ -115,7 +115,7 @@ const RESULTS_FADE_SECS: f64 = 0.6;
 pub use crate::notestyle::NoteSkin;
 
 /// Display preferences that shape the gameplay HUD.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PlayPrefs {
     pub downscroll: bool,
     pub middlescroll: bool,
@@ -158,6 +158,13 @@ pub struct PlayPrefs {
     pub note_splashes: bool,
     /// Options > Quant Notes.
     pub quant_notes: bool,
+    /// Options > Note Splash Opacity, 0..1.
+    pub splash_alpha: f32,
+    /// Options > Video Cutscenes (off: cutscene videos finish at once).
+    pub video_cutscenes: bool,
+    /// Options > NOTE SKIN: the note style that replaces the song's (and
+    /// whether pixel songs take it too), when the player overrides it.
+    pub skin_override: Option<(String, bool)>,
     pub zoom_camera: bool,
     pub subtitles: bool,
     /// `Preferences.naughtyness` (uncensored cutscenes).
@@ -171,6 +178,26 @@ pub struct PlayPrefs {
     pub restart: bool,
     /// `cameraFollowPoint` carried over from the previous song of a week.
     pub camera_follow: Option<[f64; 2]>,
+}
+
+/// The decoded audio of the song being played, kept so a restart doesn't
+/// decode it again (by file; dropped when another song starts or play ends).
+static SONG_AUDIO: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<Track>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A song track: the kept one on a restart (at full volume again), else decoded and kept.
+fn song_track(path: &std::path::Path) -> Result<Arc<Track>, String> {
+    if let Some((_, t)) = SONG_AUDIO.lock().unwrap().iter().find(|(k, _)| k == path) {
+        t.set_volume(1.0);
+        return Ok(t.clone());
+    }
+    let t = Track::new(Pcm::load_ogg(path)?);
+    SONG_AUDIO.lock().unwrap().push((path.to_owned(), t.clone()));
+    Ok(t)
+}
+
+/// Drop the kept song audio (another song starts, or play ends).
+pub fn forget_song_audio() {
+    SONG_AUDIO.lock().unwrap().clear();
 }
 
 /// One SRT subtitle (`SubtitleEntry`).
@@ -601,6 +628,11 @@ impl PlayScene {
             .notes(&request.difficulty)
             .ok_or("no notes for difficulty")?;
         let scroll_speed = var.chart.scroll_speed(&request.difficulty);
+        // The song's note style, or the player's own (Options > NOTE SKIN).
+        let note_style = {
+            let song = if meta.play_data.note_style.is_empty() { "funkin".to_owned() } else { meta.play_data.note_style.clone() };
+            crate::note_skins::song_style(assets, song, prefs.skin_override.as_ref())
+        };
 
         let config = PlayConfig {
             scroll_speed,
@@ -613,17 +645,17 @@ impl PlayScene {
             PlaySession::new(config, &meta.time_changes, notes, &var.chart.events, note_flags);
 
         let inst_id = request.instrumental.as_ref().filter(|i| !i.is_empty()).unwrap_or(&meta.play_data.characters.instrumental);
-        let inst = Track::new(match &playtest {
-            Some((_, Some(pcm), ..)) => pcm.clone(),
-            Some((_, None, ..)) => Pcm { samples: vec![0.0; 2], rate: 44100 },
-            None => Pcm::load_ogg(&registry.inst_path(&request.song_id, inst_id))?,
-        });
+        let inst = match &playtest {
+            Some((_, Some(pcm), ..)) => Track::new(pcm.clone()),
+            Some((_, None, ..)) => Track::new(Pcm { samples: vec![0.0; 2], rate: 44100 }),
+            None => song_track(&registry.inst_path(&request.song_id, inst_id))?,
+        };
         let song_length_ms = inst.pcm.duration_ms();
         let inst_track = inst.clone();
         let load = |paths: Vec<std::path::PathBuf>| -> Result<Vec<Arc<Track>>, String> {
             paths
                 .iter()
-                .map(|p| Pcm::load_ogg(p).map(Track::new))
+                .map(|p| song_track(p))
                 .collect()
         };
         let (mut player_voices, opponent_voices) = match &playtest {
@@ -673,6 +705,15 @@ impl PlayScene {
             }
         } };
 
+        if let Some(w) = &mut world {
+            w.psych = var.chart.generated_by.contains("Psych Engine converter");
+            if w.psych {
+                for c in w.chars.iter_mut().flatten() {
+                    c.actor.psych_scale0 = Some(c.actor.scale);
+                }
+            }
+        }
+
         // ChangeCharacter (from converted Psych charts): load each now, as Psych
         // preloads them, so the swap mid-song doesn't stall.
         let mut char_swaps = std::collections::HashMap::new();
@@ -716,7 +757,7 @@ impl PlayScene {
                 bpm: 60_000.0 / session.conductor.beat_length_ms(),
                 advance_key: prefs.advance_key.to_owned(),
                 song_event_kinds: session.events.iter().map(|e| e.event_kind.clone()).collect(),
-                note_style_id: if meta.play_data.note_style.is_empty() { "funkin".into() } else { meta.play_data.note_style.clone() },
+                note_style_id: note_style.clone(),
                 chart_notes: std::rc::Rc::new(notes.to_vec()),
                 scroll_speed,
                 ..Default::default()
@@ -886,7 +927,7 @@ impl PlayScene {
             song_name: meta.song_name.clone(),
             artist: meta.artist.clone(),
             charter: meta.charter.clone(),
-            note_style: if meta.play_data.note_style.is_empty() { "funkin".into() } else { meta.play_data.note_style.clone() },
+            note_style: note_style.clone(),
             sticker_pack: meta.play_data.sticker_pack.clone(),
             player: chars.player.clone(),
             difficulties,
@@ -1412,10 +1453,7 @@ impl PlayScene {
             strum_size: skin.strum_size,
             hold_scale: skin.hold_scale,
             hold_off: skin.hold_off,
-            hold_u: (0..keys).map(|l| {
-                let c = (l % 4) as f32 * 0.25;
-                [c, c + 0.125, c + 0.125, c + 0.25]
-            }).collect(),
+            hold_u: (0..keys).map(|l| skin.hold_u[l % 4]).collect(),
             xpos: [0, 1].map(|s| (0..keys).map(|l| l as f32 * NOTE_SPACING * self.scripts.state.strum[s].spacing).collect()),
         };
         self.scripts.state.hold_tex = Some(skin.hold);
@@ -2245,12 +2283,15 @@ impl PlayScene {
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onGameOver", ev.clone());
             if ev.field("eventCanceled").is_some_and(|v| v.truthy()) {
                 outcome = PlayOutcome::Running;
-            } else if self.world.as_ref().is_some_and(|w| w.chars[0].is_some()) {
-                let delay = self.scripts.char_call(gfx, self.world.as_mut(), audio, 0, "getDeathPreTransitionDelay", vec![]).f();
-                if delay > 0.0 {
-                    audio.set_paused(true);
-                    self.death_wait = Some(delay);
-                    outcome = PlayOutcome::Running;
+            } else {
+                self.scripts.state.game_over = true;
+                if self.world.as_ref().is_some_and(|w| w.chars[0].is_some()) {
+                    let delay = self.scripts.char_call(gfx, self.world.as_mut(), audio, 0, "getDeathPreTransitionDelay", vec![]).f();
+                    if delay > 0.0 {
+                        audio.set_paused(true);
+                        self.death_wait = Some(delay);
+                        outcome = PlayOutcome::Running;
+                    }
                 }
             }
         }
@@ -2268,6 +2309,11 @@ impl PlayScene {
         }
         if std::mem::take(&mut self.scripts.state.end_song) && matches!(outcome, PlayOutcome::Running) && self.song_end(gfx, audio) {
             outcome = PlayOutcome::Finished;
+        }
+        // A Psych script's `triggerEvent` of an event the play scene handles.
+        for ev in std::mem::take(&mut self.scripts.state.psych_events) {
+            let step = self.session.conductor.step_length_ms();
+            self.handle_event_data(&ev, None, step);
         }
         if matches!(outcome, PlayOutcome::Running) {
             if std::mem::take(&mut self.scripts.state.psych_exit) {
@@ -2340,10 +2386,11 @@ impl PlayScene {
             }
         }
         if let Some(w) = &mut self.world {
+            let psych = w.psych;
             for (slot, ct) in [(1, CharType::Dad), (0, CharType::Bf)] {
                 if !handled[slot] {
                     if let Some(c) = w.char_mut(ct) {
-                        c.on_note(name == "onNoteHit", must_hit, dir, kind);
+                        c.on_note(name == "onNoteHit", must_hit, dir, kind, psych);
                     }
                 }
             }
@@ -2827,15 +2874,18 @@ impl PlayScene {
                     let far = tx + (n.strum_time() + h.full_sustain_length - pos) as f32 * px_per_ms;
                     if far > near {
                         let [b0, b1, c0, c1] = ln.hold_u[art];
+                        let [bv0, bv1, cv0, cv1] = skin.hold_v[art % 4];
                         let w = tw * (b1 - b0) * ln.hold_scale * size;
-                        let cap = (th * ln.hold_scale * 0.5).min(far - near);
+                        // V-Slice's end is the top half of its column; a Psych end is all of its frame.
+                        let cv1 = if skin.hold_stretch { cv1 } else { cv0 + (cv1 - cv0) * 0.5 };
+                        let cap = (th * (cv1 - cv0) * ln.hold_scale).min(far - near);
                         let (y0, y1) = (cy - w / 2.0, cy + w / 2.0);
                         let col = [1.0, 1.0, 1.0, a0];
                         let body_end = far - cap;
                         if body_end > near {
-                            gfx.quad(skin.hold, [b0 * tw, 0.0, (b1 - b0) * tw, th], [[near, y1], [near, y0], [body_end, y0], [body_end, y1]], col);
+                            gfx.quad(skin.hold, [b0 * tw, bv0 * th, (b1 - b0) * tw, (bv1 - bv0) * th], [[near, y1], [near, y0], [body_end, y0], [body_end, y1]], col);
                         }
-                        gfx.quad(skin.hold, [c0 * tw, 0.0, (c1 - c0) * tw, th * 0.5], [[body_end, y1], [body_end, y0], [far, y0], [far, y1]], col);
+                        gfx.quad(skin.hold, [c0 * tw, cv0 * th, (c1 - c0) * tw, (cv1 - cv0) * th], [[body_end, y1], [body_end, y0], [far, y0], [far, y1]], col);
                     }
                 }
             }
@@ -2901,7 +2951,7 @@ impl PlayScene {
                 }
                 let Some(f) = anim.frame_at(t, p.fps, false) else { continue };
                 let s = sp.scale;
-                sp.atlas.draw(gfx, f, tx - fw * s / 2.0, cy - fh * s / 2.0, s, [1.0, 1.0, 1.0, sp.alpha * a0]);
+                sp.atlas.draw(gfx, f, tx - fw * s / 2.0, cy - fh * s / 2.0, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * a0]);
             }
             gfx.set_blend(crate::gfx::Blend::Normal);
         }
@@ -3239,7 +3289,7 @@ impl PlayScene {
                 let w = atlas.frames[0].frame_w * s;
                 let x = lane_x(cx) + STRUMLINE_SIZE / 2.0 - w / 2.0 + skin.cover_off[0] * s - 12.0;
                 let y = sy + RECEPTOR_INITIAL_OFFSET + STRUMLINE_SIZE / 2.0 + skin.cover_off[1] * s - 96.0;
-                atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, side_alpha[side]]);
+                atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, self.prefs.splash_alpha * side_alpha[side]]);
             }
         }
 
@@ -3255,7 +3305,7 @@ impl PlayScene {
                     let s = a.scale;
                     let dx = a.x - a.off[0] + fw / 2.0 * (1.0 - s);
                     let dy = a.y - a.off[1] + fh / 2.0 * (1.0 - s);
-                    sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * side_alpha[side]]);
+                    sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * side_alpha[side]]);
                     continue;
                 }
                 let (Some(anim), Some(cx)) = (sp.anims[p.lane % 4].get(p.variant), xs[side][p.lane]) else { continue };
@@ -3273,7 +3323,7 @@ impl PlayScene {
                 let y = sy - RECEPTOR_INITIAL_OFFSET + sp.offsets[1] * s;
                 let dx = x - fw * s * 0.3 + fw / 2.0 * (1.0 - s);
                 let dy = y - fh * s * 0.3 + fh / 2.0 * (1.0 - s);
-                sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * side_alpha[side]]);
+                sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * side_alpha[side]]);
             }
             gfx.set_blend(crate::gfx::Blend::Normal);
         }
@@ -3650,6 +3700,10 @@ fn update_cutscene(&mut self, gfx: &mut Gfx, audio: &Audio, elapsed: f64) {
     // A restarted song skips its intro video (STARTING cutscenes): straight to
     // what follows it, as when the video ends.
     if self.restart && !restarted && self.scripts.state.video_type == 0 && self.scripts.state.video_request.take().is_some() {
+        self.scripts.state.video_finish = true;
+    }
+    // Options > Video Cutscenes off: every cutscene video finishes at once.
+    if !self.prefs.video_cutscenes && self.scripts.state.video_request.take().is_some() {
         self.scripts.state.video_finish = true;
     }
     if let Some(key) = self.scripts.state.video_request.take() {
@@ -4134,10 +4188,9 @@ fn note_flags(n: &funkin_core::song::SongNoteData) -> NoteKindFlags {
 fn draw_hold(gfx: &mut Gfx, skin: &NoteSkin, ln: &Lanes, lane: usize, cx: f32, near_y: f32, len: f32, sign: f32, alpha: f32) {
 let (tw, th) = gfx.texture_size(skin.hold);
 let zoom = ln.hold_scale;
-let (end_offset, bottom_clip) = if skin.hold_pixel { (1.0, 1.0) } else { (0.5, 0.9) };
 let [b0, b1, c0, c1] = ln.hold_u[lane];
+let [bv0, bv1, cv0, cv1] = skin.hold_v[lane % 4];
 let w = tw * (b1 - b0) * zoom;
-let tile = th * zoom;
 let color = [1.0, 1.0, 1.0, alpha];
 let (x0, x1) = (cx - w / 2.0, cx + w / 2.0);
 let (u_body, u_cap) = ((b0 * tw, (b1 - b0) * tw), (c0 * tw, (c1 - c0) * tw));
@@ -4146,6 +4199,21 @@ let mut seg = |(u, cw): (f32, f32), d0: f32, d1: f32, v0: f32, v1: f32| {
     let (y0, y1) = (near_y + sign * d0, near_y + sign * d1);
     gfx.quad(skin.hold, [u, v0 * th, cw, (v1 - v0) * th], [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], color);
 };
+if skin.hold_stretch {
+    // Psych: the piece stretched along the trail, the end at its own height
+    // (cut from its near side when the trail is shorter).
+    let cap_h = (cv1 - cv0) * th * zoom;
+    let body = len - cap_h;
+    if body > 0.0 {
+        // Run a pixel under the end, so no seam shows where they meet.
+        seg(u_body, 0.0, (body + 1.5).min(len), bv0, bv1);
+    }
+    let shown = (len / cap_h.max(1e-3)).min(1.0);
+    seg(u_cap, body.max(0.0), len, cv1 - (cv1 - cv0) * shown, cv1);
+    return;
+}
+let (end_offset, bottom_clip) = if skin.hold_pixel { (1.0, 1.0) } else { (0.5, 0.9) };
+let tile = th * zoom;
 let bottom_h = tile * end_offset;
 let part = len - bottom_h;
 if part > 0.0 {
@@ -4164,7 +4232,13 @@ seg(u_cap, part.max(0.0), len + tile * (bottom_clip - end_offset), cap_v0, botto
 impl PlayScene {
 /// Song events PlayState itself handles (`ScrollSpeed`, `SetHealthIcon`).
 fn handle_event(&mut self, i: usize, step_ms: f64) {
-    let ev = &self.session.events[i];
+    let ev = self.session.events[i].clone();
+    self.handle_event_data(&ev, Some(i), step_ms);
+}
+
+/// [`Self::handle_event`] for an event that may not be in the chart (`i` None):
+/// a Psych script's `triggerEvent`.
+fn handle_event_data(&mut self, ev: &funkin_core::song::SongEventData, i: Option<usize>, step_ms: f64) {
     match ev.event_kind.as_str() {
         "ScrollSpeed" => {
             let m = ev.value_as_struct("scroll");
@@ -4198,7 +4272,7 @@ fn handle_event(&mut self, i: usize, step_ms: f64) {
             }
         }
         "SetHealthIcon" => {
-            if let Some((side, icon)) = self.icon_swaps.remove(&i) {
+            if let Some((side, icon)) = i.and_then(|i| self.icon_swaps.remove(&i)) {
                 self.icons[side] = Some(icon);
             }
         }
@@ -4320,8 +4394,10 @@ for &(gx, ch) in &xs {
 }
 
 /// The base game's song events, and whether each sets `processOldEvents`.
-const BUILTIN_EVENTS: [(&str, bool); 10] = [
+const BUILTIN_EVENTS: [(&str, bool); 12] = [
 ("AddCameraZoom", false),
+("AltIdleAnimation", true),
+("Alt Idle Animation", true),
 ("ScreenShake", false),
 ("FocusCamera", true),
 ("ZoomCamera", true),

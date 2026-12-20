@@ -23,7 +23,7 @@ charts with the original judgement, scoring, menus and options.
 - **Platform:** Windows 11, x86_64 (Windows 10 should work but is untested), and
   Linux x86_64 (built on Ubuntu 26.04, needs glibc 2.43+; lightly tested). Everything uses portable crates
   or has a Linux code path.
-- **Version:** 0.5.4c, an experimental pre-release. See *What's new in 0.5.4c* below.
+- **Version:** 0.6.0, an experimental pre-release. See *What's new in 0.6.0* below.
 - **Status:** early and incomplete. See *V-Slice compatibility* and *Known issues*.
 
 ## Credits
@@ -121,6 +121,141 @@ way (see *Mods*).
   gamepads (tested through the game's own input path, not yet with a
   physical controller).
 - Linux: built on Ubuntu 26.04 (WSL) and only lightly tested.
+
+## What's new in 0.6.0
+
+- **New: an example mod ships with the game, "RM Engine Showcase"** (in the
+  `mods` folder, off until you turn it on in the launcher or the mods menu).
+  It's a story week of Daddy Dearest's three Erect songs on Nightmare, with
+  Mixtape scripts that show what a mod can do: modcharts (arrows that drop
+  in, sway, orbit, split across the screen, circle the middle, swap sides),
+  notes that follow them, per-note spin and fade-in, a camera shader with
+  chromatic aberration, CRT, waves, hue, invert, greyscale and pixelation
+  (kicked on every beat in Dadbattle, harder as the song goes),
+  particle sprites fired from note hits, big beat-synced text, character
+  tints, HUD barrel rolls and beat slams. A caption names each effect and the
+  hook behind it. The scripts are in `scripts/songs/` and commented to be
+  copied. Performance Mode turns its shaders off, like every script shader. It uses the game's own songs and art, so it adds no assets. The
+  launcher's Update button replaces only the game's exe, so an updated
+  install doesn't get it: take it from the full release download.
+- Mod makers: a week (`data/levels/<id>.json`) can list its own
+  `"difficulties"` for story mode, such as `["nightmare"]` for Erect songs
+  (V-Slice offers only easy, normal and hard there); the story menu shows
+  their art. A week with no `"titleAsset"` shows its name as text in the
+  list. A mod whose
+  `_polymod_meta.json` has `"rm_engine_off_by_default": true` starts switched
+  off; after that the player's choice stands. A strumline's
+  `notesFollowStrums = true` makes its notes, trails, covers and splashes
+  follow arrows that scripts move.
+- **New: Options > NOTE SKIN**, a take on Psych Engine's note skin option and
+  note colour menu, driven by the keyboard. Everything is greyed out until
+  **Override Skin** is on; then your skin replaces the one a song or its mod
+  picks. Pick from Psych Engine's skins (Default, Future, Chip), Psych-style
+  sheets in your enabled mods (`images/noteSkins/`), or any note style of the
+  game or a mod. Skins drawn for Psych's RGB shader take your colours (body,
+  highlight and outline per direction: hue, saturation, brightness, hex,
+  Ctrl+C / Ctrl+V, R / Shift+R to reset); other skins keep their own, and the
+  colour rows grey out. **Pixel Songs** chooses whether pixel songs keep
+  their pixel notes.
+- Psych Engine's Future and Chip note skins are now part of the first-boot
+  download (about 0.75 MB more). An install set up before this gets them by
+  running the first-boot download again (`RMEngine reset`, then launch).
+- **Psych and Codename note sheets are read as they are.** A converted mod's
+  note skin (and your own) is no longer baked into new images: the engine
+  reads the mod's own sheet, draws holds the Psych way (the piece stretched
+  along the trail, the end at its own size, centred on the note), and colours
+  RGB sheets as they load. This fixes misaligned and seamed hold trails, and
+  holds that came out white on sheets whose directions share one hold piece.
+  Mods converted before this keep their old style until converted again.
+- **New options:** Video Cutscenes (Gameplay; off skips every video
+  cutscene), Performance Mode (Display; turns off script, stage and camera
+  shaders and tells scripts to use low quality), and Note Splash Opacity
+  (RM Engine).
+- Restarting a song keeps its music and graphics loaded instead of loading
+  them again; leaving a song frees them.
+- **New: updates from the launcher.** When a newer RM Engine release is on
+  GitHub, the launcher says so under the version, with **Update** and
+  **What's new**. Update downloads the release for your system, swaps in the
+  new game binary (nothing else in the folder is touched), then **Restart
+  now** opens it.
+- **New in the mod browser:** a columns button (1 to 4 cards per row) and a
+  box to hide mods by words in their name or category (for example `psych
+  online`; separate words with commas). Both are remembered.
+
+- **New: each mod keeps its own save files** (issue #14). What a mod's
+  scripts save (V-Slice and Codename `FlxSave`, `FlxG.save`, and Psych's
+  `initSaveData` / `flushSaveData`) is now written to disk, so seen
+  dialogue, unlocks and the like stay after the game closes. Each mod gets
+  its own folder in `mod-saves` in the data folder, one file per save:
+  `mod-saves/<mod>/<path>/<name>.json`. Saves are also written once more when
+  the game closes. Erase saved data removes the `mod-saves` folder too.
+  Psych saves made before this, kept with the mods' options, are still read.
+
+- **Fixes for V.S. Whitty X-PANSION** (issue #14). Lo-Fight, Overhead and
+  Ballistic now play their story dialogue from start to finish and into the
+  song (checked in story mode, Pico mixes included):
+  - Whitty's mouth keeps moving while his line types out. Scripts setting
+    `animation.curAnim.looped` were ignored, so the talk animation played
+    once and stopped. `curAnim.looped` and `curAnim.paused` now work.
+  - Overhead hides the arrows and brings them in pair by pair as the mod
+    intends: `Strumline.getByIndex` / `getByDirection` now return that
+    lane's arrow.
+  - The shaking dialogue text no longer errors: a script calling an ease it
+    keeps as a value works (`FlxEase.expoOut(t)` and the like).
+  - `Save.instance.isSongFavorited` works, so Ballistic picks its "stairs"
+    chart when the song is a favourite in freeplay, as in the mod.
+  - **The Pico mixes:**
+    - Pico's notes no longer go missing in Overhead's Pico mix. A strumline a
+      script makes used to stand for the player's side from the start, so the
+      mod's modchart strumline overwrote Pico's notes. It now changes nothing
+      until the script hands it to `playerStrumline` / `opponentStrumline`.
+    - Overhead's modchart moves and squashes the arrows as the mod intends.
+      `PlayState.isGameOverState` was missing, so the song's per-step script
+      (the modchart, the rage meter, idle changes) never ran.
+      `strumlineScale` now scales the arrows and notes, and a strumline's
+      `zIndex` and `onNoteIncoming` are there.
+    - The rage meter shows, its fill cropped as the song sets it: a sprite's
+      `clipRect` (`FlxRect`) now works and can be tweened. A group's
+      `cameras` now applies to its sprites.
+    - Nene's speaker bars move with the music. Her script swaps her atlas's
+      bar symbols for frames it picks from the music's spectrum, using
+      flixel-animate internals; RM Engine has stand-ins for those
+      (`Timeline`, `Layer`, `Frame`, `AtlasInstance`, `RenderTexture`), plus
+      `SpectralAnalyzer`, `FlxMatrix` and `IntTools.clamp`. Character
+      scripts' own `draw()` now runs every frame.
+    - Ballistic's Pico mix no longer shows in freeplay. The mod ships it as a
+      locked teaser (an empty chart and 48 seconds of music), so it only sat
+      there doing nothing. Freeplay now leaves out any mix with no notes in
+      any difficulty and no events.
+- **Converted Psych mods** (found in Funkin' for Hire's Sonuva):
+  - Psych's "Alt Idle Animation" event works, so Mario keeps his knife idle
+    after pulling it out. Notes Psych marks "Alt Animation" (or in an alt
+    section) now sing the `-alt` animations, so he keeps it while singing too.
+    Mods converted earlier pick this up without converting again.
+  - When a script moves the character the camera is on, the camera follows,
+    as in Psych. In Sonuva's ending the camera now goes down to Mario in the
+    spike pit for the second part, instead of staying on Sonic.
+  - A Lua script's `triggerEvent` runs Psych's built-in events, as the
+    chart's do: Change Character (loaded on the spot), Add Camera Zoom, Play
+    Animation, Hey!, Screen Shake, Alt Idle Animation and the rest. Before,
+    only Play Animation and Hey! did anything. In Kerosentinis, Samus now
+    turns into Soniqua at the scene change, and the mod's camera-boom script
+    bumps the camera.
+  - A character a script resizes (`scaleObject`) and then moves lands where
+    Psych puts it, and the camera aims where Psych's does. Checked side by
+    side with Psych 1.0.4 on a grid: in Kerosentinis's second area Mother
+    Brain now sits inside his tank in the bed, instead of sunk behind the goo.
+  - A character a script moves after a Change Character, like Kerosentinis's
+    Soniqua, stands where Psych puts it. The converter guesses a character's
+    slot, and a character swapped into another slot was off by the difference.
+    New conversions record it (`psychShift`); older ones work it out.
+- **The launcher looks like the game's menus**: the main menu's yellow
+  background (purple in the mod browser), the Friday Night Funkin' logo
+  bumping to the menu music's beat, the game's bold font for headings and its
+  VCR font for text, and black-bordered boxes with buttons in the note
+  arrows' colours. An enabled mod that replaces the game's logo or menu
+  background restyles the launcher too. The first-install screen keeps the RM
+  Engine logo.
 
 ## What's new in 0.5.4c
 
@@ -971,8 +1106,8 @@ A pre-release. Everything below is new since 0.2.0.
 
 1. Download the archive for your system from the latest release and unpack it
    into its own folder:
-   - Windows: `RMEngine-0.5.4c-windows-x64.zip` (`RMEngine.exe`).
-   - Linux: `RMEngine-0.5.4c-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
+   - Windows: `RMEngine-0.6.0-windows-x64.zip` (`RMEngine.exe`).
+   - Linux: `RMEngine-0.6.0-linux-x64.tar.gz` (`RMEngine`). It needs ALSA,
      GTK 3 and libudev at run time (present on most desktops), X11 or Wayland, and
      glibc 2.43 or newer (Ubuntu 26.04 or a similarly recent distro). On an
      older distro, build from source (see *Building (Linux)*).
@@ -1160,7 +1295,7 @@ Middlescroll; always downscroll) and works with any of the HUDs;
 these are off by default. The launcher has the same settings, plus volume,
 mute and the global offset, so they can be changed before the game starts.
 **Note Splashes** (splashes on sick hits) and **Antialiasing** (smooth
-graphics; off draws everything nearest-neighbour) are on by default. Everything is saved to `settings.json` in the data folder: `%LOCALAPPDATA%\RM Engine` on Windows, `~/.local/share/RM Engine` on Linux (a `Rusted Mic` folder from before the rename is moved there on first run). Progress (scores, characters seen in character select) goes to `save.json` next to it, and the mods menu's and the launcher's choices to `mods.json`. The launcher's "Erase saved data" removes `save.json`, `settings.json`, `mods.json`, the mod options and the chart and character editors' preferences (`chart_editor.json`, `character_editor.json`) and autosave backups; the game files and the mods themselves are kept.
+graphics; off draws everything nearest-neighbour) are on by default. Everything is saved to `settings.json` in the data folder: `%LOCALAPPDATA%\RM Engine` on Windows, `~/.local/share/RM Engine` on Linux (a `Rusted Mic` folder from before the rename is moved there on first run). Progress (scores, characters seen in character select) goes to `save.json` next to it, and the mods menu's and the launcher's choices to `mods.json`. The launcher's "Erase saved data" removes `save.json`, `settings.json`, `mods.json`, the mod options, the mods' own save files (`mod-saves`) and the chart and character editors' preferences (`chart_editor.json`, `character_editor.json`) and autosave backups; the game files and the mods themselves are kept.
 
 Default hotkeys (all rebindable): F11 fullscreen, F3 screenshot (saved to
 `screenshots\` next to the exe; click the preview to open the folder), `-`/`=`/`0`

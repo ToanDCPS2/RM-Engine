@@ -1,9 +1,9 @@
-//! Converted mods' custom note skins: a Psych or Codename Engine Sparrow
-//! note sheet (`NOTE_assets` layout: `purple0`, `arrowLEFT`, `left press`,
-//! `purple hold piece`, ...) becomes an RM Engine note style
-//! (`data/notestyles/<id>.json`) over the `funkin` style, with the sheet's
-//! hold pieces and ends cut into a hold trail strip (the layout of
-//! `NOTE_hold_assets`: a body column and an end column per direction).
+//! Psych and Codename Engine note sheets (Sparrow, `NOTE_assets` layout:
+//! `purple0`, `arrowLEFT`, `left press`, `purple hold piece`, ...) as note
+//! styles. The style (`data/notestyles/<id>.json`, over `funkin`) only names
+//! the sheet and its frames: the engine reads the sheet itself, holds the
+//! Psych way (`holdNote.sparrow`) and, for sheets drawn for Psych's RGB
+//! shader, colours it as it loads (`note.rgb`). Nothing is copied or baked.
 
 use std::path::Path;
 
@@ -12,14 +12,7 @@ use crate::gfx::atlas::{parse_sparrow, Frame};
 const COLOURS: [&str; 4] = ["purple", "blue", "green", "red"];
 const DIRS: [&str; 4] = ["left", "down", "up", "right"];
 
-/// Psych 1.0's default `arrowRGB` (body, highlight, outline) per direction,
-/// for sheets drawn for its `RGBPalette` shader.
-const PSYCH_RGB: [[u32; 3]; 4] = [
-    [0xC24B99, 0xFFFFFF, 0x3C1F56],
-    [0x00FFFF, 0xFFFFFF, 0x1542B7],
-    [0x12FA05, 0xFFFFFF, 0x0A4447],
-    [0xF9393F, 0xFFFFFF, 0x651038],
-];
+use crate::settings::PSYCH_ARROW_RGB as PSYCH_RGB;
 
 /// The first frame whose name starts with one of `prefixes`.
 fn find<'a>(frames: &'a [Frame], prefixes: &[String]) -> Option<&'a Frame> {
@@ -70,7 +63,7 @@ fn dir_of(name: &str) -> Option<usize> {
 
 /// Make note style `id` from the converted mod's sheet `images/<key>.png`/`.xml`
 /// (`key` without extension, forward slashes). `rgb`: the sheet is drawn for
-/// Psych's RGB shader, so its notes are coloured with the default palette.
+/// Psych's RGB shader, so its notes take Psych's default colours.
 /// Returns the style id, or why it couldn't.
 pub fn sparrow_style(out: &Path, id: &str, key: &str, rgb: bool) -> Result<String, String> {
     sparrow_style_with(out, id, key, None, rgb)
@@ -78,80 +71,53 @@ pub fn sparrow_style(out: &Path, id: &str, key: &str, rgb: bool) -> Result<Strin
 
 /// [`sparrow_style`] with the receptors from another sheet (`strum_key`).
 pub fn sparrow_style_with(out: &Path, id: &str, key: &str, strum_key: Option<&str>, rgb: bool) -> Result<String, String> {
-    let png = out.join("images").join(format!("{key}.png"));
-    let xml = png.with_extension("xml");
+    let xml = out.join("images").join(format!("{key}.xml"));
     let text = std::fs::read_to_string(&xml).map_err(|e| format!("{key}.xml: {e}"))?;
-    let frames = parse_sparrow(&text);
-    let mut img = image::open(&png).map_err(|e| format!("{key}.png: {e}"))?.to_rgba8();
-    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-
-    let strum_text = match strum_key {
-        Some(k) if k != key => Some(std::fs::read_to_string(out.join("images").join(format!("{k}.xml"))).map_err(|e| format!("{k}.xml: {e}"))?),
+    let strum = match strum_key {
+        Some(k) if k != key => Some((std::fs::read_to_string(out.join("images").join(format!("{k}.xml"))).map_err(|e| format!("{k}.xml: {e}"))?, k.to_owned())),
         _ => None,
     };
-    let strum_frames = strum_text.as_deref().map(parse_sparrow);
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
+    let style = format!("rm-skin-{safe}");
+    write_style(out, &style, id, key, &text, strum, rgb.then_some(PSYCH_RGB))?;
+    Ok(style)
+}
+
+/// The player's own note skin (Options > NOTE SKIN): note style `style` in
+/// `out` naming sheet `sheet_key` (an image key, e.g.
+/// `psych:noteSkins/NOTE_assets`), coloured with `palette` (Psych's
+/// `arrowRGB`) when the sheet is drawn for Psych's RGB shader.
+pub fn user_style(out: &Path, style: &str, name: &str, sheet_key: &str, xml: &str, palette: Option<[[u32; 3]; 4]>) -> Result<(), String> {
+    write_style(out, style, name, sheet_key, xml, None, palette)
+}
+
+/// Write note style `style` for sheet `sheet_key` (its XML `text`).
+/// `strum`: receptors from another sheet (its XML and key).
+fn write_style(out: &Path, style: &str, name: &str, sheet_key: &str, text: &str, strum: Option<(String, String)>, palette: Option<[[u32; 3]; 4]>) -> Result<(), String> {
+    let key = sheet_key;
+    let frames = parse_sparrow(text);
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let strum_frames = strum.as_ref().map(|(t, _)| parse_sparrow(t));
     let sf: &[Frame] = strum_frames.as_deref().unwrap_or(&frames);
     let mut notes = Vec::new();
     let mut statics = Vec::new();
     let mut presses = Vec::new();
     let mut confirms = Vec::new();
+    let mut holds = Vec::new();
     for i in 0..4 {
         let (c, d, up) = (COLOURS[i], DIRS[i], DIRS[i].to_uppercase());
         notes.push(have(&frames, &s(&[&format!("{c}0"), &format!("{c} instance"), &format!("{c}Scroll"), c])).ok_or_else(|| format!("{key}: no {c} note frames"))?);
         statics.push(have(sf, &s(&[&format!("arrow{up}"), &format!("arrow static instance {}", i + 1), &format!("{d} static")])).ok_or_else(|| format!("{key}: no {d} receptor frames"))?);
         presses.push(have(sf, &s(&[&format!("{d} press"), &format!("{d} pressed")])).unwrap_or_else(|| statics[i].clone()));
         confirms.push(have(sf, &s(&[&format!("{d} confirm")])).unwrap_or_else(|| presses[i].clone()));
-    }
-
-    // Psych's RGB shader: notes and pressed receptors, not static ones.
-    if rgb {
-        for f in &frames {
-            let Some(d) = dir_of(&f.name) else { continue };
-            if f.name.to_lowercase().starts_with("arrow") {
-                continue;
-            }
-            let (x, y) = (f.x.max(0.0) as u32, f.y.max(0.0) as u32);
-            let (sw, sh) = if f.rotated { (f.h as u32, f.w as u32) } else { (f.w as u32, f.h as u32) };
-            let sw = sw.min(img.width().saturating_sub(x));
-            let sh = sh.min(img.height().saturating_sub(y));
-            let mut part = image::imageops::crop_imm(&img, x, y, sw, sh).to_image();
-            recolor(&mut part, PSYCH_RGB[d]);
-            image::imageops::replace(&mut img, &part, x as i64, y as i64);
-        }
-    }
-
-    // The hold trail strip: per direction, its body piece stretched to the
-    // end's height, then its end.
-    let mut parts = Vec::new();
-    for (i, c) in COLOURS.iter().enumerate() {
-        let piece = find(&frames, &s(&[&format!("{c} hold piece"), &format!("{c} hold"), &format!("{c}Hold")]));
+        // A hold's piece and end, by their exact frame names.
+        let piece = find(&frames, &s(&[&format!("{c} hold piece"), &format!("{c}Hold0"), &format!("{c} hold0")]));
         let end = find(&frames, &s(&[&format!("{c} hold end"), &format!("{c} end hold"), &format!("{c}HoldEnd"), if i == 0 { "pruple end hold" } else { "\u{0}" }]));
         match (piece, end) {
-            (Some(p), Some(e)) => parts.push((cut(&img, p), cut(&img, e))),
+            (Some(p), Some(e)) => holds.push((p.name.clone(), e.name.clone())),
             _ => return Err(format!("{key}: no {c} hold piece and end")),
         }
     }
-    let col = parts.iter().flat_map(|(p, e)| [p.width(), e.width()]).max().unwrap_or(1);
-    let tall = parts.iter().map(|(_, e)| e.height()).max().unwrap_or(1).max(1);
-    let mut strip = image::RgbaImage::new(col * 8, tall);
-    for (i, (p, e)) in parts.iter().enumerate() {
-        let body = image::imageops::resize(p, p.width(), tall, image::imageops::FilterType::Triangle);
-        image::imageops::overlay(&mut strip, &body, ((i as u32 * 2) * col + (col - p.width()) / 2) as i64, 0);
-        image::imageops::overlay(&mut strip, e, ((i as u32 * 2 + 1) * col + (col - e.width()) / 2) as i64, 0);
-    }
-
-    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
-    let style = format!("rm-skin-{safe}");
-    let dir = out.join("images/rmskins");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let sheet_key = if rgb {
-        img.save(dir.join(format!("{safe}.png"))).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(format!("{safe}.xml")), &text).map_err(|e| e.to_string())?;
-        format!("rmskins/{safe}")
-    } else {
-        key.to_owned()
-    };
-    strip.save(dir.join(format!("{safe}_hold.png"))).map_err(|e| e.to_string())?;
 
     // The engine places receptors V-Slice's way, by the sheet's first frame,
     // and notes on the lane (2 px left of its centre, their top 28.6 px under
@@ -162,29 +128,158 @@ pub fn sparrow_style_with(out: &Path, id: &str, key: &str, strum_key: Option<&st
     let off = [(78.6 - first.0 * 0.7 / 2.0).round(), (28.6 + (note_h - first.1) * 0.7 / 2.0).round()];
     let prefix = |p: &str| serde_json::json!({ "prefix": p });
     let mut note = serde_json::Map::new();
-    let mut strum = serde_json::Map::new();
+    let mut strums = serde_json::Map::new();
+    let mut hold = serde_json::Map::new();
     for i in 0..4 {
         note.insert(DIRS[i].into(), prefix(&notes[i]));
-        strum.insert(format!("{}Static", DIRS[i]), prefix(&statics[i]));
-        strum.insert(format!("{}Press", DIRS[i]), prefix(&presses[i]));
-        strum.insert(format!("{}Confirm", DIRS[i]), prefix(&confirms[i]));
-        strum.insert(format!("{}ConfirmHold", DIRS[i]), prefix(&confirms[i]));
+        strums.insert(format!("{}Static", DIRS[i]), prefix(&statics[i]));
+        strums.insert(format!("{}Press", DIRS[i]), prefix(&presses[i]));
+        strums.insert(format!("{}Confirm", DIRS[i]), prefix(&confirms[i]));
+        strums.insert(format!("{}ConfirmHold", DIRS[i]), prefix(&confirms[i]));
+        hold.insert(DIRS[i].into(), serde_json::json!({ "piece": holds[i].0, "end": holds[i].1 }));
+    }
+    let mut note = serde_json::json!({ "assetPath": key, "scale": 0.7, "data": note });
+    if let Some(pal) = palette {
+        note["rgb"] = serde_json::json!(pal);
     }
     let json = serde_json::json!({
         "version": "1.1.0",
-        "name": id,
-        "author": "RM Engine (converted)",
+        "name": name,
+        "author": "RM Engine",
         "fallback": "funkin",
         "assets": {
-            "note": { "assetPath": sheet_key.clone(), "scale": 0.7, "data": note },
-            "noteStrumline": { "assetPath": strum_text.as_ref().and(strum_key).map(str::to_owned).unwrap_or_else(|| sheet_key.clone()), "scale": 0.7, "offsets": off, "data": strum },
-            "holdNote": { "assetPath": format!("rmskins/{safe}_hold"), "scale": 0.7, "data": {} }
+            "note": note,
+            "noteStrumline": { "assetPath": strum.as_ref().map(|(_, k)| k.clone()).unwrap_or_else(|| key.to_owned()), "scale": 0.7, "offsets": off, "data": strums },
+            "holdNote": { "assetPath": key, "scale": 0.7, "sparrow": true, "data": hold }
         }
     });
     let path = out.join("data/notestyles").join(format!("{style}.json"));
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).map_err(|e| e.to_string())?;
-    Ok(style)
+    Ok(())
+}
+
+/// A sheet drawn for Psych's RGB shader, coloured: per direction, its notes,
+/// holds and pressed / confirm receptors take that direction's palette
+/// (static receptors stay grey), as Psych's shader draws them. Art several
+/// directions share is copied first, so each takes its own colours; the
+/// returned XML points at the copies.
+pub fn recolour_sheet(img: image::RgbaImage, xml: &str, palette: [[u32; 3]; 4]) -> (image::RgbaImage, String) {
+    let (mut img, text) = split_shared(img, xml);
+    let mut done = std::collections::HashSet::new();
+    for f in &parse_sparrow(&text) {
+        let Some(d) = dir_of(&f.name) else { continue };
+        if f.name.to_lowercase().starts_with("arrow") {
+            continue;
+        }
+        let (x, y) = (f.x.max(0.0) as u32, f.y.max(0.0) as u32);
+        if !done.insert((x, y, f.w as u32, f.h as u32)) {
+            continue;
+        }
+        let (sw, sh) = if f.rotated { (f.h as u32, f.w as u32) } else { (f.w as u32, f.h as u32) };
+        let sw = sw.min(img.width().saturating_sub(x));
+        let sh = sh.min(img.height().saturating_sub(y));
+        let mut part = image::imageops::crop_imm(&img, x, y, sw, sh).to_image();
+        recolor(&mut part, palette[d]);
+        image::imageops::replace(&mut img, &part, x as i64, y as i64);
+    }
+    (img, text)
+}
+
+/// Is this sheet drawn for Psych's RGB shader? Its notes are then the same
+/// red / green / blue code in every direction, where a coloured sheet's
+/// purple and red notes differ.
+pub fn is_rgb_sheet(xml: &str, png: &[u8]) -> bool {
+    let frames = parse_sparrow(xml);
+    let Ok(img) = image::load_from_memory(png).map(|i| i.to_rgba8()) else { return false };
+    let mean = |c: &str| -> Option<[f32; 3]> {
+        let f = find(&frames, &[format!("{c}0"), format!("{c} instance"), c.to_owned()])?;
+        let part = cut(&img, f);
+        let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+        for p in part.pixels().filter(|p| p.0[3] > 200) {
+            for k in 0..3 {
+                sum[k] += p.0[k] as f32;
+            }
+            n += 1.0;
+        }
+        (n > 0.0).then(|| sum.map(|v| v / n))
+    };
+    match (mean("purple"), mean("red")) {
+        (Some(a), Some(b)) => (0..3).map(|k| (a[k] - b[k]).abs()).sum::<f32>() < 30.0,
+        _ => false,
+    }
+}
+
+/// Give each direction its own copy of art that frames of several directions
+/// share (it would otherwise take one direction's colours, or be recoloured
+/// twice): the copies go in rows under the sheet, and the XML points there.
+fn split_shared(img: image::RgbaImage, text: &str) -> (image::RgbaImage, String) {
+    let frames = parse_sparrow(text);
+    let region = |f: &Frame| (f.x as u32, f.y as u32, f.w as u32, f.h as u32, f.rotated);
+    // The first direction to use a region keeps it.
+    let mut owner: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+    // (region, direction) -> the copy's position.
+    let mut copies: Vec<((u32, u32, u32, u32, bool), usize)> = vec![];
+    for f in &frames {
+        let Some(d) = dir_of(&f.name) else { continue };
+        if f.name.to_lowercase().starts_with("arrow") {
+            continue;
+        }
+        let r = region(f);
+        let o = *owner.entry(r).or_insert(d);
+        if o != d && !copies.contains(&(r, d)) {
+            copies.push((r, d));
+        }
+    }
+    if copies.is_empty() {
+        return (img, text.to_owned());
+    }
+    // Pack the copies in rows under the sheet.
+    let width = img.width();
+    let mut spots = std::collections::HashMap::new();
+    let (mut x, mut y, mut row_h) = (0u32, img.height() + 2, 0u32);
+    for &(r, d) in &copies {
+        let (sw, sh) = if r.4 { (r.3, r.2) } else { (r.2, r.3) };
+        if x + sw > width && x > 0 {
+            x = 0;
+            y += row_h + 2;
+            row_h = 0;
+        }
+        spots.insert((r, d), (x, y));
+        x += sw + 2;
+        row_h = row_h.max(sh);
+    }
+    let mut out = image::RgbaImage::new(width.max(x), y + row_h);
+    image::imageops::replace(&mut out, &img, 0, 0);
+    for (&(r, _), &(cx, cy)) in &spots {
+        let (sw, sh) = if r.4 { (r.3, r.2) } else { (r.2, r.3) };
+        let sw = sw.min(img.width().saturating_sub(r.0));
+        let sh = sh.min(img.height().saturating_sub(r.1));
+        let part = image::imageops::crop_imm(&img, r.0, r.1, sw, sh).to_image();
+        image::imageops::replace(&mut out, &part, cx as i64, cy as i64);
+    }
+    // Point each copied frame at its copy.
+    let mut lines = vec![];
+    for line in text.lines() {
+        let moved = frames.iter().find(|f| line.contains(&format!("name=\"{}\"", f.name))).and_then(|f| {
+            let d = dir_of(&f.name)?;
+            spots.get(&(region(f), d))
+        });
+        match moved {
+            Some(&(cx, cy)) => lines.push(set_attr(&set_attr(line, "x", cx), "y", cy)),
+            None => lines.push(line.to_owned()),
+        }
+    }
+    (out, lines.join("\n"))
+}
+
+/// `line` with XML attribute `attr`'s value set to `v`.
+fn set_attr(line: &str, attr: &str, v: u32) -> String {
+    let pat = format!(" {attr}=\"");
+    let Some(i) = line.find(&pat) else { return line.to_owned() };
+    let start = i + pat.len();
+    let Some(len) = line[start..].find('"') else { return line.to_owned() };
+    format!("{}{v}{}", &line[..start], &line[start + len..])
 }
 
 #[cfg(test)]
@@ -216,12 +311,33 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("data/notestyles/rm-skin-my-skin.json")).unwrap()).unwrap();
         assert_eq!(v["assets"]["note"]["data"]["left"]["prefix"], "purple0");
         assert_eq!(v["assets"]["noteStrumline"]["data"]["upStatic"]["prefix"], "arrowUP");
-        assert_eq!(v["assets"]["note"]["assetPath"], "rmskins/my-skin");
-        let strip = image::open(dir.join("images/rmskins/my-skin_hold.png")).unwrap();
-        assert_eq!((strip.width(), strip.height()), (80, 10));
-        // Recoloured with the purple palette (red channel weighs the body colour).
-        let sheet = image::open(dir.join("images/rmskins/my-skin.png")).unwrap().to_rgba8();
-        assert_eq!(sheet.get_pixel(0, 0).0, [0xC2, 0x4B, 0x99, 255]);
+        // The style names the mod's own sheet: nothing copied.
+        assert_eq!(v["assets"]["note"]["assetPath"], "notes/sk");
+        assert_eq!(v["assets"]["note"]["rgb"][0][0], 0xC24B99);
+        assert_eq!(v["assets"]["holdNote"]["sparrow"], true);
+        assert_eq!(v["assets"]["holdNote"]["data"]["left"]["end"], "pruple end hold0000");
+        assert_eq!(v["assets"]["holdNote"]["data"]["down"]["piece"], "blue hold piece0000");
+        assert!(!dir.join("images/rmskins").exists());
+        // Coloured as it loads: the purple palette (red weighs the body colour).
+        let (img, _) = super::recolour_sheet(image::open(dir.join("images/notes/sk.png")).unwrap().to_rgba8(), &std::fs::read_to_string(dir.join("images/notes/sk.xml")).unwrap(), crate::settings::PSYCH_ARROW_RGB);
+        assert_eq!(img.get_pixel(0, 0).0, [0xC2, 0x4B, 0x99, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    #[test]
+    fn shared_holds_get_a_copy_each() {
+        let xml = "<TextureAtlas imagePath=\"x.png\">\n<SubTexture name=\"purple hold piece0000\" x=\"0\" y=\"0\" width=\"4\" height=\"4\"/>\n<SubTexture name=\"blue hold piece0000\" x=\"0\" y=\"0\" width=\"4\" height=\"4\"/>\n</TextureAtlas>";
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        let (out, text) = super::split_shared(img, xml);
+        assert!(out.height() > 8);
+        let frames = crate::gfx::atlas::parse_sparrow(&text);
+        let blue = frames.iter().find(|f| f.name.starts_with("blue")).unwrap();
+        assert!(blue.y >= 8.0, "{text}");
+        assert_eq!(out.get_pixel(blue.x as u32, blue.y as u32).0, [255, 0, 0, 255]);
+        let purple = frames.iter().find(|f| f.name.starts_with("purple")).unwrap();
+        assert_eq!((purple.x, purple.y), (0.0, 0.0));
     }
 }

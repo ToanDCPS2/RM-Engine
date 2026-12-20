@@ -34,6 +34,35 @@ impl StrumOffsets {
     }
 }
 
+/// Psych Engine's default note colours (`ClientPrefs.arrowRGB`): body,
+/// highlight and outline for left, down, up and right.
+pub const PSYCH_ARROW_RGB: [[u32; 3]; 4] = [
+    [0xC24B99, 0xFFFFFF, 0x3C1F56],
+    [0x00FFFF, 0xFFFFFF, 0x1542B7],
+    [0x12FA05, 0xFFFFFF, 0x0A4447],
+    [0xF9393F, 0xFFFFFF, 0x651038],
+];
+
+/// New: Options > NOTE SKIN. With `override_on`, every song uses `skin`
+/// instead of the note style the song (V-Slice) or its mod picks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteSkinPrefs {
+    pub override_on: bool,
+    /// A skin id from `note_skins::list` (`psych:Default`, `style:funkin`, ...).
+    pub skin: String,
+    /// Colours for RGB skins (Psych's `arrowRGB`), as 0xRRGGBB.
+    pub colors: [[u32; 3]; 4],
+    /// Pixel songs (Week 6) use the chosen skin too, instead of their pixel notes.
+    pub pixel_songs: bool,
+}
+
+impl Default for NoteSkinPrefs {
+    fn default() -> Self {
+        Self { override_on: false, skin: "psych:Default".into(), colors: PSYCH_ARROW_RGB, pixel_songs: false }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DebugDisplay {
     Off,
@@ -92,6 +121,17 @@ pub struct Settings {
     /// New: Quant Notes. Notes are coloured by where they fall in the beat
     /// (4ths, 8ths, 12ths, ...), drawn from Psych's RGB note sheet.
     pub quant_notes: bool,
+    /// New: how opaque note splashes and hold covers are, percent (0..=100).
+    pub note_splash_opacity: i32,
+    /// New: the player's own note skin and colours (Options > NOTE SKIN),
+    /// used instead of the song's when `override_on`.
+    pub note_skin: NoteSkinPrefs,
+    /// New: songs play their video cutscenes (off skips them).
+    pub video_cutscenes: bool,
+    /// New: Performance Mode. Stage, script and camera shaders are skipped,
+    /// and scripts are told to use their low-quality path (Psych's
+    /// `lowQuality`, Codename's `lowMemoryMode`).
+    pub performance_mode: bool,
     /// New: smooth texture filtering; off draws everything nearest-neighbour.
     pub antialiasing: bool,
     pub flashing_lights: bool,
@@ -149,6 +189,10 @@ impl Default for Settings {
             strumline_background: 0,
             note_splashes: true,
             quant_notes: false,
+            note_splash_opacity: 100,
+            note_skin: NoteSkinPrefs::default(),
+            video_cutscenes: true,
+            performance_mode: false,
             antialiasing: true,
             flashing_lights: true,
             zoom_camera: true,
@@ -265,6 +309,7 @@ impl Settings {
             self.forever_hud = false;
         }
         self.strumline_background = self.strumline_background.clamp(0, 100);
+        self.note_splash_opacity = self.note_splash_opacity.clamp(0, 100);
         self.debug_display_bg = self.debug_display_bg.clamp(0, 100);
         self.framerate = self.framerate.clamp(30, 500);
         self.global_offset = self.global_offset.clamp(-1500, 1500);

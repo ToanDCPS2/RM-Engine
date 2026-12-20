@@ -31,6 +31,51 @@ const FAVS: usize = 3;
 const INST: usize = 4;
 /// Where the favourites are kept, in the data folder.
 pub(super) const FAV_FILE: &str = "gamebanana_favourites.json";
+/// New: the browser's own choices (columns, hidden words), in the data folder.
+pub(super) const PREFS_FILE: &str = "gamebanana_browser.json";
+
+/// Cards per row (1 to 4).
+static COLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+/// Words that hide a mod (lowercase): one in its name or category hides it.
+static HIDE: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+fn cols() -> usize {
+    COLS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 4)
+}
+
+/// "psych online, skin" → ["psych online", "skin"].
+fn parse_words(text: &str) -> Vec<String> {
+    text.split([',', ';', '\n']).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// A mod one of the hidden words is in (its name or category).
+fn hidden_by_words(m: &ModSummary) -> bool {
+    let words = HIDE.read().unwrap();
+    if words.is_empty() {
+        return false;
+    }
+    let (name, cat) = (m.name.to_lowercase(), m.category.to_lowercase());
+    words.iter().any(|w| name.contains(w.as_str()) || cat.contains(w.as_str()))
+}
+
+/// Read [`PREFS_FILE`]: the hidden words as typed.
+fn load_prefs() -> String {
+    let v: serde_json::Value = std::fs::read_to_string(crate::settings::data_dir().join(PREFS_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    if let Some(c) = v.get("columns").and_then(|c| c.as_u64()) {
+        COLS.store((c as usize).clamp(1, 4), std::sync::atomic::Ordering::Relaxed);
+    }
+    let words = v.get("hideWords").and_then(|w| w.as_str()).unwrap_or_default().to_owned();
+    *HIDE.write().unwrap() = parse_words(&words);
+    words
+}
+
+fn save_prefs(words: &str) {
+    let v = serde_json::json!({ "columns": cols(), "hideWords": words });
+    let p = crate::settings::data_dir().join(PREFS_FILE);
+    if let Err(e) = std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()) {
+        log::warn!("{}: {e}", p.display());
+    }
+}
 /// The footer: a line of text, then the link box.
 const FOOT_H: f32 = 84.0;
 const GOLD: Color = [0.96, 0.78, 0.30, 1.0];
@@ -64,6 +109,9 @@ pub(super) enum BHit {
     Kind,
     Card(usize),
     Retry,
+    /// New: the hidden-words box and the columns button.
+    Words,
+    Columns,
     Close,
     Prev,
     Next,
@@ -221,7 +269,7 @@ impl Section {
         self.loading = None;
         if self.local {
             let q = self.applied.to_lowercase();
-            self.mods = self.all.iter().filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q)).cloned().collect();
+            self.mods = self.all.iter().filter(|m| (q.is_empty() || m.name.to_lowercase().contains(&q)) && !hidden_by_words(m)).cloned().collect();
             self.complete = true;
             self.total = self.mods.len() as u64;
             return;
@@ -256,7 +304,7 @@ impl Section {
             match rx.try_recv() {
                 Ok(Ok(page)) => {
                     for m in page.mods {
-                        if !self.mods.iter().any(|x| x.id == m.id) {
+                        if !hidden_by_words(&m) && !self.mods.iter().any(|x| x.id == m.id) {
                             self.mods.push(m);
                         }
                     }
@@ -290,7 +338,7 @@ impl Section {
     }
 
     fn rows(&self) -> usize {
-        self.mods.len().div_ceil(2)
+        self.mods.len().div_ceil(cols())
     }
 
     fn content_h(&self) -> f32 {
@@ -535,6 +583,9 @@ pub(super) struct Browser {
     uninstall_armed: Option<u64>,
     /// Typing goes to the link box (else to the search).
     link_focus: bool,
+    /// New: the hidden words as typed, and whether their box has the typing.
+    words: String,
+    words_focus: bool,
     link: String,
     /// Why the last link didn't open.
     link_msg: Option<String>,
@@ -574,6 +625,8 @@ impl Browser {
             ],
             uninstall_armed: None,
             link_focus: false,
+            words: load_prefs(),
+            words_focus: false,
             link: String::new(),
             link_msg: None,
             detail: None,
@@ -634,11 +687,20 @@ impl Browser {
 
     /// The footer's link box and its Open button.
     fn link_box() -> [f32; 4] {
-        [PANEL_X + 176.0, TOP + PANEL_H - 44.0, 760.0, 32.0]
+        [PANEL_X + 176.0, TOP + PANEL_H - 44.0, 430.0, 32.0]
     }
 
     fn open_rect() -> [f32; 4] {
-        [PANEL_X + 948.0, TOP + PANEL_H - 44.0, 120.0, 32.0]
+        [PANEL_X + 616.0, TOP + PANEL_H - 44.0, 90.0, 32.0]
+    }
+
+    /// The hidden-words box and the columns button, right of the link.
+    fn words_box() -> [f32; 4] {
+        [PANEL_X + 720.0, TOP + PANEL_H - 44.0, 330.0, 32.0]
+    }
+
+    fn columns_rect() -> [f32; 4] {
+        [PANEL_X + 1062.0, TOP + PANEL_H - 44.0, PANEL_W - 1062.0 - 12.0, 32.0]
     }
 
     /// The pop-up's Favourite button, beside "Open on GameBanana".
@@ -654,12 +716,13 @@ impl Browser {
     }
 
     fn card_w() -> f32 {
-        (Self::list_rect()[2] - GAP) / 2.0
+        let n = cols() as f32;
+        (Self::list_rect()[2] - GAP * (n - 1.0)) / n
     }
 
     fn card_rect(&self, i: usize) -> [f32; 4] {
         let l = Self::list_rect();
-        let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+        let (col, row) = ((i % cols()) as f32, (i / cols()) as f32);
         [l[0] + col * (Self::card_w() + GAP), l[1] + 4.0 + row * (CARD_H + GAP) - self.cur().scroll, Self::card_w(), CARD_H]
     }
 
@@ -765,6 +828,12 @@ impl Browser {
         if rect_in(Self::open_rect(), m) {
             return Some(BHit::OpenLink);
         }
+        if rect_in(Self::words_box(), m) {
+            return Some(BHit::Words);
+        }
+        if rect_in(Self::columns_rect(), m) {
+            return Some(BHit::Columns);
+        }
         let s = self.cur();
         if !s.local && rect_in(Self::sort_rect(), m) {
             return Some(BHit::Sort);
@@ -797,8 +866,26 @@ impl Browser {
                 }
             }
             BHit::Inside => {}
-            BHit::Search => self.link_focus = false,
-            BHit::Link => self.link_focus = true,
+            BHit::Search => {
+                self.link_focus = false;
+                self.leave_words();
+            }
+            BHit::Link => {
+                self.link_focus = true;
+                self.leave_words();
+            }
+            BHit::Words => {
+                self.link_focus = false;
+                self.words_focus = true;
+            }
+            BHit::Columns => {
+                COLS.store(cols() % 4 + 1, std::sync::atomic::Ordering::Relaxed);
+                save_prefs(&self.words);
+                let h = Self::list_rect()[3];
+                for s in &mut self.sections {
+                    s.scroll = s.scroll.min((s.content_h() - h + 8.0).max(0.0));
+                }
+            }
             BHit::OpenLink => {
                 self.link_focus = true;
                 let text = self.link.clone();
@@ -877,6 +964,35 @@ impl Browser {
                 }
             }
         }
+    }
+
+    /// The hidden-words box loses the typing: apply what's in it.
+    fn leave_words(&mut self) {
+        if self.words_focus {
+            self.words_focus = false;
+            self.apply_words();
+        }
+    }
+
+    /// Hide mods with the typed words (saved), reloading the lists.
+    fn apply_words(&mut self) {
+        let words = parse_words(&self.words);
+        if *HIDE.read().unwrap() == words {
+            return;
+        }
+        let n = words.len();
+        *HIDE.write().unwrap() = words;
+        save_prefs(&self.words);
+        for s in &mut self.sections {
+            if s.started {
+                s.reload();
+            }
+        }
+        self.notice = Some(match n {
+            0 => "No mods hidden".to_owned(),
+            1 => "Hiding mods with that word".to_owned(),
+            n => format!("Hiding mods with any of those {n} words"),
+        });
     }
 
     /// Open the mod a pasted link points to (or say why not).
@@ -1001,6 +1117,42 @@ impl Browser {
                 KeyCode::ArrowLeft => self.click(BHit::Prev),
                 KeyCode::ArrowRight => self.click(BHit::Next),
                 _ => {}
+            }
+            return true;
+        }
+        if self.words_focus {
+            match code {
+                KeyCode::Escape => {
+                    // Back to the words in use.
+                    self.words = load_prefs();
+                    self.words_focus = false;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => self.leave_words(),
+                KeyCode::Backspace => {
+                    self.words.pop();
+                }
+                KeyCode::Tab => {
+                    self.leave_words();
+                    self.click(BHit::Section((self.section + 1) % TABS.len()));
+                }
+                _ => {
+                    let Some(text) = text else { return false };
+                    for c in text.chars() {
+                        match c {
+                            '\u{16}' => {
+                                if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                                    self.words.extend(t.chars().filter(|c| !c.is_control()));
+                                }
+                            }
+                            '\u{7f}' => self.words.clear(),
+                            c if !c.is_control() => self.words.push(c),
+                            _ => {}
+                        }
+                    }
+                    if self.words.chars().count() > 500 {
+                        self.words = self.words.chars().take(500).collect();
+                    }
+                }
             }
             return true;
         }
@@ -1147,8 +1299,8 @@ impl Browser {
         }
         if visible && self.detail.is_none() {
             let l = Self::list_rect();
-            let first = ((self.cur().scroll / (CARD_H + GAP)).floor() as usize) * 2;
-            let last = (((self.cur().scroll + l[3]) / (CARD_H + GAP)).ceil() as usize + 1) * 2;
+            let first = ((self.cur().scroll / (CARD_H + GAP)).floor() as usize) * cols();
+            let last = (((self.cur().scroll + l[3]) / (CARD_H + GAP)).ceil() as usize + 1) * cols();
             let urls: Vec<String> = self.cur().mods.iter().skip(first).take(last.saturating_sub(first)).filter(|m| !m.hidden).filter_map(|m| m.image.as_ref()?.url_for(THUMB_W).map(str::to_owned)).collect();
             for u in urls.iter().rev() {
                 self.thumbs.want(u);
@@ -1257,7 +1409,7 @@ impl Browser {
             INST => "Search installed mods…",
             _ => "Search by name…",
         };
-        self.text_box(ui, gfx, Self::search_rect(), &s.query, placeholder, !self.link_focus, hot == Some(BHit::Search));
+        self.text_box(ui, gfx, Self::search_rect(), &s.query, placeholder, !self.link_focus && !self.words_focus, hot == Some(BHit::Search));
         if s.local {
             let n = s.all.len();
             let t = match (self.section, n) {
@@ -1332,6 +1484,9 @@ impl Browser {
         ui.text(gfx, false, "GameBanana link:", PANEL_X + 16.0, lb[1] + 7.0, 16.0, DIM);
         self.text_box(ui, gfx, lb, &self.link, "Paste a mod's link, e.g. https://gamebanana.com/mods/123456", self.link_focus, hot == Some(BHit::Link));
         ui.button(gfx, Self::open_rect(), "Open", 16.0, hot == Some(BHit::OpenLink), !self.link.trim().is_empty());
+        self.text_box(ui, gfx, Self::words_box(), &self.words, "Hide mods with words, e.g. psych online", self.words_focus, hot == Some(BHit::Words));
+        let c = cols();
+        ui.button(gfx, Self::columns_rect(), &format!("{c} column{}", if c == 1 { "" } else { "s" }), 15.0, hot == Some(BHit::Columns), false);
         let status = if let (Some(e), false) = (&s.error, s.mods.is_empty()) {
             ui.fit(gfx, false, e, 14.0, 380.0)
         } else if s.loading.is_some() && !s.mods.is_empty() {
@@ -1407,7 +1562,9 @@ impl Browser {
             // A gold edge on the favourites.
             gfx.rect(r[0], r[1], 3.0, r[3], GOLD);
         }
-        let t = [r[0] + 5.0, r[1] + 5.0, THUMB_W, THUMB_H];
+        // Narrow cards (3 or 4 columns) get a smaller picture.
+        let tw = THUMB_W.min(r[2] * 0.42);
+        let t = [r[0] + 5.0, r[1] + 5.0, tw, tw * THUMB_H / THUMB_W];
         if m.hidden {
             gfx.rect(t[0], t[1], t[2], t[3], [0.18, 0.08, 0.07, 1.0]);
             ui.label(gfx, true, "Content warning", t, 14.0, WARN);

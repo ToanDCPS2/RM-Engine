@@ -1,0 +1,10 @@
+{
+  "title": "RM Engine Showcase",
+  "description": "An example mod that ships with RM Engine. Daddy Dearest's three Erect songs on Nightmare as one story week, with Mixtape scripts that show off what the engine can do: modcharts, shaders, sprites, text, tweens and camera tricks. Open the scripts in scripts/songs to see how each effect is made. Off by default: turn it on in the launcher or the mods menu (TAB).",
+  "contributors": [{ "name": "RM Engine", "role": "Example scripts" }],
+  "api_version": "0.5.0",
+  "mod_version": "1.0.0",
+  "license": "Apache-2.0",
+  "rm_engine": "0.6.0",
+  "rm_engine_off_by_default": true
+}

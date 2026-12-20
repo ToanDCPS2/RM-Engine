@@ -23,6 +23,8 @@ pub struct Character {
     sing_time_steps: f64,
     pub(crate) hold_timer: f64,
     pub focus: [f64; 2],
+    /// The stage slot's camera offsets (kept for [`Character::psych_focus`]).
+    slot_cam: [f64; 2],
     /// The character id (`characterId`).
     pub id: String,
     /// `getDeathCameraOffsets`, `getDeathCameraZoom`, `getDeathPreTransitionDelay`.
@@ -128,6 +130,7 @@ impl Character {
             sing_time_steps: data.sing_time,
             hold_timer: 0.0,
             focus: [0.0, 0.0],
+            slot_cam: [0.0, 0.0],
             id: id.to_owned(),
             death,
             death_focus: [0.0, 0.0],
@@ -156,6 +159,7 @@ impl Character {
         actor.scroll = [slot.scroll[0] as f32, slot.scroll[1] as f32];
         actor.z_index = slot.z_index;
         let dc = self.data_cam;
+        self.slot_cam = slot.camera_offsets;
         self.focus = [(actor.x + w / 2.0) as f64 + dc[0] + slot.camera_offsets[0], (actor.y + h / 2.0) as f64 + dc[1] + slot.camera_offsets[1]];
         self.death_focus = [
             self.focus[0] - dc[0].trunc() - slot.camera_offsets[0].trunc() + self.death.camera_offsets[0],
@@ -189,6 +193,22 @@ impl Character {
         self.hold_timer = 0.0;
     }
 
+    /// Psych's `moveCamera` point for the character where it stands now:
+    /// `getMidpoint()` (after any `scaleObject`) plus its camera offsets.
+    pub fn psych_focus(&self) -> [f64; 2] {
+        let [w, h] = self.actor.size();
+        // Rescaled by a script: Psych's x/y are half the size change off the
+        // engine's (it shrinks about the middle, the engine about the feet).
+        let [sx, sy] = self.actor.scale;
+        let [s0x, s0y] = self.actor.psych_scale0.unwrap_or(self.actor.scale);
+        let ex = if sx != 0.0 { w / sx / 2.0 * (sx - s0x) } else { 0.0 };
+        let ey = if sy != 0.0 { h / sy / 2.0 * (sy - s0y) } else { 0.0 };
+        [
+            (self.actor.x + w / 2.0 + ex) as f64 + self.data_cam[0] + self.slot_cam[0],
+            (self.actor.y + h / 2.0 + ey) as f64 + self.data_cam[1] + self.slot_cam[1],
+        ]
+    }
+
     /// `BaseCharacter.playSingAnimation(dir, miss, suffix)`.
     pub fn sing_suffix(&mut self, dir: NoteDirection, miss: bool, suffix: &str) {
         let suffix = if suffix.is_empty() { String::new() } else { format!("-{suffix}") };
@@ -198,15 +218,21 @@ impl Character {
     }
 
     /// `BaseCharacter.onNoteHit` / `onNoteMiss` (also ghost misses, `must_hit` true):
-    /// the player's notes make BF sing, the opponent's the dad.
-    pub fn on_note(&mut self, hit: bool, must_hit: bool, dir: NoteDirection, kind: &str) {
+    /// the player's notes make BF sing, the opponent's the dad. In a converted
+    /// Psych chart (`psych`) an `alt` note sings the `-alt` animation, as
+    /// Psych's Alt Animation notes and alt sections do.
+    pub fn on_note(&mut self, hit: bool, must_hit: bool, dir: NoteDirection, kind: &str, psych: bool) {
         let mine = match self.kind {
             CharType::Bf => must_hit,
             CharType::Dad => !must_hit,
             CharType::Gf => false,
         };
         if mine && !(hit && kind == "noanim") {
-            self.sing(dir, !hit);
+            if psych && kind == "alt" {
+                self.sing_suffix(dir, !hit, "alt");
+            } else {
+                self.sing(dir, !hit);
+            }
         }
     }
 
@@ -363,6 +389,27 @@ pub struct World {
     pub(crate) singers: Vec<PropSinger>,
     /// The last `FocusCamera` target (0 player, 1 opponent, 2 girlfriend, -1 a point).
     pub focus_char: i64,
+    /// That event's `x`/`y` offset from the character's focus point.
+    focus_offset: [f64; 2],
+    /// A converted Psych chart: the camera re-aims when the character it's on
+    /// moves (Psych's `moveCameraSection` aims at where it stands), and `alt`
+    /// notes sing `-alt` animations.
+    pub psych: bool,
+}
+
+impl World {
+    /// A script moved character `slot` by `d`: its camera point goes along
+    /// (`BaseCharacter.set_x/set_y`). In a Psych song, a camera aimed at it
+    /// follows too, as Psych's `moveCameraSection` aims at where it stands.
+    pub fn char_moved(&mut self, slot: usize, d: [f64; 2]) {
+        let Some(c) = self.chars.get_mut(slot).and_then(Option::as_mut) else { return };
+        let aimed = [c.focus[0] + self.focus_offset[0], c.focus[1] + self.focus_offset[1]];
+        c.focus = [c.focus[0] + d[0], c.focus[1] + d[1]];
+        let fp = self.camera.follow_point;
+        if self.psych && self.focus_char == slot as i64 && (fp[0] - aimed[0]).abs() < 0.5 && (fp[1] - aimed[1]).abs() < 0.5 {
+            self.camera.follow_point = [fp[0] + d[0], fp[1] + d[1]];
+        }
+    }
 }
 
 /// `Stage.buildStage` for one prop: the sprite, with [`apply_prop`]'s fields.
@@ -475,7 +522,7 @@ impl World {
 
         let added: std::collections::HashMap<Slot, u64> = order.iter().enumerate().map(|(n, s)| (*s, n as u64)).collect();
         let next_added = order.len() as u64;
-        (Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0 }, built)
+        (Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0, focus_offset: [0.0; 2], psych: false }, built)
     }
 
     /// The draw order a stage loads in: props in file order, then the
@@ -529,6 +576,8 @@ impl World {
             trails: Vec::new(),
             singers: Vec::new(),
             focus_char: 0,
+            focus_offset: [0.0; 2],
+            psych: false,
         }
     }
 
@@ -609,7 +658,10 @@ impl World {
     }
 
     /// Put a character in a slot, replacing the one there (and its health icon).
-    pub fn put_character(&mut self, slot: usize, c: Character) {
+    pub fn put_character(&mut self, slot: usize, mut c: Character) {
+        if self.psych {
+            c.actor.psych_scale0 = Some(c.actor.scale);
+        }
         let id = c.id.clone();
         let listed = self.order.iter().any(|s| matches!(s, Slot::Char(j) if *j == slot));
         self.chars[slot] = Some(c);
@@ -687,6 +739,18 @@ impl World {
     }
 
     pub fn update(&mut self, elapsed: f64, step_ms: f64, holding: [bool; 2], keys_held: bool) {
+        // A Psych song aims at where the character stands and how big it is now
+        // (a script's `scaleObject` or move), as `moveCameraSection` does.
+        if self.psych {
+            for slot in 0..3 {
+                let Some(c) = self.chars[slot].as_ref() else { continue };
+                let now = c.psych_focus();
+                let d = [now[0] - c.focus[0], now[1] - c.focus[1]];
+                if d[0].abs() > 0.01 || d[1].abs() > 0.01 {
+                    self.char_moved(slot, d);
+                }
+            }
+        }
         self.camera.update(elapsed);
         for c in &mut self.extra_cams {
             if let Some(rate) = c.follow {
@@ -776,6 +840,7 @@ impl World {
                     _ => Some([0.0, 0.0]),
                 };
                 let Some(base) = base else { return };
+                self.focus_offset = [x, y];
                 let (tx, ty) = (base[0] + x, base[1] + y);
                 let (ease, full) = ease_name(&m, "CLASSIC");
                 match ease.as_str() {
@@ -824,6 +889,20 @@ impl World {
                             p.play(&anim, force, false);
                         }
                     }
+                }
+            }
+            // Psych Engine's `Alt Idle Animation`: the character's `idleSuffix`
+            // (`-alt` gives an idle like Mario's knife pose). `char` 0 bf, 1 dad,
+            // 2 gf; mods converted before this keep Psych's name and values.
+            "AltIdleAnimation" | "Alt Idle Animation" => {
+                let m = ev.value_as_struct("suffix");
+                let (slot, suffix) = if ev.event_kind == "AltIdleAnimation" {
+                    (num(&m, "char").unwrap_or(1.0) as usize, text(&m, "suffix").unwrap_or_default())
+                } else {
+                    (crate::psych::chart::alt_idle_slot(&text(&m, "value1").unwrap_or_default()), text(&m, "value2").unwrap_or_default())
+                };
+                if let Some(c) = self.chars.get_mut(slot).and_then(Option::as_mut) {
+                    c.actor.idle_suffix = suffix;
                 }
             }
             // Psych Engine's `Add Camera Zoom` (from converted Psych charts): a

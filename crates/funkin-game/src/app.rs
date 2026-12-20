@@ -348,10 +348,15 @@ fn load_game(mut gfx: Gfx, assets: &Assets) -> Result<Loaded, String> {
 impl App {
     /// Assets are ready (at startup, or after setup): load the game and show the title.
     fn enter_game(&mut self, gfx: Gfx, event_loop: &ActiveEventLoop) {
+        // The player's own note skin (Options > NOTE SKIN), for the mods now on.
+        crate::note_skins::mount(&self.assets);
+        crate::scripting::set_song_favorites(self.save.favorite_songs.clone());
+        crate::note_skins::prepare_or_warn(&self.assets, &self.settings);
         match load_game(gfx, &self.assets) {
             Ok(mut l) => {
                 l.gfx.set_vsync(self.settings.vsync);
                 l.gfx.antialiasing = self.settings.antialiasing;
+                l.gfx.script_shaders = !self.settings.performance_mode;
                 if self.settings.auto_fullscreen {
                     l.gfx.window().set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
@@ -636,6 +641,7 @@ impl App {
         if let Some(l) = self.loaded.as_mut() {
             l.gfx.set_vsync(self.settings.vsync);
             l.gfx.antialiasing = self.settings.antialiasing;
+            l.gfx.script_shaders = !self.settings.performance_mode;
         }
         if let Some(m) = &mut self.main_menu {
             m.flashing_lights = self.settings.flashing_lights;
@@ -664,6 +670,9 @@ impl App {
             strumline_bg: s.strumline_background as f32 / 100.0,
             note_splashes: s.note_splashes,
             quant_notes: s.quant_notes,
+            splash_alpha: s.note_splash_opacity as f32 / 100.0,
+            video_cutscenes: s.video_cutscenes,
+            skin_override: crate::note_skins::override_style(s),
             zoom_camera: s.zoom_camera,
             subtitles: s.subtitles,
             naughty: s.naughtyness,
@@ -697,15 +706,30 @@ impl App {
         }
         let l = self.loaded.as_mut().unwrap();
         self.ghost = None;
+        // A restart of the same song keeps its art loaded: the new run takes
+        // over what it loads again, and the rest is freed after (lighter on
+        // slow computers than decoding every image again).
+        let mut retire = 0;
         if let Some(mut old) = self.play.take() {
             // The notes are drawn from the note skins, which stay loaded.
-            l.gfx.release_textures(old.tex_mark);
+            if prefs.restart && old.request.song_id == req.song_id {
+                retire = old.tex_mark;
+                l.gfx.adopt_from(retire);
+            } else {
+                l.gfx.release_textures(old.tex_mark);
+            }
             if vwoosh {
                 old.into_ghost();
                 self.ghost = Some(old);
             }
         }
+        if retire == 0 {
+            crate::play::forget_song_audio();
+        }
+        let t0 = Instant::now();
         let scene = PlayScene::new(&mut l.gfx, &self.assets, &self.registry, &self.audio, req.clone(), offset, self.botplay, prefs, practice);
+        log::info!("{} loaded in {} ms{}", req.song_id, t0.elapsed().as_millis(), if retire != 0 { " (restart)" } else { "" });
+        l.gfx.release_textures(retire);
         // Whatever loads after this (glyphs, previews) outlives the song.
         let scope = l.gfx.end_scope();
         match scene {
@@ -763,6 +787,7 @@ impl App {
         if let (Some(scene), Some(l)) = (self.play.take(), self.loaded.as_mut()) {
             l.gfx.release_textures(scene.tex_mark);
         }
+        crate::play::forget_song_audio();
         self.state.apply(t);
         if let Some(l) = &self.loaded {
             l.gfx.window().set_title("RM Engine");
@@ -873,6 +898,7 @@ impl App {
     /// Weekend 1 beaten); characters without one keep their data's `unlocked`.
     fn refresh_unlocks(&mut self) {
         crate::scripting::set_level_scores(self.save.level_scores.clone());
+        crate::scripting::set_song_favorites(self.save.favorite_songs.clone());
         let unlocks = crate::scripting::scripted_unlocks(&self.assets, &self.audio);
         for p in &mut self.players.list {
             if let Some(&u) = unlocks.get(&p.id) {
@@ -2427,6 +2453,7 @@ impl App {
                         if std::mem::take(&mut f.favorites_changed) {
                             let mut favs: Vec<String> = f.favorites.iter().cloned().collect();
                             favs.sort();
+                            crate::scripting::set_song_favorites(favs.clone());
                             self.save.favorite_songs = favs;
                             self.save.save();
                         }
@@ -2909,6 +2936,11 @@ pub(crate) fn add_tallies(a: &mut Tallies, b: &Tallies) {
 }
 
 impl ApplicationHandler for App {
+    /// Mods' save files are written once more as the game closes (as Flixel does).
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::scripting::mod_saves::flush_all();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.loaded.is_some() {
             return;

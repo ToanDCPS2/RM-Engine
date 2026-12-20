@@ -12,6 +12,7 @@
 // where Psych would have put it.
 
 use flixel::FlxCamera;
+use rm::ModSave;
 use flixel::FlxG;
 use flixel::math::FlxPoint;
 use flixel::text::FlxText;
@@ -280,6 +281,8 @@ class PsychLua: Module {
     let mut luaEnding = false;
     // The script's path in the Psych mod (`scripts/x.lua`).
     let mut luaFile = "";
+    // Save data: name -> #{ owner, folder }, once `initSaveData` ran.
+    let mut luaSaves = none;
 
     fn new(&mut self, id, scope, target) {
         super.new(id, 1000, #{ state: PlayState });
@@ -711,7 +714,7 @@ class PsychLua: Module {
         if name == "deaths" || name == "totalNotesHit" || name == "totalPlayed" { return 0; }
         if name == "chartPath" || name == "noteSkin" || name == "noteSkinPostfix" || name == "splashSkinPostfix" { return ""; }
         if name == "splashSkin" { return "noteSplashes"; }
-        if name == "splashAlpha" { return 0.6; }
+        if name == "splashAlpha" { return Preferences::splashAlpha; }
         if name == "difficultyName" || name == "difficulty" || name == "difficultyPath" { return ps.currentDifficulty; }
         if name == "curStage" { return ps.currentStage.id; }
         if name == "boyfriendName" { return self.luaChar(0).characterId; }
@@ -721,8 +724,8 @@ class PsychLua: Module {
         if name == "middlescroll" { return false; }
         if name == "framerate" { return 60; }
         if name == "flashingLights" { return Preferences::flashingLights; }
-        if name == "lowQuality" { return false; }
-        if name == "shadersEnabled" { return true; }
+        if name == "lowQuality" { return Preferences::lowQuality; }
+        if name == "shadersEnabled" { return Preferences::shaders; }
         if name == "ghostTapping" { return true; }
         if name == "hideHud" { return false; }
         if name == "cameraZoomOnBeat" { return Preferences::zoomCamera; }
@@ -1120,13 +1123,22 @@ class PsychLua: Module {
     // character's top-left at its slot plus its `position`; here the feet
     // stand on the slot, moved by the converter's slot shift. `group`: of
     // Psych's `boyfriendGroup` etc., which stand on the slot itself.
+    // A character a script rescaled (`scaleObject`): Psych shrinks it about its
+    // middle, the engine about its feet, so the two differ by half the size
+    // it lost or gained, per axis.
     fn luaCharDelta(&mut self, obj, group) {
         let mut slot = if obj == self.luaChar(0) { 0 } else if obj == self.luaChar(1) { 1 } else { 2 };
         let mut d = self.luaCharDeltaIn(obj, slot);
-        if group == true { [d[0] - d[2], d[1] - d[3]] } else { [d[0], d[1]] }
+        let mut s0 = d[6];
+        let mut sc = obj.scale;
+        let mut sx = if sc == none { s0 } else { sc.x };
+        let mut sy = if sc == none { s0 } else { sc.y };
+        let mut ex = if sx == 0 { 0 } else { obj.width / sx / 2 * (sx - s0) };
+        let mut ey = if sy == 0 { 0 } else { obj.height / sy / 2 * (sy - s0) };
+        if group == true { [d[0] - d[2] + ex, d[1] - d[3] + ey] } else { [d[0] + ex, d[1] + ey] }
     }
-    // [Psych x - engine x, the same for y, Psych position x, y, camera, size]
-    // for `obj` as the character in `slot`.
+    // [Psych x - engine x, the same for y, Psych position x, y, camera, size,
+    // scale when loaded] for `obj` as the character in `slot`, at that scale.
     fn luaCharDeltaIn(&mut self, obj, slot) {
         let mut id = "" + obj.characterId;
         let mut key = id + ":" + slot;
@@ -1135,6 +1147,8 @@ class PsychLua: Module {
             let mut pos = none;
             let mut cam = none;
             let mut size = none;
+            let mut s0 = 1;
+            let mut shift = none;
             let mut path = Paths::json("characters/" + id);
             if Assets::exists(path) {
                 let mut data = Json::parse(Assets::getText(path));
@@ -1142,6 +1156,20 @@ class PsychLua: Module {
                     pos = Reflect::field(data, "psychPosition");
                     cam = Reflect::field(data, "psychCameraPosition");
                     size = Reflect::field(data, "psychSize");
+                    let mut ds = Reflect::field(data, "scale");
+                    if ds != none { s0 = ds; }
+                    // The slot shift the converter built this character with: its
+                    // own, whichever slot it stands in now (a Change Character).
+                    shift = Reflect::field(data, "psychShift");
+                    let mut co = Reflect::field(data, "cameraOffsets");
+                    if shift == none && pos != none && cam != none && size != none && co != none {
+                        // Older conversions: the one that gives back its camera offset.
+                        for r in 0..3 {
+                            let mut kx = pos[0] + size[0] / 2 + (if r == 0 { 0 - cam[0] } else { cam[0] }) - co[0];
+                            let mut dk = kx - slotShift[r][0];
+                            if dk < 1 && dk > -1 { shift = slotShift[r]; }
+                        }
+                    }
                 }
             }
             if pos == none {
@@ -1150,11 +1178,19 @@ class PsychLua: Module {
             if pos == none {
                 pos = [0, 0];
             }
+            // The feet as at the load scale, whenever this is first asked.
             let mut origin = obj.characterOrigin;
+            let mut sc = obj.scale;
+            let mut ox = origin.x;
+            let mut oy = origin.y;
+            if sc != none && sc.x != 0 && sc.y != 0 {
+                ox = ox * s0 / sc.x;
+                oy = oy * s0 / sc.y;
+            }
             let mut go = obj.globalOffsets;
-            let mut k = slotShift[slot];
-            d = [pos[0] - k[0] + origin.x - go[0], pos[1] - k[1] + origin.y - go[1], pos[0], pos[1],
-                if cam == none { [0, 0] } else { cam }, if size == none { [obj.width, obj.height] } else { size }];
+            let mut k = if shift == none { slotShift[slot] } else { shift };
+            d = [pos[0] - k[0] + ox - go[0], pos[1] - k[1] + oy - go[1], pos[0], pos[1],
+                if cam == none { [0, 0] } else { cam }, if size == none { [obj.width, obj.height] } else { size }, s0];
             charDeltas.insert(key, d);
         }
         d
@@ -2173,19 +2209,11 @@ class PsychLua: Module {
 
     // Psych 0.7's `triggerEvent(name, v1, v2)`: the built-in events the
     // engine has, and every script's onEvent.
+    // Psych's built-in events (Change Character, Add Camera Zoom, Play Animation,
+    // Hey!, ...) run as the chart's would; every script hears `onEvent` too.
     fn triggerEvent(&mut self, name, v1, v2) {
         let mut n = "" + name;
-        if n == "Play Animation" {
-            self.characterPlayAnim(if v2 == none || v2 == "" { "dad" } else { v2 }, v1, true);
-        } else if n == "Hey!" {
-            let mut who = ("" + v1).to_lower();
-            if who != "gf" && who != "girlfriend" && who != "1" {
-                self.characterPlayAnim("bf", "hey", true);
-            }
-            if who != "bf" && who != "boyfriend" && who != "0" {
-                self.characterPlayAnim("gf", "cheer", true);
-            }
-        }
+        PlayState::instance.psychTriggerEvent(n, if v1 == none { "" } else { "" + v1 }, if v2 == none { "" } else { "" + v2 });
         for s in scripts {
             s.psych_onEvent(n, if v1 == none { "" } else { "" + v1 }, if v2 == none { "" } else { "" + v2 }, Conductor::instance.songPosition);
         }
@@ -2657,41 +2685,52 @@ class PsychLua: Module {
         FlxG.mouse.justReleased == true
     }
 
-    // ---- Save data (`initSaveData`: kept with the mods' options) ----
+    // ---- Save data (`initSaveData`): a save file of this script's mod,
+    // `<data>/mod-saves/<mod>/<folder>/<name>.json` (see `ModSave`). ----
 
-    fn initSaveData(&mut self, name, folder) {}
+    fn luaSave(&mut self, name) {
+        if self.luaSaves == none { self.luaSaves = #{}; }
+        let mut s = Reflect::field(self.luaSaves, "" + name);
+        if s == none {
+            // Psych needs `initSaveData` first; open it with Psych's default folder.
+            self.initSaveData(name, none);
+            s = Reflect::field(self.luaSaves, "" + name);
+        }
+        s
+    }
 
-    fn luaSaveKey(&mut self, name, field) {
-        "psych-save:" + name + ":" + field
+    fn initSaveData(&mut self, name, folder) {
+        if self.luaSaves == none { self.luaSaves = #{}; }
+        let mut f = if folder == none || ("" + folder) == "" { "psychenginemods" } else { "" + folder };
+        Reflect::setField(self.luaSaves, "" + name, #{ owner: ModSave::owner(), folder: f });
+    }
+
+    fn luaSaveData(&mut self, name) {
+        let mut s = self.luaSave(name);
+        ModSave::load(s.owner, s.folder, "" + name)
     }
 
     fn getDataFromSave(&mut self, name, field, default) {
+        let mut v = Reflect::field(self.luaSaveData(name), "" + field);
+        if v != none { return v; }
+        // Saved before saves had their own files: kept with the mods' options.
         let mut opts = Save::instance.modOptions;
-        let mut k = self.luaSaveKey(name, field);
+        let mut k = "psych-save:" + name + ":" + field;
         if opts.exists(k) { opts.get(k) } else { default }
     }
 
     fn setDataFromSave(&mut self, name, field, value) {
-        Save::instance.modOptions.set(self.luaSaveKey(name, field), value);
+        Reflect::setField(self.luaSaveData(name), "" + field, value);
     }
 
     fn flushSaveData(&mut self, name) {
-        Save::instance.flush();
+        let mut s = self.luaSave(name);
+        ModSave::flush(s.owner, s.folder, "" + name, self.luaSaveData(name));
     }
 
     fn eraseSaveData(&mut self, name) {
-        let mut opts = Save::instance.modOptions;
-        let mut pre = "psych-save:" + name + ":";
-        let mut gone = [];
-        for k in opts.keys() {
-            if ("" + k).starts_with(pre) {
-                gone.push(k);
-            }
-        }
-        for k in gone {
-            opts.remove(k);
-        }
-        Save::instance.flush();
+        let mut s = self.luaSave(name);
+        ModSave::erase(s.owner, s.folder, "" + name);
     }
 
     // Psych's mod settings (`data/settings.json`): the converter puts them on

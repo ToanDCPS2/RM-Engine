@@ -70,6 +70,11 @@ pub const PSYCH_FILES: &[(&str, u64, &str)] = &[
     // (`notestyle::psych_hurt_notes`).
     ("assets/shared/images/noteSkins/NOTE_assets.png", 653659, "355f6af64f1b37db93da53417b5e338e09f290fa"),
     ("assets/shared/images/noteSkins/NOTE_assets.xml", 4913, "0b0f27813bba367931139d155aab6c71616c1f49"),
+    // Its other note skins, for Options > NOTE SKIN (with the sheet above).
+    ("assets/shared/images/noteSkins/NOTE_assets-future.png", 571497, "393d0e0ec8e98da5d85fedfbc9ed58c382a0791d"),
+    ("assets/shared/images/noteSkins/NOTE_assets-future.xml", 4929, "f1c236e5b610d24f0e57e25b2ab202a67a671c55"),
+    ("assets/shared/images/noteSkins/NOTE_assets-chip.png", 169067, "7520009fb22c4fbf6712cb2eadc89dad546e9f94"),
+    ("assets/shared/images/noteSkins/NOTE_assets-chip.xml", 4866, "60015e236e460cb0ceeac23ef4f3f84819eb0221"),
 ];
 
 /// Roughly how much is downloaded, for text shown before the file list is in.

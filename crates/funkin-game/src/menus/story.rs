@@ -103,9 +103,13 @@ struct Level {
     props: Vec<(String, PropData)>,
 }
 
+/// A level title drawn as text (a level with no title image).
+const TEXT_TITLE_H: f32 = 64.0;
+
 impl Level {
     fn title_h(&self) -> f32 {
-        self.title.as_ref().map(|t| t.size()[1]).unwrap_or(0.0)
+        // No title image: its name in text, this tall.
+        self.title.as_ref().map(|t| t.size()[1]).unwrap_or(TEXT_TITLE_H)
     }
 }
 
@@ -168,7 +172,9 @@ impl StoryMenu {
         let mut levels = Vec::new();
         for data in datas {
             let Some(inst) = insts.get(&data.id).cloned() else { continue };
+            // No `titleAsset`: the level's name is drawn as text instead.
             let title = match Actor::image(gfx, assets, &data.id, &format!("default:{}", data.title_asset), None, true) {
+                _ if data.title_asset.is_empty() => None,
                 Ok(t) => Some(t),
                 Err(e) => {
                     log::warn!("story title {}: {e}", data.id);
@@ -226,11 +232,13 @@ impl StoryMenu {
             if !scripts.call_in(None, None, audio, &inst, "isVisible", vec![]).truthy() {
                 continue;
             }
-            // "For now, NO erect in story mode": the default difficulties only.
-            let diffs: Vec<String> = list(scripts.call_in(None, None, audio, &inst, "getDifficulties", vec![]))
-                .into_iter()
-                .filter(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str()))
-                .collect();
+            // "For now, NO erect in story mode": the default difficulties only,
+            // unless the level names its own (RM Engine's `difficulties`).
+            let offered = list(scripts.call_in(None, None, audio, &inst, "getDifficulties", vec![]));
+            let diffs: Vec<String> = match &data.difficulties {
+                Some(own) => own.iter().filter(|d| offered.contains(d)).cloned().collect(),
+                None => offered.into_iter().filter(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str())).collect(),
+            };
             let names: HashMap<String, Vec<String>> =
                 diffs.iter().map(|d| (d.clone(), list(scripts.call_in(None, None, audio, &inst, "getSongDisplayNames", vec![Value::str(d)])))).collect();
             let songs = list(scripts.call_in(None, None, audio, &inst, "getSongs", vec![]));
@@ -294,7 +302,16 @@ impl StoryMenu {
         let arrows = [arrow(gfx, "left", VIEW_W - 410.0)?, arrow(gfx, "right", VIEW_W - 35.0)?];
 
         let mut diff_sprites = HashMap::new();
-        for d in DEFAULT_DIFFICULTY_LIST {
+        // The defaults, and any other a level offers (RM Engine's `difficulties`).
+        let mut diff_names: Vec<&str> = DEFAULT_DIFFICULTY_LIST.to_vec();
+        for l in &levels {
+            for d in &l.diffs {
+                if !diff_names.contains(&d.as_str()) {
+                    diff_names.push(d);
+                }
+            }
+        }
+        for d in diff_names {
             // An atlas (`<diff>.xml`) loops its `idle0` frames, with flashing lights on.
             let spec = format!("default:storymenu/difficulties/{d}");
             let animated = funkin_core::vfs::is_file(&assets.level_image(&spec, None, "xml"));
@@ -679,11 +696,25 @@ impl StoryMenu {
 
         // Level titles (under the band; only the part below it shows).
         for (i, l) in self.levels.iter().enumerate() {
-            let Some(t) = &l.title else { continue };
             if l.y > 720.0 || l.y + l.title_h() < BG_Y + BG_H {
                 continue;
             }
-            t.draw_alpha(gfx, &cam, if i == self.selected { 1.0 } else { 0.6 });
+            let alpha = if i == self.selected { 1.0 } else { 0.6 };
+            match (&l.title, vcr) {
+                (Some(t), _) => t.draw_alpha(gfx, &cam, alpha),
+                // No title image: the level's name, as big as a title.
+                (None, Some(f)) => {
+                    let name = l.title_text.to_uppercase();
+                    // Shrunk to fit between the track list and the difficulty.
+                    let full = f.width(gfx, &name, 56.0);
+                    let size = if full > 480.0 { 56.0 * 480.0 / full } else { 56.0 };
+                    let w = f.width(gfx, &name, size);
+                    let flashing = i == self.selected && self.selected_at.is_some_and(|at| ((self.time - at) / 0.05) as i64 % 2 == 1);
+                    let c = if flashing { FLASH_COLOR } else { WHITE };
+                    f.draw(gfx, &name, (VIEW_W - w) / 2.0, l.y + 4.0, size, [c[0], c[1], c[2], alpha]);
+                }
+                (None, None) => {}
+            }
         }
 
         // The black strip above the band, then the band itself.

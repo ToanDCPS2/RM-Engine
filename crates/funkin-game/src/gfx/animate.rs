@@ -598,6 +598,18 @@ impl AnimateAtlas {
         }
     }
 
+    /// Show again the art of symbol `name` (after [`Self::hide_symbols`]).
+    pub fn show_symbol(&mut self, name: &str) {
+        if let Some(i) = self.symbol_idx.get(name) {
+            self.hidden.remove(i);
+        }
+    }
+
+    /// The length in frames of symbol `name`.
+    pub fn symbol_len(&self, name: &str) -> Option<u32> {
+        self.symbol_idx.get(name).and_then(|&i| self.symbols.get(i)).map(|t| t.len)
+    }
+
     /// Hide the art of the symbols named `name` (or containing it, unless `exact`).
     pub fn hide_symbols(&mut self, name: &str, exact: bool) {
         let ids: Vec<usize> = self.symbol_idx.iter().filter(|(n, _)| if exact { n.as_str() == name } else { n.contains(name) }).map(|(_, &i)| i).collect();
