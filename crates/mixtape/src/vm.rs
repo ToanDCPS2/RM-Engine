@@ -52,6 +52,10 @@ pub enum Op {
     Method(u32, u8),
     GetField(u32),
     SetField(u32),
+    /// `a.b = v` where `a` isn't `mut`: allowed only on engine objects
+    /// (`Host`/`Foreign`), whose fields are the engine's; the second const is
+    /// `a`'s name for the error.
+    SetFieldEngine(u32, u32),
     /// `Type::function`.
     GetStatic(u32),
     GetIndex,
@@ -321,9 +325,10 @@ impl Vm {
         let mut data = ModuleData { name: name.to_owned(), src: src.clone(), ..ModuleData::default() };
         // `//! haxe-conditions` near the top: conditions work as in Haxe.
         data.loose = src.lines().take(8).any(|l| l.trim() == "//! haxe-conditions");
-        // `//! lua-conditions`: as in Lua, where 0 and "" are true too.
-        data.lua = src.lines().take(8).any(|l| l.trim() == "//! lua-conditions");
-        data.loose |= data.lua;
+        // `//! loose-conditions`: as in Lua, where 0 and "" are true too. What's
+        // done to a missing object (`none`) is skipped, as Psych Engine does.
+        data.strict_none = src.lines().take(8).any(|l| l.trim() == "//! loose-conditions");
+        data.loose |= data.strict_none;
         let init = Compiler::new(&mut data, id, Prelude { names: &self.prelude_names }).compile_module(&module).map_err(|e| e.in_file(name, &src))?;
         data.init = Some(init);
         self.modules.push(data);
@@ -353,6 +358,22 @@ impl Vm {
             Value::Func(c) => Some(c.proto.arity),
             _ => None,
         }
+    }
+
+    /// A script's `on`/`after` blocks, in the order they're written:
+    /// (phase, event, function).
+    pub fn handlers(&self, script: ScriptId) -> Vec<(String, String, Value)> {
+        let Some(m) = self.modules.get(script.0) else { return Vec::new() };
+        let mut out: Vec<(usize, String, String, Value)> = m
+            .names
+            .iter()
+            .filter_map(|(name, &i)| {
+                let (phase, event, n) = crate::parser::parse_handler_name(name)?;
+                Some((n, phase.to_owned(), event.to_owned(), m.values[i as usize].clone()))
+            })
+            .collect();
+        out.sort_by_key(|h| h.0);
+        out.into_iter().map(|(_, p, e, f)| (p, e, f)).collect()
     }
 
     /// Does the script have a top-level function with this name?
@@ -517,7 +538,7 @@ impl Vm {
             let base = self.frames[fi].base;
             let module = proto.module;
             let loose = self.modules[module].loose;
-            let lua = self.modules[module].lua;
+            let strict_none = self.modules[module].strict_none;
             loop {
                 let ip = self.frames[fi].ip;
                 self.frames[fi].ip = ip + 1;
@@ -622,7 +643,7 @@ impl Vm {
                         let v = self.pop();
                         match v {
                             Value::Bool(b) => self.stack.push(Value::Bool(!b)),
-                            other if loose => self.stack.push(Value::Bool(!truth(lua, &other))),
+                            other if loose => self.stack.push(Value::Bool(!truth(strict_none, &other))),
                             other => return Err(Error::msg(format!("`!` needs true or false, but this is a {}", other.type_name())).help("compare it first, like `!(x == 0)` or `x != 0`")),
                         }
                     }
@@ -634,22 +655,22 @@ impl Vm {
                     }
                     Op::JumpIfFalse(t) => {
                         let v = self.pop();
-                        if !test(loose, lua, &v)? {
+                        if !test(loose, strict_none, &v)? {
                             self.frames[fi].ip = t as usize;
                         }
                     }
                     Op::JumpIfFalseKeep(t) => {
-                        if !test(loose, lua, &self.stack[self.stack.len() - 1])? {
+                        if !test(loose, strict_none, &self.stack[self.stack.len() - 1])? {
                             self.frames[fi].ip = t as usize;
                         }
                     }
                     Op::JumpIfTrueKeep(t) => {
-                        if test(loose, lua, &self.stack[self.stack.len() - 1])? {
+                        if test(loose, strict_none, &self.stack[self.stack.len() - 1])? {
                             self.frames[fi].ip = t as usize;
                         }
                     }
                     Op::CheckBool => {
-                        test(loose, lua, &self.stack[self.stack.len() - 1])?;
+                        test(loose, strict_none, &self.stack[self.stack.len() - 1])?;
                     }
                     Op::Call(n) => {
                         if self.call_at(host, n as usize)? {
@@ -659,6 +680,12 @@ impl Vm {
                     Op::Method(k, n) => {
                         let name = proto.consts[k as usize].clone();
                         let name = name.as_str().unwrap_or("");
+                        let at = self.stack.len() - 1 - n as usize;
+                        if strict_none && matches!(self.stack[at], Value::None) {
+                            self.stack.truncate(at);
+                            self.stack.push(Value::None);
+                            continue;
+                        }
                         if self.method(host, name, n as usize)? {
                             continue 'frames;
                         }
@@ -666,13 +693,29 @@ impl Vm {
                     Op::GetField(k) => {
                         let obj = self.pop();
                         let name = proto.consts[k as usize].as_str().unwrap_or("");
-                        let v = self.get_field(host, &obj, name)?;
+                        let v = if strict_none && matches!(obj, Value::None) { Value::None } else { self.get_field(host, &obj, name)? };
                         self.stack.push(v);
                     }
                     Op::SetField(k) => {
                         let v = self.pop();
                         let obj = self.pop();
                         let name = proto.consts[k as usize].as_str().unwrap_or("");
+                        if !(strict_none && matches!(obj, Value::None)) {
+                            self.set_field(host, &obj, name, v)?;
+                        }
+                    }
+                    Op::SetFieldEngine(k, root) => {
+                        let v = self.pop();
+                        let obj = self.pop();
+                        let name = proto.consts[k as usize].as_str().unwrap_or("");
+                        if strict_none && matches!(obj, Value::None) {
+                            continue;
+                        }
+                        if !matches!(obj, Value::Host(_) | Value::Foreign(_)) {
+                            let root = proto.consts[root as usize].as_str().unwrap_or("");
+                            return Err(Error::msg(format!("`{root}` can't be changed: it wasn't declared with `mut`"))
+                                .help(format!("declare it as `let mut {root} = ...` to change what's inside it (engine objects like sprites don't need `mut`)")));
+                        }
                         self.set_field(host, &obj, name, v)?;
                     }
                     Op::GetStatic(k) => {
@@ -978,6 +1021,11 @@ impl Vm {
         }
     }
 
+    /// The script whose code is running, while the engine answers its call.
+    pub fn running(&self) -> Option<ScriptId> {
+        self.frames.last().map(|f| ScriptId(f.closure.proto.module))
+    }
+
     /// The source of a loaded script.
     pub fn source(&self, script: ScriptId) -> Option<&str> {
         self.modules.get(script.0).map(|m| &*m.src)
@@ -986,9 +1034,9 @@ impl Vm {
 
 /// A condition's value. In a script marked `//! haxe-conditions` (translated
 /// from Haxe), anything goes: `none` and `false` (and 0) are false.
-fn test(loose: bool, lua: bool, v: &Value) -> Result<bool, Error> {
+fn test(loose: bool, strict_none: bool, v: &Value) -> Result<bool, Error> {
     if loose {
-        Ok(truth(lua, v))
+        Ok(truth(strict_none, v))
     } else {
         want_bool(v)
     }
@@ -996,8 +1044,8 @@ fn test(loose: bool, lua: bool, v: &Value) -> Result<bool, Error> {
 
 /// A loose condition's value: Haxe's, or with `lua` Lua's (only `none` and
 /// `false` are false).
-fn truth(lua: bool, v: &Value) -> bool {
-    if lua {
+fn truth(strict_none: bool, v: &Value) -> bool {
+    if strict_none {
         return match v {
             Value::None => false,
             Value::Bool(b) => *b,

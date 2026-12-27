@@ -1,11 +1,10 @@
 //! The `install.json` marker that lets later launches skip setup.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::import::ImportMode;
 use crate::paths;
 
 pub const MARKER_SCHEMA: u32 = 1;
@@ -13,7 +12,7 @@ pub const MARKER_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallMarker {
     pub schema: u32,
-    pub mode: ImportMode,
+    /// The installed game it was made from; empty when it was downloaded.
     pub source_install_dir: PathBuf,
     /// The directory gameplay reads from.
     pub asset_root: PathBuf,
@@ -54,81 +53,44 @@ pub fn clear_marker() -> io::Result<()> {
     }
 }
 
-fn looks_usable(root: &Path) -> bool {
-    use funkin_core::vfs;
-    vfs::is_dir(&root.join("data").join("songs")) && vfs::is_dir(&root.join("songs"))
+/// The base game's folder next to the executable: `game/`.
+pub fn game_dir() -> PathBuf {
+    paths::exe_dir().join(crate::convert::GAME_DIR)
 }
 
-/// Mount `assets.pak` next to the executable if it is there and readable.
-fn mount_pack() -> Option<PathBuf> {
-    let pack = paths::pack_path();
-    if !pack.is_file() {
-        return None;
-    }
-    match funkin_core::vfs::mount(&pack) {
-        Ok(()) if looks_usable(&pack) => Some(pack),
-        Ok(()) => {
-            funkin_core::vfs::unmount();
-            log::warn!("{} holds no song data", pack.display());
-            None
-        }
-        Err(e) => {
-            log::warn!("{}: {e}", pack.display());
-            None
-        }
-    }
+fn ready(game: PathBuf, from: Option<InstallMarker>) -> AssetStatus {
+    let m = from.unwrap_or(InstallMarker {
+        schema: MARKER_SCHEMA,
+        source_install_dir: PathBuf::new(),
+        asset_root: PathBuf::new(),
+        imported_at_unix: 0,
+        file_count: 0,
+        total_bytes: 0,
+        song_count: 0,
+        version_hint: None,
+    });
+    AssetStatus::Ready(InstallMarker { asset_root: game, ..m })
 }
 
-/// Run on every boot: decide whether gameplay may start. An `assets.pak` next
-/// to the executable wins (and is mounted); otherwise the marker is used.
+/// Run on every boot: decide whether gameplay may start. The game plays from
+/// `game/` next to the executable. When that is missing but the installed game
+/// it was once made from is still there, it's made again from that.
 pub fn resolve_asset_root() -> AssetStatus {
-    if let Some(pack) = mount_pack() {
-        let marker = load_marker().filter(|m| m.mode == ImportMode::Pack);
-        return AssetStatus::Ready(match marker {
-            Some(m) => InstallMarker { asset_root: pack, ..m },
-            None => InstallMarker {
-                schema: MARKER_SCHEMA,
-                mode: ImportMode::Pack,
-                source_install_dir: PathBuf::new(),
-                asset_root: pack,
-                imported_at_unix: 0,
-                file_count: 0,
-                total_bytes: 0,
-                song_count: 0,
-                version_hint: None,
-            },
-        });
+    let game = game_dir();
+    let marker = load_marker();
+    if crate::convert::is_game_dir(&game) {
+        crate::game_scripts::bring_up_to_date(&game, marker.as_ref());
+        return ready(game, marker);
     }
-    let Some(marker) = load_marker() else {
-        return AssetStatus::SetupRequired(
-            "No game assets have been set up yet. RM Engine does not include any of the game's art, \
-             music or sounds: download them, or point it at your own copy of Friday Night Funkin'."
-                .into(),
-        );
-    };
-    // Loose copies from before the pack existed (or a pack that has since been
-    // deleted) are not used: the game only runs from assets.pak or a reference.
-    if matches!(marker.mode, ImportMode::Copy | ImportMode::Pack) {
-        return AssetStatus::SetupRequired(format!(
-            "{} was not found next to RM Engine. Set up again to rebuild it.",
-            paths::PACK_FILE_NAME
-        ));
+    if let Some(m) = marker.filter(|m| !m.source_install_dir.as_os_str().is_empty()) {
+        match crate::import::import_installation(&m.source_install_dir, |_| {}) {
+            Ok(m) => return AssetStatus::Ready(m),
+            Err(e) => log::info!("base game: {e}"),
+        }
     }
-    if marker.schema != MARKER_SCHEMA {
-        return AssetStatus::SetupRequired(
-            "The asset import is from an incompatible version of this port. Please import again."
-                .into(),
-        );
-    }
-    if !looks_usable(&marker.asset_root) {
-        let why = match marker.mode {
-            ImportMode::Reference => format!(
-                "The game installation at '{}' can no longer be found. Was it moved or uninstalled?",
-                marker.source_install_dir.display()
-            ),
-            ImportMode::Copy | ImportMode::Pack => format!("The imported assets at '{}' are missing or damaged.", marker.asset_root.display()),
-        };
-        return AssetStatus::SetupRequired(why);
-    }
-    AssetStatus::Ready(marker)
+    AssetStatus::SetupRequired(
+        "No game assets have been set up yet. RM Engine does not include any of the game's art, \
+         music or sounds: download them, or point it at your own copy of Friday Night Funkin'."
+            .into(),
+    )
 }

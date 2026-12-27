@@ -537,6 +537,10 @@ fn array_method(i: &mut Interp, h: &mut dyn Host, v: &Value, name: &str, args: V
     let a0 = arg(&args, 0);
     let call = |i: &mut Interp, h: &mut dyn Host, f: &Value, x: Vec<Value>| i.call(h, f, x);
     Ok(match name {
+        // Mixtape list names, for engine lists handed to Mixtape API scripts.
+        "len" => Value::Int(a.borrow().len() as i64),
+        "is_empty" => Value::Bool(a.borrow().is_empty()),
+        "get" => usize::try_from(a0.i()).ok().and_then(|n| a.borrow().get(n).cloned()).unwrap_or(Value::Null),
         "push" => {
             a.borrow_mut().push(a0);
             Value::Int(a.borrow().len() as i64)
@@ -562,7 +566,16 @@ fn array_method(i: &mut Interp, h: &mut dyn Host, v: &Value, name: &str, args: V
             b.insert(at as usize, arg(&args, 1));
             Value::Null
         }
-        "remove" => {
+        // By position, as Mixtape's lists; Haxe's `remove` is by value.
+        "remove" if matches!(a0, Value::Int(_)) => {
+            let mut b = a.borrow_mut();
+            let len = b.len();
+            match usize::try_from(a0.i()) {
+                Ok(n) if n < len => b.remove(n),
+                _ => return Err(format!("there's no item {} (the list has {len})", a0.i())),
+            }
+        }
+        "remove" | "remove_value" => {
             let mut b = a.borrow_mut();
             match b.iter().position(|x| x.equals(&a0)) {
                 Some(p) => {
@@ -630,6 +643,38 @@ fn array_method(i: &mut Interp, h: &mut dyn Host, v: &Value, name: &str, args: V
                     j -= 1;
                 }
             }
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            *a.borrow_mut() = items;
+            Value::Null
+        }
+        "first" => a.borrow().first().cloned().unwrap_or(Value::Null),
+        "last" => a.borrow().last().cloned().unwrap_or(Value::Null),
+        "index_of" => a.borrow().iter().position(|x| x.equals(&a0)).map_or(Value::Null, |p| Value::Int(p as i64)),
+        "clear" => {
+            a.borrow_mut().clear();
+            Value::Null
+        }
+        "clone" => Value::array(a.borrow().clone()),
+        // By a number (`|a, b| a.time - b.time`) or "a comes first".
+        "sort_by" => {
+            let mut items = a.borrow().clone();
+            let mut failure = None;
+            items.sort_by(|x, y| {
+                use std::cmp::Ordering::{Equal, Greater, Less};
+                if failure.is_some() {
+                    return Equal;
+                }
+                match call(i, h, &a0, vec![x.clone(), y.clone()]) {
+                    Ok(Value::Bool(first)) => if first { Less } else { Greater },
+                    Ok(r) => r.f().partial_cmp(&0.0).unwrap_or(Equal),
+                    Err(e) => {
+                        failure = Some(e);
+                        Equal
+                    }
+                }
+            });
             if let Some(e) = failure {
                 return Err(e);
             }

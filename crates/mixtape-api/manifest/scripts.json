@@ -1,0 +1,13 @@
+{
+  "namespace": "scripts",
+  "doc": "The song's other scripts.",
+  "items": [
+    {"name": "call", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "args", "type": "...", "optional": true}], "status": "native", "doc": "Call the function with this name in every script that has it.", "from": {"psych": ["callOnLuas(name, args)"], "codename": ["scripts.call(name, args)"]}},
+    {"name": "load", "kind": "fn", "args": [{"name": "name", "type": "string"}], "type": "bool", "status": "native", "doc": "Start a script while the song plays: one in shared/scripts/added/, or any by its path in the mod.", "example": "scripts.load(\"states/game_over\");", "from": {"psych": ["addLuaScript(path)"]}},
+    {"name": "stop", "kind": "fn", "args": [{"name": "path", "type": "string"}], "type": "bool", "status": "native", "doc": "Stop a running script: none of its blocks run any more. False if it wasn't running.", "from": {"psych": ["removeLuaScript(path)"]}},
+    {"name": "running", "kind": "fn", "args": [{"name": "path", "type": "string"}], "type": "bool", "status": "native", "doc": "Whether a script is running, by its path in the mod (or in shared/scripts/).", "from": {"psych": ["isRunning(path)"]}},
+    {"name": "call_with", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "args", "type": "list"}], "status": "native", "doc": "scripts.call with the arguments in a list.", "from": {"psych": ["callOnLuas(name, args)"]}},
+    {"name": "call_others", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "args", "type": "list", "optional": true}], "status": "native", "doc": "scripts.call_with, but not in the script that calls it.", "from": {"psych": ["callOnLuas(name, args)"]}},
+    {"name": "call_in", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "name", "type": "string"}, {"name": "args", "type": "list", "optional": true}], "status": "native", "doc": "Call a function in one running script, by its path in the mod (or in shared/scripts/). Nothing happens if it isn't running.", "from": {"psych": ["callScript(path, name, args)"]}}
+  ]
+}

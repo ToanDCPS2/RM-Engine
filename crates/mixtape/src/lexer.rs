@@ -482,6 +482,9 @@ impl<'a> Lexer<'a> {
                         match self.peek(0) {
                             b'{' => depth += 1,
                             b'}' => depth -= 1,
+                            b'\\' if self.peek(1) == b'"' => {
+                                return Err(Error::new(Span::new(self.pos, self.pos + 2), "no `\\` needed before quotes inside `{...}`").help("write them plainly: \"hits {shared.get(\"hits\", 0)}\""));
+                            }
                             b'"' => {
                                 // A nested string: skip it whole.
                                 self.pos += 1;

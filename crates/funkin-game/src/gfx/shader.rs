@@ -33,6 +33,10 @@ impl ShaderParams {
 
 pub(super) struct Program {
     pub pipelines: Vec<wgpu::RenderPipeline>,
+    /// The same pipelines for a multisampled target (MSAA), and their sample count.
+    pub ms: Option<(u32, Vec<wgpu::RenderPipeline>)>,
+    module: wgpu::ShaderModule,
+    pl: wgpu::PipelineLayout,
     pub group: wgpu::BindGroupLayout,
     pub layout: glsl::Layout,
     pub samplers: Vec<String>,
@@ -101,6 +105,32 @@ pub(super) fn compile(
         bind_group_layouts: &[Some(group0), Some(&group)],
         immediate_size: 0,
     });
+    let pipelines = make_pipelines(device, &pl, vertex, &module, format, 1);
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(e.to_string());
+    }
+    Ok(Program { pipelines, ms: None, module, pl, group, layout, samplers: t.samplers })
+}
+
+impl Program {
+    /// Make the multisampled pipelines for `samples`, if they aren't already.
+    pub fn ensure_ms(&mut self, device: &wgpu::Device, vertex: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) {
+        if !matches!(&self.ms, Some((n, _)) if *n == samples) {
+            self.ms = Some((samples, make_pipelines(device, &self.pl, vertex, &self.module, format, samples)));
+        }
+    }
+
+    /// The pipelines for a target with `samples` samples.
+    pub fn for_samples(&self, samples: u32) -> &[wgpu::RenderPipeline] {
+        match &self.ms {
+            Some((n, p)) if samples > 1 && *n == samples => p,
+            _ => &self.pipelines,
+        }
+    }
+}
+
+/// One pipeline per blend mode.
+fn make_pipelines(device: &wgpu::Device, pl: &wgpu::PipelineLayout, vertex: &wgpu::ShaderModule, module: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) -> Vec<wgpu::RenderPipeline> {
     let comp = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
     use wgpu::BlendFactor as F;
     // Output is premultiplied (as OpenFL's is).
@@ -114,12 +144,12 @@ pub(super) fn compile(
             alpha: comp(F::Zero, F::One),
         },
     ];
-    let pipelines = blends
+    blends
         .iter()
         .map(|b| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("script shader"),
-                layout: Some(&pl),
+                layout: Some(pl),
                 vertex: wgpu::VertexState {
                     module: vertex,
                     entry_point: Some("vs"),
@@ -132,9 +162,9 @@ pub(super) fn compile(
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(super::stencil_state(wgpu::StencilOperation::Keep)),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: Some(*b), write_mask: wgpu::ColorWrites::ALL })],
@@ -143,11 +173,7 @@ pub(super) fn compile(
                 cache: None,
             })
         })
-        .collect();
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(e.to_string());
-    }
-    Ok(Program { pipelines, group, layout, samplers: t.samplers })
+        .collect()
 }
 
 /// Frame bounds that follow what is drawn (`DropShadowShader.attachedSprite`,
@@ -169,7 +195,7 @@ pub(super) struct FrameDraw {
     pub screen: [f32; 2],
     pub camera: [f32; 4],
     pub frame: [f32; 4],
-    /// One per sampler after `bitmap` (`None` = the sprite's own texture).
+    /// One per sampler after `bitmap` (`None`: never given, reads black).
     pub textures: Vec<Option<TexId>>,
     pub auto: AutoFrame,
     /// The frame (uv bounds, angle) this use was made for.

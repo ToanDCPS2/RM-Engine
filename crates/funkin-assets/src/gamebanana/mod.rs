@@ -17,6 +17,7 @@ pub mod archive;
 pub mod classify;
 pub mod fetch;
 pub mod html;
+pub mod offsite;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -83,11 +84,14 @@ pub enum GbError {
     /// a challenge page).
     Busy(String),
     Bad(String),
+    /// Another file host (MediaFire, Google Drive) said no, in words.
+    Host(String),
 }
 
 impl std::fmt::Display for GbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            GbError::Host(e) => write!(f, "{e}"),
             GbError::Offline(e) => write!(f, "Can't reach GameBanana ({e})"),
             GbError::Busy(e) => write!(f, "GameBanana is busy, try again in a minute ({e})"),
             GbError::Bad(e) => write!(f, "GameBanana sent something unexpected ({e})"),
@@ -330,6 +334,11 @@ pub struct GbFile {
     pub has_contents: bool,
     /// An old version.
     pub archived: bool,
+    /// It's on MediaFire or Google Drive, not GameBanana (which hasn't
+    /// scanned it).
+    pub offsite: Option<offsite::Link>,
+    /// Why an off-site file can't be downloaded; empty when it can.
+    pub problem: String,
 }
 
 impl GbFile {
@@ -349,6 +358,8 @@ impl GbFile {
             analysis_text: s(v, "_sAnalysisResultVerbose"),
             has_contents: b(v, "_bHasContents"),
             archived: b(v, "_bIsArchived"),
+            offsite: None,
+            problem: String::new(),
         }
     }
 
@@ -387,7 +398,8 @@ pub struct ModProfile {
     /// (group, [(name, role)])
     pub credits: Vec<(String, Vec<(String, String)>)>,
     pub files: Vec<GbFile>,
-    /// Off-site mirrors: (url, description). Shown, never downloaded.
+    /// Off-site mirrors: (url, description). The MediaFire and Google Drive
+    /// ones are also in `files`, as is any such link in the description.
     pub mirrors: Vec<(String, String)>,
     /// (name, url)
     pub requirements: Vec<(String, String)>,
@@ -429,7 +441,9 @@ pub fn profile(id: u64) -> Result<ModProfile, GbError> {
         .iter()
         .map(|g| (s(g, "_sGroupName"), arr(g, "_aAuthors").iter().map(|a| (s(a, "_sName"), s(a, "_sRole"))).filter(|(n, _)| !n.is_empty()).collect()))
         .collect();
-    let mirrors = arr(&v, "_aAlternateFileSources").iter().map(|m| (s(m, "url"), s(m, "description"))).filter(|(u, _)| !u.is_empty()).collect();
+    let mirrors: Vec<(String, String)> = arr(&v, "_aAlternateFileSources").iter().map(|m| (s(m, "url"), s(m, "description"))).filter(|(u, _)| !u.is_empty()).collect();
+    let in_text = classify::find_links(&s(&v, "_sText").replace("&amp;", "&"));
+    files.extend(offsite::rows(mirrors.iter().cloned().chain(in_text.into_iter().map(|u| (u, String::new())))));
     let requirements = arr(&v, "_aRequirements")
         .iter()
         .filter_map(|r| r.as_array().map(|a| (a.first().and_then(Value::as_str).unwrap_or("").to_owned(), a.get(1).and_then(Value::as_str).unwrap_or("").to_owned())))

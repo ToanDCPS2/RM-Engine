@@ -34,6 +34,8 @@ pub struct PlayConfig {
     /// ([`drum_group`]), a chord of one pair is one big note, and a press
     /// with nothing to hit isn't a miss.
     pub drum: bool,
+    /// The song's own rules (an RM `song.json`); none: V-Slice's.
+    pub rules: Option<scoring::SongRules>,
 }
 
 impl Default for PlayConfig {
@@ -46,6 +48,7 @@ impl Default for PlayConfig {
             scroll_speed: 1.0,
             view_height: 720.0,
             drum: false,
+            rules: None,
         }
     }
 }
@@ -184,6 +187,7 @@ impl PlaySession {
         let mut events = events.to_vec();
         events.sort_by(|a, b| a.time.total_cmp(&b.time));
 
+        let health = config.rules.as_ref().map_or(HEALTH_STARTING, |r| r.start);
         Self {
             config,
             conductor,
@@ -191,7 +195,7 @@ impl PlaySession {
             opponent: Strumline::new(false, opponent),
             events,
             next_event: 0,
-            health: HEALTH_STARTING,
+            health,
             song_score: 0.0,
             tallies: Tallies {
                 total_notes,
@@ -322,7 +326,7 @@ impl PlaySession {
             for i in self.player.active_range(pos) {
                 let n = &mut self.player.notes[i];
                 if pos <= n.strum_time() + HIT_WINDOW_MS {
-                    n.process_window(pos, true);
+                    n.process_window(pos, true, pos);
                 }
             }
         }
@@ -350,7 +354,8 @@ impl PlaySession {
         if self.inputs.is_empty() {
             return;
         }
-        let notes_in_range = self.player.notes_may_hit(pos);
+        let mut notes_in_range = self.player.notes_may_hit(pos);
+        notes_in_range.retain(|&i| !self.player.notes[i].flags.blocked);
         let drum = self.config.drum;
         let key = |lane: usize| if drum { drum_group(lane) } else { lane };
         let mut by_dir: [Vec<usize>; MAX_KEY_COUNT] = Default::default();
@@ -378,12 +383,12 @@ impl PlaySession {
             }
             if candidates.is_empty() {
                 // A drum doesn't punish a stray hit.
-                let penalize = !drum && (!self.config.ghost_tapping || !self.player.may_ghost_tap(pos));
+                let penalize = !drum && self.punishes_stray(pos);
                 out.push(PlayEvent::GhostMiss {
                     direction: dir,
                     has_possible_notes: !notes_in_range.is_empty(),
                     penalized: penalize,
-                    health_change: HEALTH_GHOST_MISS_PENALTY,
+                    health_change: self.config.rules.as_ref().map_or(HEALTH_GHOST_MISS_PENALTY, |r| -r.press_miss),
                     score_change: SCORE_GHOST_MISS_PENALTY,
                 });
                 continue;
@@ -426,15 +431,21 @@ impl PlaySession {
         self.good_note_hit(idx, input_time, pos, out);
     }
 
+    /// Whether a press that hits nothing is a miss. Never in a song without
+    /// notes for the player (a mod's menu made as a song).
+    fn punishes_stray(&self, pos: f64) -> bool {
+        !self.player.notes.is_empty() && (!self.config.ghost_tapping || !self.player.may_ghost_tap(pos))
+    }
+
     /// `PlayState.ghostNoteMiss(direction, hasPossibleNotes)` from a script.
     pub fn script_ghost_miss(&mut self, dir: NoteDirection, has_possible_notes: bool, out: &mut Vec<PlayEvent>) {
         let pos = self.conductor.song_position;
-        let penalize = !self.config.ghost_tapping || !self.player.may_ghost_tap(pos);
+        let penalize = self.punishes_stray(pos);
         out.push(PlayEvent::GhostMiss {
             direction: dir,
             has_possible_notes,
             penalized: penalize,
-            health_change: HEALTH_GHOST_MISS_PENALTY,
+            health_change: self.config.rules.as_ref().map_or(HEALTH_GHOST_MISS_PENALTY, |r| -r.press_miss),
             score_change: SCORE_GHOST_MISS_PENALTY,
         });
     }
@@ -460,7 +471,7 @@ impl PlaySession {
     fn good_note_hit(&mut self, idx: usize, input_time: f64, pos: f64, out: &mut Vec<PlayEvent>) {
         if self.player.notes[idx].flags.hit_causes_miss {
             // Psych's `hitCausesMiss`: hitting it is a miss.
-            let health_change = self.player.notes[idx].flags.miss_health.map_or(HEALTH_MISS_PENALTY, |h| -h);
+            let health_change = self.player.notes[idx].flags.miss_health.map_or(self.config.rules.as_ref().map_or(HEALTH_MISS_PENALTY, |r| -r.miss), |h| -h);
             self.player.hit_note(idx, pos);
             let n = &mut self.player.notes[idx];
             if let Some(h) = &mut n.hold {
@@ -474,8 +485,9 @@ impl PlaySession {
         let note_time = self.player.notes[idx].strum_time();
         // `Std.int(songPosition - noteTime - inputLatencyMs)`: truncates toward zero.
         let diff = (input_time - note_time) as i32;
-        let score = scoring::score_note(diff as f64, self.config.scoring);
-        let judgement = scoring::judge_note(diff as f64, self.config.scoring);
+        let rules = self.config.rules.as_ref();
+        let judgement = rules.and_then(|r| r.judge(diff as f64)).unwrap_or_else(|| scoring::judge_note(diff as f64, self.config.scoring));
+        let score = rules.and_then(|r| r.score(judgement)).unwrap_or_else(|| scoring::score_note(diff as f64, self.config.scoring));
 
         self.player.hit_note(idx, pos);
         self.player.notes[idx].kept = judgement.is_combo_break();
@@ -490,7 +502,7 @@ impl PlaySession {
             timing_ms: diff,
             score,
             combo_count,
-            health_change: judgement.health_change(),
+            health_change: rules.map_or_else(|| judgement.health_change(), |r| r.health_change(judgement)),
             combo_break: judgement.is_combo_break(),
             scoreable,
         });
@@ -555,9 +567,10 @@ impl PlaySession {
 
     /// Port of `processNotes`.
     fn process_notes(&mut self, pos: f64, elapsed: f64, out: &mut Vec<PlayEvent>) {
+        let since = pos - elapsed * MS_PER_SEC;
         // Opponent: always auto-hit at the strum time.
         for i in self.opponent.active_range(pos) {
-            let r = self.opponent.notes[i].process_window(pos, false);
+            let r = self.opponent.notes[i].process_window(pos, false, since);
             if r.botplay_hit {
                 self.opponent.hit_note(i, pos);
                 let direction = self.opponent.notes[i].direction;
@@ -588,8 +601,8 @@ impl PlaySession {
         // Player notes.
         let botplay = self.config.botplay;
         for i in self.player.active_range(pos) {
-            let ignore = self.player.notes[i].flags.ignore;
-            let r = self.player.notes[i].process_window(pos, !botplay || ignore);
+            let (ignore, blocked) = (self.player.notes[i].flags.ignore, self.player.notes[i].flags.blocked);
+            let r = self.player.notes[i].process_window(pos, !botplay || ignore || blocked, since);
             if r.botplay_hit {
                 self.player.hit_note(i, pos);
                 let direction = self.player.notes[i].direction;
@@ -624,7 +637,7 @@ impl PlaySession {
                     index: i,
                     direction,
                     combo_count: self.tallies.combo,
-                    health_change: n.flags.miss_health.map_or(HEALTH_MISS_PENALTY, |h| -h),
+                    health_change: n.flags.miss_health.map_or(self.config.rules.as_ref().map_or(HEALTH_MISS_PENALTY, |r| -r.miss), |h| -h),
                 });
             }
         }
@@ -647,7 +660,7 @@ impl PlaySession {
             }
             // (Drum Mode scores its rolls by the hit instead.)
             if h.hit_note && !h.missed_note && h.sustain_length > 0.0 && !botplay && scoreable && !self.config.drum {
-                self.health += HEALTH_HOLD_BONUS_PER_SECOND * elapsed;
+                self.health += self.config.rules.as_ref().map_or(HEALTH_HOLD_BONUS_PER_SECOND, |r| r.hold_per_second) * elapsed;
                 self.song_score += SCORE_HOLD_BONUS_PER_SECOND * elapsed;
             }
             if h.missed_note && !h.handled_miss {
@@ -790,6 +803,17 @@ mod tests {
     }
 
     #[test]
+    fn botplay_hits_notes_a_slow_frame_jumped() {
+        let mut s = session(&[note(500.0, 0, 0.0), note(520.0, 4, 0.0), note(530.0, 2, 0.0)]);
+        s.config.botplay = true;
+        let mut ev = Vec::new();
+        s.update(490.0, &mut ev);
+        s.update(900.0, &mut ev);
+        assert_eq!(ev.iter().filter(|e| matches!(e, PlayEvent::NoteHit { .. })).count(), 3);
+        assert!(!ev.iter().any(|e| matches!(e, PlayEvent::NoteMiss { .. })));
+    }
+
+    #[test]
     fn perfect_hit() {
         let mut s = session(&[note(1000.0, 0, 0.0), note(1000.0, 4, 0.0)]);
         run(&mut s, 999.0);
@@ -834,6 +858,14 @@ mod tests {
         assert_eq!(s.score(), -110);
         let expected = HEALTH_STARTING + HEALTH_GHOST_MISS_PENALTY + HEALTH_MISS_PENALTY;
         assert!((s.health - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stray_presses_are_free_without_notes() {
+        let mut s = session(&[]);
+        let mut ev = Vec::new();
+        s.script_ghost_miss(NoteDirection::Left, false, &mut ev);
+        assert!(matches!(ev[0], PlayEvent::GhostMiss { penalized: false, .. }));
     }
 
     #[test]

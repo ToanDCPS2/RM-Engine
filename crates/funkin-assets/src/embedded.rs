@@ -1,8 +1,8 @@
 //! Embedded audio: the official build keeps a few songs (Spaghetti's) inside
 //! `Funkin.exe` instead of under `assets/`. The install's `manifest/*.json`
 //! still lists them with their sizes; this finds the Ogg stream of that size in
-//! the user's own executable and writes it out under the port's data folder,
-//! which [`funkin_core::vfs::set_overlay`] then serves under the asset root.
+//! the user's own executable and writes it out to a folder the converter reads
+//! along with `assets/`.
 //!
 //! The credits are hardcoded the same way; [`crate::credits`] recovers them as
 //! `data/credits.json` in the same folder.
@@ -117,35 +117,16 @@ pub fn embedded_audio(install_dir: &Path, exe: &[u8]) -> Vec<(String, Vec<u8>)> 
     out
 }
 
-/// Where extracted embedded files live.
-pub fn embedded_dir() -> PathBuf {
-    crate::paths::data_dir().join("embedded")
-}
-
-/// Extract the install's embedded audio into [`embedded_dir`] (once) and serve
-/// it under `asset_root`.
-pub fn prepare(install_dir: &Path, asset_root: &Path) {
-    let dir = embedded_dir();
-    let done = dir.join(".extracted");
-    if !done.is_file() {
-        if let Err(e) = extract(install_dir, &dir) {
-            log::warn!("embedded audio: {e}");
-        } else {
-            let _ = fs::write(&done, b"");
-        }
+/// Extract what the install's executable embeds (audio, credits) into `dir`.
+pub fn extract_all(install_dir: &Path, dir: &Path) {
+    if let Err(e) = extract(install_dir, dir) {
+        log::warn!("embedded audio: {e}");
     }
-    // Tried once per import (installs from before this also get it once).
-    let credits_done = dir.join(".credits");
-    if !credits_done.is_file() {
-        match extract_credits(install_dir, &dir) {
-            Ok(true) => {}
-            Ok(false) => log::warn!("no hardcoded credits found in the game executable"),
-            Err(e) => log::warn!("credits: {e}"),
-        }
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(&credits_done, b"");
+    match extract_credits(install_dir, dir) {
+        Ok(true) => {}
+        Ok(false) => log::warn!("no hardcoded credits found in the game executable"),
+        Err(e) => log::warn!("credits: {e}"),
     }
-    funkin_core::vfs::set_overlay(asset_root, &dir);
 }
 
 fn executable(install_dir: &Path) -> io::Result<PathBuf> {

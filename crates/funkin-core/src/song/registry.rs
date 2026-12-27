@@ -101,23 +101,53 @@ impl SongRegistry {
             .join(format!("{id}-chart{}.json", variation_suffix(variation)))
     }
 
-    /// List song ids: every `data/songs/<id>/` that contains `<id>-metadata.json`.
+    /// Where an RM song file would be: `songs/<id>/song.json`.
+    pub fn rm_song_path(&self, id: &str) -> PathBuf {
+        self.root.join("songs").join(id).join("song.json")
+    }
+
+    /// The song's RM `song.json`, if it has one.
+    pub fn rm_song(&self, id: &str) -> Option<Result<crate::rmformat::song::Song, SongError>> {
+        let path = self.rm_song_path(id);
+        if !crate::vfs::is_file(&path) {
+            return None;
+        }
+        Some(
+            crate::vfs::read_to_string(&path)
+                .map_err(|source| SongError::Io { path: path.clone(), source })
+                .and_then(|t| crate::rmformat::song::Song::parse(t.trim_start_matches('\u{feff}')).map_err(|message| SongError::Format { path, message })),
+        )
+    }
+
+    /// One variation of an RM song as runtime data.
+    fn rm_variation(&self, id: &str, variation: &str) -> Option<Result<(SongMetadata, SongChartData), SongError>> {
+        Some(self.rm_song(id)?.and_then(|s| s.to_runtime(variation).ok_or_else(|| SongError::NotFound(format!("{id}:{variation}")))))
+    }
+
+    /// List song ids: every `data/songs/<id>/` that contains `<id>-metadata.json`,
+    /// and every `songs/<id>/` with an RM `song.json`.
     pub fn list_song_ids(&self) -> Vec<String> {
-        let Ok(dir) = crate::vfs::read_dir(&self.songs_data_dir()) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<String> = dir
+        let mut ids: Vec<String> = crate::vfs::read_dir(&self.songs_data_dir())
+            .unwrap_or_default()
             .into_iter()
             .filter(|e| e.is_dir)
             .map(|e| e.name)
             .filter(|id| crate::vfs::is_file(&self.metadata_path(id, DEFAULT_VARIATION)))
             .collect();
+        for e in crate::vfs::read_dir(&self.root.join("songs")).unwrap_or_default() {
+            if e.is_dir && !ids.contains(&e.name) && crate::vfs::is_file(&self.rm_song_path(&e.name)) {
+                ids.push(e.name);
+            }
+        }
         ids.sort();
         ids
     }
 
     /// Load just the metadata for a variation.
     pub fn load_metadata(&self, id: &str, variation: &str) -> Result<SongMetadata, SongError> {
+        if let Some(r) = self.rm_variation(id, variation) {
+            return r.map(|(m, _)| m);
+        }
         let path = self.metadata_path(id, variation);
         if !crate::vfs::is_file(&path) {
             return Err(SongError::NotFound(format!("{id}:{variation}")));
@@ -130,6 +160,9 @@ impl SongRegistry {
 
     /// Load the chart for a variation.
     pub fn load_chart(&self, id: &str, variation: &str) -> Result<SongChartData, SongError> {
+        if let Some(r) = self.rm_variation(id, variation) {
+            return r.map(|(_, c)| c);
+        }
         let path = self.chart_path(id, variation);
         let mut chart: SongChartData = read_json(&path)?;
         check_version(&path, &chart.version, SONG_CHART_DATA_VERSION_RULE)?;
@@ -176,9 +209,9 @@ impl SongRegistry {
         })
     }
 
-    /// Load every level in `data/levels/`, sorted by id.
+    /// Load every story week in `weeks/`, sorted by id.
     pub fn load_levels(&self) -> Vec<LevelData> {
-        let dir = self.root.join("data").join("levels");
+        let dir = self.root.join("weeks");
         let Ok(entries) = crate::vfs::read_dir(&dir) else {
             return Vec::new();
         };

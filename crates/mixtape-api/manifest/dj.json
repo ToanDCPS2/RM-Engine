@@ -1,0 +1,21 @@
+{
+  "namespace": "dj",
+  "doc": "Freeplay's DJ, for its own script (`//! freeplay-dj: <scriptClass>` at the top). Animations go by their names in the player's file.",
+  "items": [
+    {"name": "state", "kind": "field", "type": "string", "status": "native", "doc": "intro, idle, idle_easter_egg, cartoon, confirm, fist_pump_intro, fist_pump, new_unlock or char_select.", "from": {"vslice": ["currentState"]}},
+    {"name": "anim", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "The animation playing.", "from": {"vslice": ["getCurrentAnimation()"]}},
+    {"name": "frame", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "The frame it shows."},
+    {"name": "anim_done", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Whether it finished."},
+    {"name": "idle_time", "kind": "field", "type": "number", "status": "native", "doc": "Seconds without a key pressed.", "from": {"vslice": ["timeIdling"]}},
+    {"name": "seen_egg", "kind": "field", "type": "bool", "status": "native", "doc": "The idle easter egg has played.", "from": {"vslice": ["seenIdleEasterEgg"]}},
+    {"name": "egg_time", "kind": "field", "type": "number", "status": "native", "doc": "Idle seconds before the easter egg.", "from": {"vslice": ["IDLE_EGG_PERIOD"]}},
+    {"name": "cartoon_time", "kind": "field", "type": "number", "status": "native", "doc": "Idle seconds before the cartoons.", "from": {"vslice": ["IDLE_CARTOON_PERIOD"]}},
+    {"name": "preview_volume", "kind": "field", "type": "number", "status": "native", "doc": "How loud song previews play (1 is as usual).", "from": {"vslice": ["getMusicPreviewMult()"]}},
+    {"name": "on_anim_frame", "kind": "field", "type": "fn(anim, frame)", "status": "native", "doc": "Called at each frame shown.", "from": {"vslice": ["animation.onFrameChange"]}},
+    {"name": "play", "kind": "fn", "args": [{"name": "anim", "type": "string"}, {"name": "opts", "type": "#{ frame?, loop? }", "optional": true}], "status": "native", "doc": "Play an animation, from `frame`.", "from": {"vslice": ["playFlashAnimation"]}},
+    {"name": "has_anim", "kind": "fn", "args": [{"name": "anim", "type": "string"}], "type": "bool", "status": "native", "doc": "Whether there is such an animation.", "from": {"vslice": ["hasAnimation"]}},
+    {"name": "label_frame", "kind": "fn", "args": [{"name": "label", "type": "string"}, {"name": "symbol", "type": "string", "optional": true}], "type": "int", "status": "native", "doc": "The frame a label is at in the atlas's timeline, or in a symbol's (none if it isn't there).", "from": {"vslice": ["getFrameLabel"]}},
+    {"name": "intro_done", "kind": "fn", "args": [], "status": "native", "doc": "The DJ's entrance is over: the rest of Freeplay appears.", "from": {"vslice": ["onIntroDone.dispatch()"]}},
+    {"name": "char_select_done", "kind": "fn", "args": [], "status": "native", "doc": "Go on to character select.", "from": {"vslice": ["onCharSelectComplete()"]}}
+  ]
+}

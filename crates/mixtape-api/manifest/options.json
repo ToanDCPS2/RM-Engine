@@ -1,0 +1,22 @@
+{
+  "namespace": "options",
+  "doc": "The player's options. Read them by name; set() changes one.",
+  "items": [
+    {"name": "downscroll", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Notes come from the top.", "from": {"psych": ["downscroll"]}},
+    {"name": "middlescroll", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "The player's notes are in the middle.", "from": {"psych": ["middlescroll"]}},
+    {"name": "framerate", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "The frame rate limit.", "from": {"psych": ["framerate"]}},
+    {"name": "ghost_tapping", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Pressing with no note isn't a miss.", "from": {"psych": ["ghostTapping"]}},
+    {"name": "camera_zoom", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Camera zooms on the beat.", "from": {"psych": ["cameraZoomOnBeat"]}},
+    {"name": "flashing", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Flashing lights are allowed.", "from": {"psych": ["flashingLights"]}},
+    {"name": "offset", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The audio offset, in milliseconds.", "from": {"psych": ["noteOffset"]}},
+    {"name": "low_quality", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Performance mode.", "from": {"psych": ["lowQuality"]}},
+    {"name": "shaders", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Shaders are on.", "from": {"psych": ["shadersEnabled"]}},
+    {"name": "smooth", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Antialiasing is on.", "from": {"psych": ["antialiasing"]}},
+    {"name": "splash_alpha", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "Note splash opacity, 0 to 1.", "from": {"psych": ["splashAlpha"]}},
+    {"name": "botplay", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "The player's own botplay setting, whatever a script did to stats.botplay.", "from": {"psych": ["ClientPrefs.getGameplaySetting('botplay')"]}},
+    {"name": "no_reset", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "The reset key doesn't end the song.", "from": {"psych": ["noResetButton"]}},
+    {"name": "set", "kind": "fn", "args": [{"name": "option", "type": "string"}, {"name": "on", "type": "bool"}], "status": "native", "doc": "Switch an option on or off: downscroll, middlescroll, ghost_tapping, camera_zoom, flashing, low_quality, shaders, smooth, no_reset or botplay. Only this mod's songs use it; the player's own settings stay as they are.", "from": {"psych": ["setPropertyFromClass('backend.ClientPrefs', 'data.downScroll', v)"]}},
+    {"name": "save", "kind": "fn", "status": "native", "doc": "Remember the options changed with set() for this mod's songs, also after the game closes.", "from": {"psych": ["ClientPrefs.saveSettings()"]}},
+    {"name": "naughty", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Swearing and other naughtiness is allowed.", "from": {"vslice": ["Preferences.naughtyness"]}}
+  ]
+}

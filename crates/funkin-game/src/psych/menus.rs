@@ -28,7 +28,7 @@ pub(crate) fn base_menu_prop(ctx: &Ctx, name: &str) -> Option<Value> {
     };
     let want = format!("storymenu/props/{vs}");
     // The base assets may be packed: list and read them through the vfs.
-    let dir = ctx.base.join("data/levels");
+    let dir = ctx.base.join("weeks");
     let mut files: Vec<_> = funkin_core::vfs::read_dir(&dir).ok()?.into_iter().filter(|e| !e.is_dir && e.name.ends_with(".json")).map(|e| e.path).collect();
     files.sort();
     files.into_iter().filter_map(|p| funkin_core::vfs::read_to_string(&p).ok()).filter_map(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()).find_map(|l| {
@@ -113,7 +113,7 @@ pub fn convert_week(ctx: &mut Ctx, id: &str, w: &Value, converted: &[String]) ->
         }
     }
     let name = w.get("storyName").map(text).filter(|n| !n.trim().is_empty()).or_else(|| w.get("weekName").map(text)).unwrap_or_else(|| id.to_owned());
-    let level = json!({
+    let mut level = json!({
         "version": "1.0.0",
         "name": name,
         "titleAsset": title,
@@ -123,17 +123,45 @@ pub fn convert_week(ctx: &mut Ctx, id: &str, w: &Value, converted: &[String]) ->
         "props": props,
         "clearProps": true,
     });
-    if w.get("hideFreeplay").and_then(Value::as_bool).unwrap_or(false) {
-        ctx.note("Weeks", format!("{id}: hidden from Psych's freeplay, but shown here"));
+    let flag = |k: &str| w.get(k).and_then(Value::as_bool);
+    if flag("hideFreeplay") == Some(true) {
+        level["freeplay"] = json!(false);
+    }
+    // `weekIsLocked`: closed until the week before it is finished.
+    let before = w.get("weekBefore").map(text).unwrap_or_default();
+    if flag("startUnlocked") == Some(false) && !before.trim().is_empty() {
+        level["unlockAfter"] = json!(before.trim());
+        if flag("hiddenUntilUnlocked") == Some(true) {
+            level["hiddenUntilUnlocked"] = json!(true);
+        }
+    }
+    level["difficulties"] = json!(week_difficulties(w));
+    // `["Song", "icon", [r, g, b]]`: the icon beside the song in freeplay.
+    let mut icons = serde_json::Map::new();
+    for s in w.get("songs").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(song), Some(icon)) = (s.get(0).map(text), s.get(1).map(text)) else { continue };
+        let (song, icon) = (song_path(&song), icon.trim().to_owned());
+        // Older weeks name the picture, `icon-bf`.
+        let icon = icon.strip_prefix("icon-").unwrap_or(&icon).to_owned();
+        if songs.contains(&song) && !icon.is_empty() && pixel_icon(ctx, &icon, &icon) {
+            icons.insert(song, json!(icon));
+        }
+    }
+    if !icons.is_empty() {
+        level["icons"] = Value::Object(icons);
     }
     super::write_json(&ctx.out.join("data/levels").join(format!("{id}.json")), &level)?;
     Ok(songs)
 }
 
-/// Songs without a week still need a level for freeplay.
-pub fn hidden_level(ctx: &mut Ctx, songs: &[String]) -> Result<(), String> {
+/// Songs without a week still need a level. Psych's freeplay lists only the
+/// songs of weeks, so `listed` is for a mod that has none.
+pub fn hidden_level(ctx: &mut Ctx, songs: &[String], listed: bool) -> Result<(), String> {
     let id = format!("{}-songs", song_path(&ctx.title));
-    let level = json!({ "version": "1.0.0", "name": ctx.title, "titleAsset": "", "songs": songs, "visible": false, "background": "#F9CF51", "props": [] });
+    let mut level = json!({ "version": "1.0.0", "name": ctx.title, "titleAsset": "", "songs": songs, "visible": false, "background": "#F9CF51", "props": [] });
+    if !listed {
+        level["freeplay"] = json!(false);
+    }
     super::write_json(&ctx.out.join("data/levels").join(format!("{id}.json")), &level)
 }
 
@@ -148,6 +176,11 @@ fn rename_frames(xml: &str, renames: &[(String, String)]) -> String {
 
 /// Title, main menu and music replacements.
 pub fn convert_menu_assets(ctx: &mut Ctx) {
+    if let Ok(b) = fs::read(ctx.src.join("data/credits.txt")) {
+        let list = crate::menus::mod_credits::from_psych(&String::from_utf8_lossy(&b));
+        ctx.note("Menus", format!("credits: {} people, in the Credits menu", list.iter().filter(|e| !e.name.is_empty()).count()));
+        ctx.rm_writes.push(("credits.json".into(), serde_json::to_vec_pretty(&list).unwrap_or_default()));
+    }
     // Title girlfriend: ours plays the "gfDance" prefix; Psych reads it from gfDanceTitle.json.
     let title_json = super::read_json(&ctx.src.join("images/gfDanceTitle.json"));
     if ctx.mod_images.contains("gfDanceTitle") {
@@ -164,10 +197,28 @@ pub fn convert_menu_assets(ctx: &mut Ctx) {
         ctx.note("Menus", "title logo replaced");
     }
     if let Some(j) = &title_json {
+        // Psych's `titleX`, ... → the mod's `shared/title.json`.
         let at = |k: &str, d: f64| j.get(k).and_then(num).unwrap_or(d);
-        if (at("titlex", -150.0), at("titley", -100.0), at("gfx", 512.0), at("gfy", 40.0)) != (-150.0, -100.0, 512.0, 40.0) {
-            ctx.note("Menus", "the title logo and girlfriend keep the base game's positions (gfDanceTitle.json moves them)");
+        let mut t = json!({
+            "logo": [at("titlex", -150.0), at("titley", -100.0)],
+            "girlfriend": [at("gfx", 512.0), at("gfy", 40.0)],
+            "enter": [at("startx", 100.0), at("starty", 576.0)],
+            "bpm": at("bpm", 102.0),
+        });
+        for k in ["dance_left", "dance_right"] {
+            if let Some(l) = j.get(k).and_then(Value::as_array).filter(|l| !l.is_empty()) {
+                t[k] = json!(l);
+            }
         }
+        if j.get("idle").and_then(Value::as_bool) == Some(true) {
+            t["idle"] = json!(true);
+        }
+        let bg = j.get("backgroundSprite").map(text).unwrap_or_default();
+        if !bg.trim().is_empty() {
+            t["background"] = json!(bg.trim());
+        }
+        ctx.rm_writes.push(("shared/title.json".into(), serde_json::to_vec_pretty(&t).unwrap_or_default()));
+        ctx.note("Menus", "title screen layout and menu tempo kept (shared/title.json)");
     }
 
     // Main menu buttons: Psych `mainmenu/menu_<name>` ("<name> basic" / "<name> white").
@@ -193,7 +244,7 @@ pub fn convert_menu_assets(ctx: &mut Ctx) {
     // Music: Psych `music/<name>.ogg`, V-Slice `music/<name>/<name>.ogg`.
     for f in super::walk(&ctx.out.join("music")) {
         let Some(name) = f.strip_suffix(".ogg").filter(|n| !n.contains('/')) else { continue };
-        let base_dir = ctx.base.join("music").join(name);
+        let base_dir = ctx.base.join("shared/music").join(name);
         if !base_dir.join(format!("{name}.ogg")).is_file() && !funkin_core::vfs::is_file(&base_dir.join(format!("{name}.ogg"))) {
             continue;
         }
@@ -221,22 +272,31 @@ pub fn convert_menu_assets(ctx: &mut Ctx) {
 pub fn pixel_icons(ctx: &mut Ctx, _songs: &[String]) {
     let chars: Vec<(String, String)> = ctx.characters.iter().map(|(id, c)| (id.clone(), c.health_icon.clone())).collect();
     for (id, icon) in chars {
-        let parts: Vec<&str> = id.split('-').collect();
-        let exists = (1..=parts.len()).any(|n| {
-            let rel = format!("images/freeplay/icons/{}pixel.png", parts[..n].join("-"));
-            ctx.out.join(&rel).is_file() || ctx.base_file(&rel).is_some()
-        });
-        if exists {
-            continue;
-        }
-        let src = ctx.out.join(format!("images/icons/icon-{icon}.png"));
-        let Ok(img) = image::open(&src) else { continue };
-        let pixel = pixelate(&img.to_rgba8(), 32);
-        let dst = ctx.out.join(format!("images/freeplay/icons/{id}pixel.png"));
-        if dst.parent().is_some_and(|p| fs::create_dir_all(p).is_ok()) && pixel.save(&dst).is_ok() {
-            ctx.note("Menus", format!("made a freeplay pixel icon for {id}"));
-        }
+        pixel_icon(ctx, &id, &icon);
     }
+}
+
+/// Make sure freeplay has a pixel icon for `id`, from the health icon `icon` if
+/// neither the mod nor the game has one. False if there's none to show.
+fn pixel_icon(ctx: &mut Ctx, id: &str, icon: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    let exists = (1..=parts.len()).any(|n| {
+        let rel = format!("images/freeplay/icons/{}pixel.png", parts[..n].join("-"));
+        ctx.out.join(&rel).is_file() || ctx.base_file(&rel).is_some()
+    });
+    if exists {
+        return true;
+    }
+    // An icon the game already has isn't copied over, so look in the mod too.
+    let names = [format!("images/icons/icon-{icon}.png"), format!("images/icons/{icon}.png")];
+    let Some(img) = names.iter().flat_map(|n| [ctx.out.join(n), ctx.src.join(n)]).find_map(|p| image::open(p).ok()) else { return false };
+    let pixel = pixelate(&img.to_rgba8(), 32);
+    let dst = ctx.out.join(format!("images/freeplay/icons/{id}pixel.png"));
+    let made = dst.parent().is_some_and(|p| fs::create_dir_all(p).is_ok()) && pixel.save(&dst).is_ok();
+    if made {
+        ctx.note("Menus", format!("made a freeplay pixel icon for {id}"));
+    }
+    made
 }
 
 /// The first frame of a health icon strip, shrunk to fit `size` pixels,

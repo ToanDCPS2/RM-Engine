@@ -32,15 +32,6 @@ struct Sheet {
 const LOOPS: [&str; 3] = ["idle", "winning", "losing"];
 const TRANSITIONS: [&str; 4] = ["toWinning", "toLosing", "fromWinning", "fromLosing"];
 
-/// Whose icon bop: the base game's tween, or another engine's beat pop that
-/// eases back.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EngineBop {
-    Base,
-    Psych,
-    Forever,
-}
-
 pub struct HealthIcon {
     tex: TexId,
     /// Frame size in the legacy grid (150, or 32 for pixel icons).
@@ -48,6 +39,8 @@ pub struct HealthIcon {
     /// The frame's height (the legacy grid's frames are square).
     frame_h: f32,
     sheet: Option<Sheet>,
+    /// Cut and drawn at the picture's own size, as Psych does: not a 150 px grid.
+    natural: bool,
     /// Frames in the grid: idle, losing, (winning).
     frames: usize,
     cols: usize,
@@ -65,6 +58,8 @@ pub struct HealthIcon {
     /// `bopEvery` (steps; 0 = never) and `bopAngle` (degrees), set by scripts.
     pub bop_every: i64,
     pub bop_angle: f32,
+    /// Psych's bop: always from the same size, easing out (`exp(-9 t)`).
+    pub ease_out: bool,
     /// `angle`: a bop's tilt, easing back to 0.
     angle: f32,
     state: State,
@@ -105,14 +100,23 @@ pub struct IconData {
     is_pixel: bool,
     offsets: [f32; 2],
     should_bop: bool,
+    /// The character file's health bar colour (`icon.color`).
+    color: Option<[f32; 3]>,
+}
+
+/// `#rrggbb` (or `rrggbb`) as a colour.
+fn hex_color(s: &str) -> Option<[f32; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    let v = u32::from_str_radix(h.get(h.len().saturating_sub(6)..)?, 16).ok()?;
+    (h.len() >= 6).then(|| [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0])
 }
 
 fn icon_data(assets: &Assets, character: &str) -> IconData {
-    let mut d = IconData { id: character.to_owned(), scale: 1.0, flip_x: false, is_pixel: false, offsets: [0.0, 0.0], should_bop: true };
-    let path = assets.root().join("data").join("characters").join(format!("{character}.json"));
-    let Some(v) = funkin_core::vfs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else {
+    let mut d = IconData { id: character.to_owned(), scale: 1.0, flip_x: false, is_pixel: false, offsets: [0.0, 0.0], should_bop: true, color: None };
+    let Ok(v) = funkin_core::stage::character_json(assets.root(), character) else {
         return d;
     };
+    d.color = v.get("rmHealthColor").and_then(|x| x.as_str()).and_then(hex_color);
     // Characters without their own `healthIcon.isPixel` (Spirit) go by the
     // character's `isPixel`.
     d.is_pixel = v.get("isPixel").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -135,12 +139,12 @@ fn icon_data(assets: &Assets, character: &str) -> IconData {
 impl IconData {
     /// A character file's `healthIcon` (the character editor's preview).
     pub fn new(id: &str, scale: f32, flip_x: bool, is_pixel: bool, offsets: [f32; 2]) -> Self {
-        Self { id: id.to_owned(), scale, flip_x, is_pixel, offsets, should_bop: true }
+        Self { id: id.to_owned(), scale, flip_x, is_pixel, offsets, should_bop: true, color: None }
     }
 
     /// `toggleOldIcon`'s `bf-old`.
     pub fn old_bf() -> Self {
-        Self { id: "bf-old".into(), scale: 1.0, flip_x: false, is_pixel: false, offsets: [0.0, 0.0], should_bop: true }
+        Self { id: "bf-old".into(), scale: 1.0, flip_x: false, is_pixel: false, offsets: [0.0, 0.0], should_bop: true, color: None }
     }
 
     /// `SetHealthIconSongEvent`'s value (`id`, `scale`, `flipX`, `isPixel`, `offsetX/Y`, `shouldBop`).
@@ -154,6 +158,7 @@ impl IconData {
             is_pixel: b("isPixel", false),
             offsets: [f("offsetX", 0.0), f("offsetY", 0.0)],
             should_bop: b("shouldBop", true),
+            color: None,
         }
     }
 }
@@ -166,7 +171,16 @@ impl HealthIcon {
 
     /// `HealthIcon.configure` with explicit data.
     pub fn load_data(gfx: &mut Gfx, assets: &Assets, d: IconData, player: bool) -> Option<Self> {
-        let path = |id: &str| assets.image_path(&format!("default:icons/icon-{id}"));
+        let color = d.color;
+        let mut icon = Self::load_data_inner(gfx, assets, d, player)?;
+        if let Some(c) = color {
+            icon.color = c;
+        }
+        Some(icon)
+    }
+
+    fn load_data_inner(gfx: &mut Gfx, assets: &Assets, d: IconData, player: bool) -> Option<Self> {
+        let path = |id: &str| assets.icon_path(id);
         let mut p = path(&d.id);
         let mut is_pixel = d.is_pixel;
         if !funkin_core::vfs::is_file(&p) {
@@ -188,6 +202,7 @@ impl HealthIcon {
                             frame: fw,
                             frame_h: fh,
                             sheet: Some(Sheet { atlas, anims, cur: "idle", t: 0.0 }),
+                            natural: false,
                             frames,
                             cols: 1,
                             size: d.scale,
@@ -200,6 +215,7 @@ impl HealthIcon {
                             bop: None,
                             bop_every: 4,
                             bop_angle: 0.0,
+                            ease_out: false,
                             angle: 0.0,
                             state: State::Idle,
                             color: dominant_color(&p, fw.min(fh) as u32),
@@ -211,23 +227,31 @@ impl HealthIcon {
             }
         }
         let mut tex = gfx.load_texture_filtered(&p, !is_pixel).map_err(|e| log::warn!("health icon: {e}")).ok()?;
+        // Psych cuts a strip into frames about as wide as it is tall, whatever its size.
+        let (tw, th) = gfx.texture_size(tex);
+        let natural = !is_pixel && th % ICON_SIZE != 0.0 && th % PIXEL_ICON_SIZE != 0.0 && (tw / th).round() >= 1.0;
         // A legacy sheet too small for 150 px frames can only be a 32 px pixel icon.
-        if !is_pixel && gfx.texture_size(tex).1 < ICON_SIZE {
+        if !is_pixel && !natural && th < ICON_SIZE {
             is_pixel = true;
             tex = gfx.load_texture_filtered(&p, false).map_err(|e| log::warn!("health icon: {e}")).ok()?;
         }
         let (tw, th) = gfx.texture_size(tex);
-        let frame = if is_pixel { PIXEL_ICON_SIZE } else { ICON_SIZE };
+        let (frame, frame_h) = match (natural, is_pixel) {
+            (true, _) => ((tw / (tw / th).round()).floor(), th),
+            (_, true) => (PIXEL_ICON_SIZE, PIXEL_ICON_SIZE),
+            _ => (ICON_SIZE, ICON_SIZE),
+        };
         let color = dominant_color(&p, frame as u32);
         let cols = ((tw / frame).floor() as usize).max(1);
-        let rows = ((th / frame).floor() as usize).max(1);
+        let rows = ((th / frame_h).floor() as usize).max(1);
         // BF looks the other way.
         let flip = if player { !d.flip_x } else { d.flip_x };
         Some(Self {
             tex,
             frame,
-            frame_h: frame,
+            frame_h,
             sheet: None,
+            natural,
             frames: cols * rows,
             cols,
             size: d.scale,
@@ -235,10 +259,11 @@ impl HealthIcon {
             offset: d.offsets,
             should_bop: d.should_bop,
             player,
-            width: ICON_SIZE * d.scale,
+            width: if natural { frame } else { ICON_SIZE } * d.scale,
             bop: None,
             bop_every: 4,
             bop_angle: 0.0,
+            ease_out: false,
             angle: 0.0,
             state: State::Idle,
             color,
@@ -268,6 +293,7 @@ impl HealthIcon {
             frame: fw,
             frame_h: fh,
             sheet: Some(Sheet { atlas, anims: map, cur: "idle", t: 0.0 }),
+            natural: false,
             frames,
             cols: 1,
             size: self.size,
@@ -279,6 +305,7 @@ impl HealthIcon {
             bop: None,
             bop_every: self.bop_every,
             bop_angle: self.bop_angle,
+            ease_out: self.ease_out,
             angle: 0.0,
             state: State::Idle,
             color: self.color,
@@ -300,43 +327,25 @@ impl HealthIcon {
 
     /// The width at rest (between bops).
     pub fn base_width(&self) -> f32 {
-        ICON_SIZE * self.size
+        let own = if self.natural { self.frame } else { ICON_SIZE };
+        own * self.size
     }
 
     /// `onStepHit`: bop every beat.
     /// `bop_scale`: `HealthIcon.BOP_SCALE` (a script may change it).
-    /// `engine`: another engine's bop instead, on every beat.
-    pub fn on_step(&mut self, step: i64, step_ms: f64, bop_scale: Option<f32>, engine: EngineBop) {
-        if engine != EngineBop::Base {
-            if step.rem_euclid(4) == 0 {
-                self.width = match engine {
-                    // Psych Engine `beatHit`: scale 1.2.
-                    EngineBop::Psych => (self.base_width() * 1.2).floor(),
-                    // Forever Engine `beatHit`: `setGraphicSize(width + 30)`.
-                    _ => (self.width + 30.0).floor(),
-                };
-                self.bop = None;
-            }
-            return;
-        }
+    pub fn on_step(&mut self, step: i64, step_ms: f64, bop_scale: Option<f32>) {
         if self.bop_every == 0 || !self.should_bop || step.rem_euclid(self.bop_every) != 0 {
             return;
         }
         self.angle += self.bop_angle * if self.player { 1.0 } else { -1.0 };
-        let from = self.width + self.base_width() * bop_scale.unwrap_or(BOP_SCALE);
+        let from = if self.ease_out { self.base_width() } else { self.width } + self.base_width() * bop_scale.unwrap_or(BOP_SCALE);
         self.width = from.floor();
         self.bop = Some((from, 0.0, (step_ms as f32 * 0.002).min(0.175)));
     }
 
     /// `update` / `updateHealthIcon`: tween the bop and pick the face.
     /// `auto_update` off (a script's `autoUpdate = false`): the face stays as set.
-    pub fn update(&mut self, dt: f32, health: f64, auto_update: bool, engine: EngineBop) {
-        if engine != EngineBop::Base && dt > 0.0 {
-            // Psych `updateIconsScale`: lerp(1, scale, exp(-elapsed * 9));
-            // Forever: lerp(1, scale, 1 - 0.15 * 60 / fps) a frame, the same rate.
-            let base = self.base_width();
-            self.width = base + (self.width - base) * (-dt * 9.0).exp();
-        }
+    pub fn update(&mut self, dt: f32, health: f64, auto_update: bool, winning: bool) {
         // MathUtil.smoothLerpPrecision(angle, 0, elapsed, HEALTH_ICON_ANGLE_HALF_LIFE).
         if self.bop_every != 0 && self.angle != 0.0 && dt > 0.0 {
             self.angle *= 0.01f32.powf(dt / 0.512);
@@ -344,8 +353,16 @@ impl HealthIcon {
         let base = self.base_width();
         if let Some((from, t, dur)) = &mut self.bop {
             *t += dt;
-            let k = if *dur > 0.0 { (*t / *dur).min(1.0) } else { 1.0 };
-            self.width = (*from + (base - *from) * k).floor();
+            let k = match self.ease_out {
+                true if *t > 1.5 => 1.0,
+                true => 1.0 - (-9.0 * *t).exp(),
+                false if *dur > 0.0 => (*t / *dur).min(1.0),
+                false => 1.0,
+            };
+            self.width = *from + (base - *from) * k;
+            if !self.ease_out || k >= 1.0 {
+                self.width = self.width.floor();
+            }
             if k >= 1.0 {
                 self.bop = None;
             }
@@ -355,7 +372,7 @@ impl HealthIcon {
             return;
         }
         let h = if self.player { health } else { 2.0 - health };
-        let can_win = self.frames >= 3;
+        let can_win = winning && self.frames >= 3;
         let next = match self.state {
             State::Idle if h < LOSING_THRESHOLD => State::Losing,
             State::Idle if h > WINNING_THRESHOLD && can_win => State::Winning,
@@ -408,23 +425,23 @@ impl HealthIcon {
     /// Where `updatePosition` puts the icon on a bar whose fill area is at
     /// `(bar_x, bar_y)`, `bar_w` wide, showing `value` (0..2, `healthLerp`):
     /// (x, y, width, height).
-    /// Psych Engine's `updateIconsPosition`: from the bar's centre (where the
-    /// two colours meet), `iconP1` 26 px in and growing right, `iconP2` 52 px
-    /// out and growing both ways; both 75 px above the bar's top.
-    pub fn place_psych(&self, bar_x: f32, bar_top: f32, bar_w: f32, value: f64) -> [f32; 4] {
-        let scale = self.width / self.frame;
-        let (w, h) = (self.width, self.frame_h * scale);
-        let centre = bar_x + bar_w * ((1.0 - value / 2.0) as f32);
-        let x = if self.player { centre + (w - ICON_SIZE * self.size) / 2.0 - 26.0 } else { centre - w / 2.0 - 52.0 };
-        [x - self.offset[0], bar_top - 75.0 - self.offset[1], w, h]
-    }
-
-    pub fn place(&self, bar_x: f32, bar_y: f32, bar_w: f32, value: f64) -> [f32; 4] {
+    pub fn place(&self, bar_x: f32, bar_y: f32, bar_w: f32, value: f64, psych: bool) -> [f32; 4] {
         let scale = self.width / self.frame;
         let (w, h) = (self.width, self.frame_h * scale);
         let along = bar_w * ((1.0 - value / 2.0) as f32);
-        let x = if self.player { bar_x + along - POSITION_OFFSET } else { bar_x + along - (w - POSITION_OFFSET) };
-        let y = bar_y - h / 2.0;
+        if psych && self.natural {
+            // Psych places every icon as if it were 150 px, less its own offset
+            // (`iconOffsets`: what's over 150, shared between the frames).
+            let b = ICON_SIZE * self.width / self.base_width().max(1.0);
+            let shift = |size: f32| (size - ICON_SIZE) * (0.5 - 1.0 / self.frames as f32);
+            let cx = if self.player { b / 2.0 - POSITION_OFFSET } else { POSITION_OFFSET - b / 2.0 - 3.0 };
+            let (cx, cy) = (bar_x + along + cx + shift(self.frame), bar_y - 4.0 + shift(self.frame_h));
+            return [cx - w / 2.0 - self.offset[0], cy - h / 2.0 - self.offset[1], w, h];
+        }
+        // Psych centres them on the backing image's top, and the opponent's a bit further off.
+        let (up, off) = if psych { (4.0, 3.0) } else { (0.0, 0.0) };
+        let x = if self.player { bar_x + along - POSITION_OFFSET } else { bar_x + along - (w - POSITION_OFFSET) - off };
+        let y = bar_y - up - h / 2.0;
         [x - self.offset[0], y - self.offset[1], w, h]
     }
 
@@ -446,20 +463,37 @@ impl HealthIcon {
     /// `size.set(s, s)` + `snapToTargetSize()`.
     pub fn snap_size(&mut self, s: f32) {
         self.size = s;
-        self.width = if self.frame >= self.frame_h { ICON_SIZE * s } else { (ICON_SIZE * s * self.frame / self.frame_h).floor() };
+        self.width = if self.natural { self.base_width() } else if self.frame >= self.frame_h { ICON_SIZE * s } else { (ICON_SIZE * s * self.frame / self.frame_h).floor() };
+    }
+
+    /// Hold it at this height, without bopping.
+    pub fn hold_height(&mut self, h: f32) {
+        self.bop = None;
+        self.angle = 0.0;
+        self.width = h * self.frame / self.frame_h.max(1.0);
     }
 
     /// Draw with the top-left at (x, y); `flip` overrides the character's.
-    pub fn draw_at(&self, gfx: &mut Gfx, x: f32, y: f32, alpha: f32, flip: Option<bool>) {
-        self.draw_inner(gfx, x, y, alpha, flip, 1.0);
+    pub fn draw_at(&self, gfx: &mut Gfx, x: f32, y: f32, color: [f32; 4], flip: Option<bool>) {
+        self.draw_inner(gfx, x, y, color, flip, 1.0);
     }
 
     /// [`Self::draw_at`] at `mul` times its size, from the top-left corner.
-    pub fn draw_scaled(&self, gfx: &mut Gfx, x: f32, y: f32, mul: f32, flip: Option<bool>) {
-        self.draw_inner(gfx, x, y, 1.0, flip, mul);
+    /// The textures it draws from (with [`Gfx::mipmapped`] copies, editors show it small and smooth),
+    /// and whether it's pixel art (keep it sharp).
+    pub fn textures(&self) -> (Vec<TexId>, bool) {
+        let mut v = vec![self.tex];
+        if let Some(sh) = &self.sheet {
+            v.push(sh.atlas.texture);
+        }
+        (v, self.frame <= 32.0)
     }
 
-    fn draw_inner(&self, gfx: &mut Gfx, x: f32, y: f32, alpha: f32, flip: Option<bool>, mul: f32) {
+    pub fn draw_scaled(&self, gfx: &mut Gfx, x: f32, y: f32, mul: f32, flip: Option<bool>) {
+        self.draw_inner(gfx, x, y, [1.0; 4], flip, mul);
+    }
+
+    fn draw_inner(&self, gfx: &mut Gfx, x: f32, y: f32, color: [f32; 4], flip: Option<bool>, mul: f32) {
         let scale = self.width * mul / self.frame;
         let (w, h) = (self.width * mul, self.frame_h * scale);
         // `angle` turns the sprite about its centre.
@@ -474,7 +508,7 @@ impl HealthIcon {
             let anim = sh.anims.get(sh.cur).or_else(|| sh.anims.get(Self::loop_name(self.state))).or_else(|| sh.anims.get("idle"));
             if let Some(f) = anim.and_then(|a| a.frame_at(sh.t, 24.0, looped).or_else(|| a.frames.last().copied())) {
                 let m = spin(Affine::translate(x, y).then(&Affine::scale(scale, scale)));
-                sh.atlas.draw_xf(gfx, f, &m, flip.unwrap_or(self.flip), [1.0, 1.0, 1.0, alpha]);
+                sh.atlas.draw_xf(gfx, f, &m, flip.unwrap_or(self.flip), color);
             }
             return;
         }
@@ -484,10 +518,10 @@ impl HealthIcon {
             State::Winning => 2,
         }
         .min(self.frames - 1);
-        let src = [(i % self.cols) as f32 * self.frame, (i / self.cols) as f32 * self.frame, self.frame, self.frame];
+        let src = [(i % self.cols) as f32 * self.frame, (i / self.cols) as f32 * self.frame_h, self.frame, self.frame_h];
         let (x0, x1) = if flip.unwrap_or(self.flip) { (x + w, x) } else { (x, x + w) };
         let m = spin(Affine::IDENTITY);
         let p = |px: f32, py: f32| m.apply([px, py]);
-        gfx.quad(self.tex, src, [p(x0, y), p(x1, y), p(x1, y + h), p(x0, y + h)], [1.0, 1.0, 1.0, alpha]);
+        gfx.quad(self.tex, src, [p(x0, y), p(x1, y), p(x1, y + h), p(x0, y + h)], color);
     }
 }

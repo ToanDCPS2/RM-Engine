@@ -36,8 +36,25 @@ const CHAR_SCALE: f32 = 0.7;
 const Y_PER_ROW: f32 = 85.0;
 const SPACE_W: f32 = 28.0;
 const TEXT_SCALE: f32 = 0.7;
+const LETTER_LINE: f32 = 110.0;
 const IDLE: &str = "-IDLE";
 const BOX_TYPES: [&str; 2] = ["normal", "angry"];
+
+/// How far above the line some characters sit (`images/alphabet.json`).
+fn letter_up(c: char) -> f32 {
+    match c {
+        '\'' | '"' => 32.0,
+        '*' | '^' => 28.0,
+        '\u{201c}' | '\u{201d}' => 24.0,
+        '-' | '~' => 16.0,
+        '+' => 7.0,
+        ':' => 2.0,
+        ';' => -2.0,
+        ']' => -1.0,
+        ',' => -6.0,
+        _ => 0.0,
+    }
+}
 
 #[derive(Deserialize, Default)]
 struct DialogueFile {
@@ -203,6 +220,8 @@ pub struct PsychDialogue {
     pub ending: bool,
     /// Done: PlayState drops it and starts the countdown (or ends the song).
     pub finished: bool,
+    /// No typing sounds (the dialogue editor's still preview).
+    pub silent: bool,
 }
 
 fn exists(p: &std::path::Path) -> bool {
@@ -278,6 +297,7 @@ impl PsychDialogue {
             cam: GameCamera::new(1.0, VIEW_W as f64, VIEW_H as f64),
             ending,
             finished: false,
+            silent: false,
         };
         gfx.with_scope(scope, |g| {
             d.spawn_characters(g, assets);
@@ -307,9 +327,14 @@ impl PsychDialogue {
         b.x = 70.0;
         b.y = 370.0;
         b.play("normal", true, false);
-        // `setGraphicSize(width * 0.9)` + `updateHitbox()`.
+        // `setGraphicSize(width * 0.9)` + `updateHitbox()`: the width is still
+        // the sheet's first frame's, a bigger one than the bubble's.
         b.update_hitbox();
-        b.scale = [0.9, 0.9];
+        let k = match (b.sheet_width(), b.frame_size()[0]) {
+            (Some(w), now) if now > 0.0 => (w * 0.9).floor() / now,
+            _ => 0.9,
+        };
+        b.scale = [k, k];
         Some(b)
     }
 
@@ -494,6 +519,15 @@ impl PsychDialogue {
         self.current += 1;
     }
 
+    /// How many lines have been shown.
+    pub fn shown(&self) -> usize {
+        self.current
+    }
+
+    pub fn is_ending(&self) -> bool {
+        self.ended
+    }
+
     /// The accept key.
     pub fn accept(&mut self, audio: &Audio, assets: &Assets) {
         if self.ended || self.ignore_frame {
@@ -613,7 +647,7 @@ impl PsychDialogue {
                         while t.t >= t.delay && !t.finished() {
                             t.t -= t.delay;
                             t.shown += 1;
-                            if let Some(s) = &t.sound {
+                            if let Some(s) = t.sound.as_ref().filter(|_| !self.silent) {
                                 audio.play_sfx(s.clone(), 1.0);
                             }
                         }
@@ -750,7 +784,10 @@ impl PsychDialogue {
         gfx.set_transform(Affine::IDENTITY);
         if let (Some(t), Some(f)) = (&self.text, &self.font) {
             let _ = t.rows;
+            // `updateLetterOffset`: letters stand on a line 110 px down.
+            let down = LETTER_LINE - f.max_height;
             for &(c, x, y) in t.glyphs.iter().take(t.shown) {
+                let y = y + (down - letter_up(c)) * TEXT_SCALE;
                 f.draw_glyph(gfx, c, DEFAULT_TEXT_X + x, t.y + y, TEXT_SCALE, [1.0, 1.0, 1.0, 1.0]);
             }
         }

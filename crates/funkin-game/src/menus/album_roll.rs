@@ -114,7 +114,7 @@ impl AlbumRoll {
     }
 
     fn load_album(gfx: &mut Gfx, assets: &Assets, id: &str) -> Option<Album> {
-        let path = assets.root.join("data").join("ui").join("freeplay").join("albums").join(format!("{id}.json"));
+        let path = assets.data_dir().join("ui").join("freeplay").join("albums").join(format!("{id}.json"));
         let text = funkin_core::vfs::read_to_string(&path).ok()?;
         let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let art_key = v.get("albumArtAsset")?.as_str()?;

@@ -1,10 +1,12 @@
 //! A Psych mod's Lua scripts → Mixtape, through `lua2tape`.
 //!
-//! Each script becomes `scripts/psych/<its path>.tape` in the new mod: a class
-//! extending the engine's `PsychLua` (`psych/PsychLua.tape`), on only where
-//! Psych runs it: `data/<song>/` scripts in that song, `stages/<id>.lua` on
-//! that stage, `characters/<id>.lua` with that character, custom events and
-//! note types in the songs whose charts use them, and `scripts/` everywhere.
+//! Each script becomes a plain Mixtape API script next to what it belongs to,
+//! so it runs where Psych runs it: `data/<song>/x.lua` → `songs/<song>/x.tape`,
+//! `stages/<id>.lua` → `stages/<id>/`, `characters/<id>.lua` → `characters/<id>/`,
+//! `custom_events/<e>.lua` → `events/<e>/` and `custom_notetypes/<n>.lua` →
+//! `notes/<n>/` (in the songs whose charts use them), and `scripts/x.lua` →
+//! `shared/scripts/` (every song). Scripts only `addLuaScript` loads go to
+//! `shared/scripts/added/`, where nothing runs them by itself.
 //! A Lua stage's sprites are also built as stage props (`stage.rs`); its
 //! script picks those up by tag instead of making them again.
 
@@ -15,7 +17,7 @@ use std::path::Path;
 use lua2tape::Scope;
 
 use super::chart::SongSource;
-use super::{walk, write_text, Ctx};
+use super::{walk, Ctx};
 
 /// The Lua scripts of the mod at `src`, as (path in the mod, scope).
 pub fn find(src: &Path, songs: &[SongSource]) -> Vec<(String, Scope)> {
@@ -78,9 +80,52 @@ pub fn find_ext(src: &Path, songs: &[SongSource], ext: &str) -> Vec<(String, Sco
     out
 }
 
+/// Scripts many mods share that reach into the engine from Haxe, by a line
+/// only they have, and the same thing written for RM Engine.
+const SHARED: &[(&str, &str)] = &[(
+    "MID-SONG VIDEO BY TECHNIKTIL",
+    r#"// A video over the stage and under the arrows, mid-song. The event's
+// value 1 is the video's name, or "destroy" to end it early.
+let mut playing = none;
+
+fn end_video() {
+    if playing != none {
+        playing.visible = false;
+        playing.remove();
+        playing = none;
+    }
+}
+
+on event(e) {
+    if e.name != "video" {
+        return;
+    }
+    end_video();
+    if e.params.value1 != "destroy" {
+        playing = video.sprite(e.params.value1, #{ camera: cam.hud, front: false, size: [1280, 720] });
+    }
+}
+"#,
+)];
+
+/// How wide a font's letters are, as a part of its size: 0 when they aren't
+/// all the same, None without the font.
+pub fn letter_width(path: &std::path::Path) -> Option<f64> {
+    let bytes = fs::read(path).ok()?;
+    let f = ttf_parser::Face::parse(&bytes, 0).ok()?;
+    let widths: std::collections::BTreeSet<u16> = "iWm.0a ".chars().filter_map(|c| f.glyph_hor_advance(f.glyph_index(c)?)).collect();
+    let one = widths.first().filter(|_| widths.len() == 1);
+    Some(one.map_or(0.0, |w| (*w as f64 / f.units_per_em().max(1) as f64 * 100000.0).round() / 100000.0))
+}
+
 /// Translate the scripts; returns how many were translated.
 pub fn convert(ctx: &mut Ctx, scripts: &[(String, Scope)]) -> usize {
     let mut done = 0;
+    // What the mod's scripts share (the objects behind `setVar` names).
+    let texts: Vec<String> = scripts.iter().filter_map(|(rel, _)| fs::read(ctx.src.join(rel)).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
+    let mut shared = lua2tape::hx_native::Shared::scan(texts.iter().map(|t| t.as_str()));
+    shared.vcr = letter_width(&ctx.src.join("fonts/vcr.ttf"));
+    let shared = std::rc::Rc::new(shared);
     for (rel, scope) in scripts {
         let path = ctx.src.join(rel);
         let text = match fs::read(&path) {
@@ -90,13 +135,16 @@ pub fn convert(ctx: &mut Ctx, scripts: &[(String, Scope)]) -> usize {
                 continue;
             }
         };
-        match lua2tape::translate(&text, rel, scope) {
+        if let Some((_, tape)) = SHARED.iter().find(|(line, _)| text.contains(line)) {
+            ctx.rm_writes.push((rm_place(rel, scope), format!("// {rel}: a Psych Engine Lua script, written for RM Engine.\n{tape}").into_bytes()));
+            ctx.note("Lua scripts", format!("{rel}: translated (a script RM Engine knows)"));
+            done += 1;
+            continue;
+        }
+        match lua2tape::translate_in(&text, rel, scope, &shared) {
             Ok(t) => {
-                let out = ctx.out.join("scripts/psych").join(format!("{}.tape", &rel[..rel.len() - 4]));
-                if let Err(e) = write_text(&out, &t.tape) {
-                    ctx.note("Lua scripts", format!("{rel}: {e}"));
-                    continue;
-                }
+                let dest = rm_place(rel, scope);
+                ctx.rm_writes.push((dest, t.tape.into_bytes()));
                 done += 1;
                 let mut line = format!("{rel}: translated");
                 if !t.callbacks.is_empty() {
@@ -114,6 +162,25 @@ pub fn convert(ctx: &mut Ctx, scripts: &[(String, Scope)]) -> usize {
         }
     }
     done
+}
+
+/// Where a script goes in the RM mod (see the module docs).
+pub fn rm_place(rel: &str, scope: &Scope) -> String {
+    let stem = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+    let dir = rel.split('/').next().unwrap_or("").to_lowercase();
+    match scope {
+        Scope::Song(s) => format!("songs/{s}/{stem}.tape"),
+        Scope::Stage(s) => format!("stages/{s}/{stem}.tape"),
+        Scope::Character(c) => format!("characters/{c}/{stem}.tape"),
+        Scope::Songs(_) if dir == "custom_notetypes" => format!("notes/{stem}/{stem}.tape"),
+        Scope::Songs(_) => format!("events/{stem}/{stem}.tape"),
+        Scope::Global => format!("shared/scripts/{stem}.tape"),
+        Scope::Added => {
+            let r = rel.strip_prefix("scripts/").unwrap_or(rel);
+            format!("shared/scripts/added/{}.tape", r.rsplit_once('.').map_or(r, |(s, _)| s))
+        }
+    }
 }
 
 /// The string arguments of each call to `func` in Lua source (calls whose

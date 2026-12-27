@@ -94,7 +94,7 @@ pub const BUILTIN_TEXTURE_SIZE: u32 = 0;
 pub const BUILTIN_SCREEN: u32 = 8;
 pub const BUILTIN_CAMERA: u32 = 16;
 pub const BUILTIN_FRAME: u32 = 32;
-pub const BUILTIN_SIZE: u32 = 48;
+pub const BUILTIN_SIZE: u32 = 64;
 
 /// Codename's camera helpers. Its cameras draw into a texture sized to their
 /// view (`_camSize` is the whole texture), so the mapping is the identity.
@@ -154,7 +154,7 @@ static RE_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#[
 static RE_PRECISION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bprecision\s+(lowp|mediump|highp)\s+\w+\s*;").unwrap());
 static RE_ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+uniform[ \t]*$").unwrap());
 static RE_UNIFORM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\buniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*;").unwrap());
+    LazyLock::new(|| Regex::new(r"\buniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*(?:=[^;]*)?;").unwrap());
 static RE_SAMPLER_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsampler2D\b").unwrap());
 static RE_TEXCALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(texture2D|texture)\s*\(").unwrap());
 static RE_PRAGMA_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+header[^\n]*").unwrap());
@@ -251,14 +251,19 @@ fn move_global_inits(s: &str) -> String {
         }
         out.push_str(line);
     }
-    if inits.is_empty() {
+    first_in_main(out, &inits)
+}
+
+/// `lines` put first thing in the shader's `main`.
+fn first_in_main(out: String, lines: &[String]) -> String {
+    if lines.is_empty() {
         return out;
     }
     static MAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"void\s+main\s*\(\s*(?:void)?\s*\)\s*\{").unwrap());
     match MAIN.find(&out) {
         Some(m) => {
             let at = m.end();
-            format!("{}\n    {}\n{}", &out[..at], inits.join("\n    "), &out[at..])
+            format!("{}\n    {}\n{}", &out[..at], lines.join("\n    "), &out[at..])
         }
         None => out,
     }
@@ -299,6 +304,7 @@ pub fn translate(src: &str, post: bool) -> Translated {
     let mut samplers = vec!["bitmap".to_owned()];
     let mut members = Vec::new();
     let mut bool_defs = Vec::new();
+    let mut bool_inits = Vec::new();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     let mut block_at = None;
@@ -316,7 +322,14 @@ pub fn translate(src: &str, post: bool) -> Translated {
             }
             "bool" => {
                 members.push(format!("int _rm_b_{name}{arr};"));
-                bool_defs.push(format!("#define {name} (_rm_b_{name} != 0)"));
+                // A function parameter of the same name hides the uniform, which a
+                // `#define` can't do: a variable set first thing in `main` can.
+                if Regex::new(&format!(r"\bbool\s+{name}\s*[,)]")).unwrap().is_match(&s) {
+                    bool_defs.push(format!("bool {name};"));
+                    bool_inits.push(format!("{name} = (_rm_b_{name} != 0);"));
+                } else {
+                    bool_defs.push(format!("#define {name} (_rm_b_{name} != 0)"));
+                }
             }
             "bvec2" | "bvec3" | "bvec4" => {
                 let n = &ty[1..];
@@ -341,6 +354,8 @@ pub fn translate(src: &str, post: bool) -> Translated {
         None => s = s.replacen("\u{1}HEADER\u{1}", &format!("\u{1}HEADER\u{1}{block}"), 1),
     }
 
+    s = first_in_main(s, &bool_inits);
+
     // Samplers are ids now; texture reads go through `_rm_tex`.
     s = RE_SAMPLER_TYPE.replace_all(&s, "int").into_owned();
     s = RE_TEXCALL.replace_all(&s, "_rm_tex(").into_owned();
@@ -361,9 +376,9 @@ pub fn translate(src: &str, post: bool) -> Translated {
          layout(set = 0, binding = 1) uniform sampler _rm_smp;\n",
     );
     header.push_str(if post {
-        "layout(set = 1, binding = 0, std140) uniform _RmBuiltin {\n    vec2 openfl_TextureSize;\n    vec2 uScreenResolution;\n    vec4 uCameraBounds;\n    vec4 uFrameBounds;\n};\n"
+        "layout(set = 1, binding = 0, std140) uniform _RmBuiltin {\n    vec2 openfl_TextureSize;\n    vec2 uScreenResolution;\n    vec4 uCameraBounds;\n    vec4 uFrameBounds;\n    float _rm_drawn;\n};\n"
     } else {
-        "layout(set = 1, binding = 0, std140) uniform _RmBuiltin {\n    vec2 openfl_TextureSize;\n};\n"
+        "layout(set = 1, binding = 0, std140) uniform _RmBuiltin {\n    vec2 openfl_TextureSize;\n    vec2 _rm_p0;\n    vec4 _rm_p1;\n    vec4 _rm_p2;\n    float _rm_drawn;\n};\n"
     });
     for i in 1..samplers.len() {
         header.push_str(&format!("layout(set = 1, binding = {}) uniform texture2D _rm_t{i};\n", i + 1));
@@ -372,8 +387,11 @@ pub fn translate(src: &str, post: bool) -> Translated {
     for i in 1..samplers.len() {
         header.push_str(&format!("    if (id == {i}) c = textureLod(sampler2D(_rm_t{i}, _rm_smp), uv, 0.0); else\n"));
     }
+    header.push_str("    c = textureLod(sampler2D(_rm_t0, _rm_smp), uv, 0.0);\n");
+    // What a camera drew is premultiplied already.
+    header.push_str("    if (id == 0 && _rm_drawn > 0.5) return c;\n");
     header.push_str(
-        "    c = textureLod(sampler2D(_rm_t0, _rm_smp), uv, 0.0);\n    return vec4(c.rgb * c.a, c.a);\n}\n\
+        "    return vec4(c.rgb * c.a, c.a);\n}\n\
          vec4 _rm_tex(int id, vec2 uv, float bias) { return _rm_tex(id, uv); }\n\
          vec4 flixel_texture2D(int id, vec2 coord) {\n\
          \x20   vec4 color = _rm_tex(id, coord);\n\
@@ -462,6 +480,14 @@ fn flatten(module: &naga::Module, ty: naga::Handle<naga::Type>, name: &str, offs
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_parameter_hides_a_bool_uniform() {
+        let src = "#pragma header\nuniform bool useMask;\nfloat f(vec2 p, bool useMask) { return useMask == true ? 1.0 : 0.0; }\nvoid main() {\n  gl_FragColor = vec4(f(openfl_TextureCoordv, useMask));\n}\n";
+        let out = super::translate(src, false).source;
+        assert!(out.contains("useMask = (_rm_b_useMask != 0);"), "{out}");
+        super::reflect(&out).unwrap();
+    }
+
     #[test]
     fn global_inits_move_into_main() {
         let src = "#pragma header\nfloat K = 1.5;\nvec2 fragCoord = openfl_TextureCoordv * openfl_TextureSize;\nvoid main() {\n  gl_FragColor = vec4(fragCoord, K, 1.0);\n}\n";

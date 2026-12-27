@@ -129,7 +129,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Option<T> 
 
 /// Every playable character, sorted by id.
 pub fn list_players(assets: &Assets) -> Vec<PlayerData> {
-    let dir = assets.root().join("data").join("players");
+    let dir = assets.data_dir().join("players");
     let mut out: Vec<PlayerData> = funkin_core::vfs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -148,7 +148,7 @@ pub fn list_players(assets: &Assets) -> Vec<PlayerData> {
 }
 
 pub fn load_style(assets: &Assets, id: &str) -> FreeplayStyle {
-    let path = assets.root().join("data").join("ui").join("freeplay").join("styles").join(format!("{id}.json"));
+    let path = assets.data_dir().join("ui").join("freeplay").join("styles").join(format!("{id}.json"));
     read_json(&path).unwrap_or_default()
 }
 

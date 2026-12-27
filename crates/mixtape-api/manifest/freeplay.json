@@ -1,0 +1,9 @@
+{
+  "namespace": "freeplay",
+  "doc": "Freeplay, for its DJ and backing card scripts.",
+  "items": [
+    {"name": "character", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "Whose Freeplay it is.", "from": {"vslice": ["currentCharacter"]}},
+    {"name": "has_new_character", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "A character was unlocked and not seen yet.", "from": {"vslice": ["PlayerRegistry.hasNewCharacter()"]}},
+    {"name": "dj_text", "kind": "fn", "args": [{"name": "number", "type": "int"}], "type": "string", "status": "native", "doc": "One of the character's scrolling texts (1 to 3).", "from": {"vslice": ["getFreeplayDJText"]}}
+  ]
+}

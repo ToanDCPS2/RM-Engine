@@ -60,7 +60,39 @@ enum Newgrounds {
     Animated(TexId),
 }
 
+/// A mod's `shared/title.json`: where the title screen's parts go, the menu
+/// music's tempo and how its girlfriend dances. Anything left out is the base game's.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct TitleLayout {
+    logo: Option<[f32; 2]>,
+    girlfriend: Option<[f32; 2]>,
+    enter: Option<[f32; 2]>,
+    pub bpm: Option<f64>,
+    /// A picture behind everything.
+    background: Option<String>,
+    /// Frames of each dance step.
+    dance_left: Option<Vec<i32>>,
+    dance_right: Option<Vec<i32>>,
+    /// One idle played every beat instead of two dance steps.
+    idle: bool,
+}
+
+impl TitleLayout {
+    pub fn load(assets: &Assets) -> Self {
+        let path = assets.root.join("shared/title.json");
+        let Ok(text) = funkin_core::vfs::read_to_string(&path) else { return Self::default() };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("{}: {e}", path.display());
+            Self::default()
+        })
+    }
+}
+
 pub struct Title {
+    /// The menu music's tempo.
+    bpm: f64,
+    background: Option<Actor>,
     logo: Actor,
     gf: Actor,
     press: Actor,
@@ -101,12 +133,13 @@ pub struct Title {
 impl Title {
     pub fn new(gfx: &mut Gfx, assets: &Assets) -> Result<Self, String> {
         let mut logo = Actor::animated(gfx, assets, "logoBl", "sparrow", "default:logoBumpin", None, &[anim("bump", "logo bumpin", 24.0, true, &[])], true)?;
-        logo.x = -150.0;
-        logo.y = -100.0;
+        let layout = TitleLayout::load(assets);
+        [logo.x, logo.y] = layout.logo.unwrap_or([-150.0, -100.0]);
         logo.play("bump", true, false);
 
-        let left: Vec<i32> = std::iter::once(30).chain(0..=14).collect();
-        let right: Vec<i32> = (15..=29).collect();
+        let left: Vec<i32> = layout.dance_left.unwrap_or_else(|| std::iter::once(30).chain(0..=14).collect());
+        let right: Vec<i32> = layout.dance_right.unwrap_or_else(|| (15..=29).collect());
+        let (left, right) = if layout.idle { (vec![], vec![]) } else { (left, right) };
         let mut gf = Actor::animated(
             gfx,
             assets,
@@ -117,8 +150,7 @@ impl Title {
             &[anim("danceLeft", "gfDance", 24.0, false, &left), anim("danceRight", "gfDance", 24.0, false, &right)],
             true,
         )?;
-        gf.x = VIEW_W * 0.4;
-        gf.y = VIEW_H * 0.07;
+        [gf.x, gf.y] = layout.girlfriend.unwrap_or([VIEW_W * 0.4, VIEW_H * 0.07]);
 
         let mut press = Actor::animated(
             gfx,
@@ -130,8 +162,7 @@ impl Title {
             &[anim("idle", "Idle", 24.0, true, &[]), anim("press", "Confirm", 24.0, true, &[])],
             true,
         )?;
-        press.x = 100.0;
-        press.y = VIEW_H * 0.8;
+        [press.x, press.y] = layout.enter.unwrap_or([100.0, VIEW_H * 0.8]);
         press.play("idle", true, false);
 
         let roll = random();
@@ -144,7 +175,7 @@ impl Title {
         };
 
         // `getIntroTextShit`: a random line of introText.txt split on "--".
-        let text = funkin_core::vfs::read_to_string(&assets.root.join("data").join("introText.txt")).unwrap_or_default();
+        let text = funkin_core::vfs::read_to_string(&assets.data_dir().join("introText.txt")).unwrap_or_default();
         let options: Vec<Vec<String>> = text
             .lines()
             .map(|l| l.trim_end_matches('\r'))
@@ -158,6 +189,8 @@ impl Title {
         };
 
         Ok(Self {
+            bpm: layout.bpm.filter(|b| *b > 0.0).unwrap_or(MENU_BPM),
+            background: layout.background.and_then(|b| Actor::image(gfx, assets, "background", &format!("default:{b}"), None, true).ok()),
             logo,
             gf,
             press,
@@ -318,7 +351,7 @@ impl Title {
                 self.wipe_in = true;
                 music.stop(audio);
                 let i = NEXT_VIDEO.fetch_add(1, Ordering::Relaxed) % ATTRACT_VIDEOS.len();
-                let path = assets.root.join("videos").join("videos").join(format!("{}.mp4", ATTRACT_VIDEOS[i]));
+                let path = assets.shared("videos").join("videos").join(format!("{}.mp4", ATTRACT_VIDEOS[i]));
                 match funkin_core::vfs::read(&path).map_err(|e| e.to_string()).and_then(Video::open) {
                     Ok(video) => self.attract = Some(Attract { video, hold: 0.0, pie: None, pie_amount: -1.0, done: false }),
                     Err(e) => {
@@ -352,7 +385,7 @@ impl Title {
         self.gf.update(dt);
         self.press.update(dt);
 
-        let bpm = if self.cheat_active { RINGTONE_BPM } else { MENU_BPM };
+        let bpm = if self.cheat_active { RINGTONE_BPM } else { self.bpm };
         let beat = (music_ms.max(0.0) / (60000.0 / bpm)).floor() as i64;
         if self.beat_resync {
             // Wait for the new track's clock (it starts near 0).
@@ -471,6 +504,9 @@ impl Title {
                     gfx.set_shader(None);
                 }
             };
+            if let Some(b) = &self.background {
+                with(gfx, shader, b);
+            }
             with(gfx, shader, &self.logo);
             with(gfx, shader, &self.gf);
             with(gfx, shader, &self.press);

@@ -59,7 +59,7 @@ impl Save {
     }
 
     pub fn is_seen(&self, id: &str) -> bool {
-        self.characters_seen.iter().any(|c| c == id)
+        unlocked_from_start(id) || self.characters_seen.iter().any(|c| c == id)
     }
 
     pub fn add_seen(&mut self, id: &str) {
@@ -67,4 +67,13 @@ impl Save {
             self.characters_seen.push(id.to_owned());
         }
     }
+}
+
+/// Preview builds only: Pico is there from the start instead of after Weekend 1,
+/// so nobody has to unlock him again for every preview. Set it to `false` to
+/// lock him again; saves don't record him as seen because of this.
+const PICO_FROM_START: bool = true;
+
+pub fn unlocked_from_start(id: &str) -> bool {
+    PICO_FROM_START && id == "pico"
 }

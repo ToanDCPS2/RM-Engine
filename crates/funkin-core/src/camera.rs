@@ -14,12 +14,15 @@ const MAX_RELATIVE_CAM_ZOOM: f64 = 1.35;
 
 /// Whether `FlxEase` has a function of this exact name (`Reflect.field`);
 /// song events with any other ease do nothing.
+pub const EASES: [&str; 12] = ["quad", "cube", "quart", "quint", "smoothStep", "smootherStep", "sine", "bounce", "circ", "expo", "back", "elastic"];
+
+/// Is `name` a curve [`ease`] knows?
 pub fn ease_exists(name: &str) -> bool {
     if name == "linear" {
         return true;
     }
     let Some(base) = ["InOut", "In", "Out"].iter().find_map(|d| name.strip_suffix(d)) else { return false };
-    matches!(base, "quad" | "cube" | "quart" | "quint" | "smoothStep" | "smootherStep" | "sine" | "bounce" | "circ" | "expo" | "back" | "elastic")
+    EASES.contains(&base)
 }
 
 /// Port of the `FlxEase` functions used by song events.
@@ -142,10 +145,35 @@ pub struct GameCamera {
     /// `camHUD.shake(...)`: (intensity, seconds left), and this frame's offset.
     hud_shake: Option<(f64, f64)>,
     pub hud_shake_offset: [f64; 2],
+    /// How far the world camera may show (`min_x, min_y, max_x, max_y`; an
+    /// endless side is infinite), and the size of its picture.
+    pub limits: [f64; 4],
+    pub picture: [f64; 2],
     /// `FlxCamera.targetOffset`: added to the follow point.
     pub target_offset: [f64; 2],
     /// `FlxCamera.followLerp` (per 60 fps frame).
     pub follow_rate: f64,
+    /// How fast the world and HUD zoom ease back after a bop, per second
+    /// (an RM stage's `zoom_return`; V-Slice's ×0.95 per frame by default).
+    pub zoom_return: f64,
+    pub hud_zoom_return: f64,
+    /// The song's playback speed, and whether following catches up faster
+    /// with it (an RM stage's `follow_scales_with_rate`).
+    pub playback_rate: f64,
+    pub follow_scales_with_rate: bool,
+    /// An RM stage's bop: add `world` to the zoom instead of multiplying,
+    /// the cap (`absolute`/`relative`/`plus`, zoom), and whether bops have
+    /// started (`first_hit` stages wait for the first note).
+    pub bop_add: bool,
+    pub bop_cap: (String, f64),
+    /// Zooms that are set stay (the stage's `holds_zoom`), and whether one was.
+    pub zoom_holds: bool,
+    pub zoom_held: bool,
+    pub bops_started: bool,
+    /// How strong the bops are (`cam.bop_strength`): 1 is as the stage or chart sets them.
+    pub bop_strength: f64,
+    /// How fast a zoom eases back (`cam.zoom_decay`): 1 is the stage's own speed.
+    pub zoom_decay: f64,
     /// `camGame.angle` (degrees, about the screen centre) and `camGame.x / y`
     /// (where the view sits on the screen), as scripts set them.
     pub angle: f64,
@@ -178,8 +206,21 @@ impl GameCamera {
             shake_offset: [0.0; 2],
             hud_shake: None,
             hud_shake_offset: [0.0; 2],
+            limits: [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY],
+            picture: [view_w, view_h],
             target_offset: [0.0; 2],
             follow_rate: DEFAULT_CAMERA_FOLLOW_RATE,
+            zoom_return: crate::rmformat::stage::ZOOM_RETURN_VSLICE,
+            hud_zoom_return: crate::rmformat::stage::ZOOM_RETURN_VSLICE,
+            playback_rate: 1.0,
+            follow_scales_with_rate: false,
+            bop_add: false,
+            zoom_holds: false,
+            zoom_held: false,
+            bop_cap: ("relative".into(), MAX_RELATIVE_CAM_ZOOM),
+            bops_started: true,
+            bop_strength: 1.0,
+            zoom_decay: 1.0,
             angle: 0.0,
             offset: [0.0; 2],
             hud_angle: 0.0,
@@ -189,6 +230,12 @@ impl GameCamera {
     }
 
     /// Effective game camera zoom (`currentCameraZoom * cameraBopMultiplier`).
+    /// Set the zoom a script asks for (stops a running zoom tween).
+    pub fn set_zoom_now(&mut self, z: f64) {
+        self.current_zoom = z;
+        self.zoom_tween = None;
+    }
+
     pub fn zoom(&self) -> f64 {
         self.current_zoom * self.bop_multiplier
     }
@@ -222,6 +269,7 @@ impl GameCamera {
     /// `ZoomCamera`: `direct` zooms relative to 1.0, otherwise relative to the stage zoom.
     pub fn zoom_to(&mut self, zoom: f64, direct: bool, duration_sec: f64, ease_name: &str) {
         let target = zoom * if direct { 1.0 } else { self.stage_zoom };
+        self.zoom_held = self.zoom_holds;
         if duration_sec <= 0.0 {
             self.zoom_tween = None;
             self.current_zoom = target;
@@ -252,15 +300,41 @@ impl GameCamera {
 
     /// Called on every conductor step (port of the bop in `PlayState.onStepHit`/`onBeatHit`).
     pub fn on_step(&mut self, step: i64) {
-        if self.zoom_rate <= 0.0 || self.hud_zoom >= MAX_RELATIVE_CAM_ZOOM {
+        if self.zoom_rate <= 0.0 || !self.bops_started {
+            return;
+        }
+        let capped = match self.bop_cap.0.as_str() {
+            "absolute" => self.zoom() >= self.bop_cap.1,
+            "plus" => self.zoom() >= self.stage_zoom + self.bop_cap.1,
+            // V-Slice checks the HUD zoom against 1.35.
+            _ => self.hud_zoom >= self.bop_cap.1,
+        };
+        if capped {
             return;
         }
         let period = self.zoom_rate * STEPS_PER_BEAT;
         let s = step as f64 + self.zoom_rate_offset * STEPS_PER_BEAT;
         if s.rem_euclid(period) == 0.0 {
-            self.bop_multiplier = self.bop_intensity;
-            self.hud_zoom += self.hud_zoom_intensity;
+            self.bop_multiplier = if self.bop_add {
+                // Psych: the zoom grows by a fixed amount.
+                self.bop_multiplier + (self.bop_intensity - 1.0) * self.bop_strength / self.current_zoom.max(1e-6)
+            } else {
+                1.0 + (self.bop_intensity - 1.0) * self.bop_strength
+            };
+            self.hud_zoom += self.hud_zoom_intensity * self.bop_strength;
         }
+    }
+
+    /// Use an RM stage's bop settings.
+    pub fn apply_bop(&mut self, b: &crate::rmformat::stage::Bop) {
+        self.zoom_rate = b.every;
+        self.bop_intensity = 1.0 + b.world;
+        self.hud_zoom_intensity = b.hud;
+        self.bop_add = b.mode == "add";
+        self.bop_cap = (b.cap.kind.clone(), b.cap.zoom);
+        self.bops_started = b.starts != "first_hit";
+        self.zoom_holds = b.holds_zoom;
+        self.zoom_held = false;
     }
 
     /// `FlxCamera.shake(intensity, duration)`: jitter by up to `intensity` of the view size.
@@ -307,11 +381,12 @@ impl GameCamera {
     /// Per-frame update (decay of bops, follow lerp, tweens).
     pub fn update(&mut self, elapsed: f64) {
         self.update_shake(elapsed);
-        let dt = elapsed * 60.0;
-        let decay = 0.95f64.powf(dt);
-        if self.zoom_rate > 0.0 {
+        let decay = (-self.zoom_return * self.zoom_decay * elapsed).exp();
+        let hud_decay = (-self.hud_zoom_return * self.zoom_decay * elapsed).exp();
+        // (Psych's zoom stays put until its bops have started.)
+        if self.zoom_rate > 0.0 && (!self.bop_add || self.bops_started) {
             self.bop_multiplier = 1.0 + (self.bop_multiplier - 1.0) * decay;
-            self.hud_zoom = self.hud_zoom_base + (self.hud_zoom - self.hud_zoom_base) * decay;
+            self.hud_zoom = self.hud_zoom_base + (self.hud_zoom - self.hud_zoom_base) * hud_decay;
         }
         if let Some(t) = &mut self.zoom_tween {
             t.elapsed += elapsed;
@@ -319,8 +394,38 @@ impl GameCamera {
             if t.done() {
                 self.zoom_tween = None;
             }
+        } else if self.bop_add && self.bops_started && !self.zoom_held {
+            // Psych's `camZooming`: once bops have started, the zoom a script
+            // set eases back to the stage's.
+            self.current_zoom = self.stage_zoom + (self.current_zoom - self.stage_zoom) * decay;
         }
-        self.update_follow(elapsed, self.follow_rate);
+        let rate = if self.follow_scales_with_rate { (self.follow_rate * self.playback_rate).min(1.0) } else { self.follow_rate };
+        self.update_follow(elapsed, rate);
+    }
+
+    /// Keep `target`'s box (x, y, w, h) inside `still` (x, y, w, h of the
+    /// picture), sliding `rate` of the way per 60 fps frame; then the limits.
+    pub fn track(&mut self, target: [f64; 4], still: [f64; 4], rate: f64, elapsed: f64) {
+        let k = 1.0 - (1.0 - rate.clamp(0.0, 1.0)).powf(elapsed * 60.0);
+        for i in 0..2 {
+            // The scroll of a camera as big as its picture; ours is the whole screen's.
+            let shift = (self.picture[i] - [self.view_w, self.view_h][i]) / 2.0;
+            let mut to = self.scroll[i] - shift;
+            to = to.min(target[i] - still[i]).max(target[i] + target[i + 2] - still[i] - still[i + 2]);
+            self.scroll[i] += (to + shift - self.scroll[i]) * k;
+        }
+        self.keep_in_limits();
+    }
+
+    /// `FlxCamera.updateScroll`'s bounds.
+    pub fn keep_in_limits(&mut self) {
+        let z = self.zoom();
+        for i in 0..2 {
+            let shift = (self.picture[i] - [self.view_w, self.view_h][i]) / 2.0;
+            let room = (z - 1.0) * self.picture[i] / (2.0 * z);
+            let (lo, hi) = (self.limits[i] - room, self.limits[i + 2] + room - self.picture[i]);
+            self.scroll[i] = (self.scroll[i] - shift).min(hi).max(lo) + shift;
+        }
     }
 
     /// Move towards the follow point: its tween if one is running, else

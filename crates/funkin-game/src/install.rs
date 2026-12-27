@@ -370,7 +370,8 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
         st.set_note(&name);
         let out = match (kind, root.engine) {
             (ModKind::Rm, _) => staged.clone(),
-            (ModKind::VSlice, _) => crate::rm_mod::convert_vslice(&staged, &st.convert).map_err(|e| format!("converting {name}: {e}"))?.dir,
+            (ModKind::OldConverted, _) => return Err(format!("{name} was converted by an older RM Engine: install the original mod instead")),
+            (ModKind::VSlice | ModKind::OldRm, _) => crate::rm_mod::convert_vslice(&staged, &st.convert).map_err(|e| format!("converting {name}: {e}"))?.dir,
             (ModKind::Psych, _) | (ModKind::Unknown, Engine::Psych) => {
                 let o = crate::psych::convert_mod(&staged, assets_root, &st.convert).map_err(|e| format!("converting {name}: {e}"))?;
                 notes.push(format!("{name} was converted from Psych Engine: conversion-report.txt in the mod lists what was translated and what was left out."));

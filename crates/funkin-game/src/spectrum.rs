@@ -1,14 +1,19 @@
 //! A small spectrum analyser for the A-Bot speaker's visualizer, modelled on
 //! `funkin.vis.dsp.SpectralAnalyzer` as `ABotVis` configures it: 7 log-spaced bars
-//! from 10 Hz to 22 kHz, a 256-point FFT, levels mapped from -65..-25 dB to 0..1.
+//! up to 22 kHz. Tuned by ear and by `vis_levels` over the Weekend 1 songs: a
+//! 2048-point FFT (so the low bars each get their own bins), bars from 50 Hz,
+//! a pink-noise tilt, and levels mapped from -48..3 dB, so the bass bars peak
+//! only on the loud hits instead of sitting at the top.
 
 use crate::audio::Pcm;
 
-const FFT_N: usize = 256;
-const MIN_DB: f32 = -65.0;
-const MAX_DB: f32 = -25.0;
-const MIN_FREQ: f32 = 10.0;
+const FFT_N: usize = 2048;
+const MIN_DB: f32 = -48.0;
+const MAX_DB: f32 = 3.0;
+const MIN_FREQ: f32 = 50.0;
 const MAX_FREQ: f32 = 22000.0;
+/// Treble boost, dB per octave.
+const TILT_DB: f32 = 5.0;
 /// Largest change of a bar level per update (`maxDelta`).
 const MAX_DELTA: f32 = 0.1;
 
@@ -86,9 +91,42 @@ impl<const BARS: usize> Analyzer<BARS> {
             let k0 = ((lo / bin_hz).floor() as usize).clamp(1, FFT_N / 2 - 1);
             let k1 = ((hi / bin_hz).ceil() as usize).clamp(k0, FFT_N / 2 - 1);
             let peak = (k0..=k1).map(mag).fold(0.0f32, f32::max);
-            let db = 20.0 * peak.max(1e-9).log10();
+            // Music has far more energy low down: a pink-noise tilt (dB per
+            // octave above the lowest bar's) keeps every bar moving.
+            let octaves = ((lo * hi).sqrt() / MIN_FREQ).log2();
+            let db = 20.0 * peak.max(1e-9).log10() + TILT_DB * octaves;
             let target = ((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0);
             *level += (target - *level).clamp(-MAX_DELTA, MAX_DELTA);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How often each bar sits at each of its 7 heights over a whole song
+    /// (`RM_VIS_SONG=path/to/Inst.ogg cargo test vis_levels -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn vis_levels() {
+        let path = std::env::var("RM_VIS_SONG").expect("RM_VIS_SONG");
+        let pcm = Pcm::load_ogg(std::path::Path::new(&path)).unwrap();
+        let mut a = Analyzer::<7>::default();
+        let mut hist = [[0u32; 7]; 7];
+        let len_ms = pcm.frames() as f64 / pcm.rate as f64 * 1000.0;
+        let mut t = 0.0;
+        while t < len_ms {
+            a.update(&pcm, t);
+            for (b, l) in a.levels.iter().enumerate() {
+                hist[b][((l * 6.0).round() as usize).min(6)] += 1;
+            }
+            t += 1000.0 / 60.0;
+        }
+        for (b, h) in hist.iter().enumerate() {
+            let n: u32 = h.iter().sum();
+            let pct: Vec<String> = h.iter().map(|c| format!("{:3}", c * 100 / n)).collect();
+            println!("bar {b}: {}", pct.join(" "));
         }
     }
 }

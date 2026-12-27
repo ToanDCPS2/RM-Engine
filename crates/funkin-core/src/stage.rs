@@ -2,7 +2,7 @@
 //! Ports of `StageData.hx` and `CharacterData.hx`.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::song::{read_json, SongError};
 
@@ -61,6 +61,9 @@ pub struct AnimationData {
     /// Texture atlases: `framelabel` (default) or `symbol`.
     #[serde(default)]
     pub anim_type: Option<String>,
+    /// RM: the offset used instead when the character is mirrored (`other_side: mirror`).
+    #[serde(default, rename = "rmOffsetMirrored", skip_serializing_if = "Option::is_none")]
+    pub offsets_mirrored: Option<[f64; 2]>,
 }
 
 /// Port of `CharacterData`.
@@ -103,8 +106,28 @@ pub struct CharacterData {
     /// default) or `bounds`; empty for other characters.
     #[serde(default)]
     pub codename_atlas: String,
+    /// From an RM `character.json`: `mirror` or `keep` (the default) on the
+    /// side the art doesn't face.
+    #[serde(default = "keep_side", rename = "rmOtherSide")]
+    pub rm_other_side: String,
+    /// From an RM `character.json`: which way the art faces, if it says.
+    #[serde(default, rename = "rmFaces")]
+    pub rm_faces: Option<String>,
+    /// From an RM `character.json`: camera drift (scroll factor).
+    #[serde(default = "ones", rename = "rmParallax")]
+    pub rm_parallax: [f64; 2],
+    /// RM `sing.interrupts`: a sung note cuts off an animation still playing.
+    #[serde(default, rename = "rmSingInterrupts")]
+    pub rm_sing_interrupts: bool,
+    /// RM `hitbox`: corner from the feet, then size.
+    #[serde(default, rename = "rmHitbox")]
+    pub rm_hitbox: Option<[f64; 4]>,
     #[serde(skip)]
     pub id: String,
+}
+
+fn keep_side() -> String {
+    "keep".into()
 }
 
 /// Port of `CharacterDeathData`.
@@ -141,6 +164,22 @@ pub struct StageCharacter {
     pub scale: f64,
     #[serde(default = "ones")]
     pub scroll: [f64; 2],
+    /// From an RM `stage.json`: the slot's camera node, when it's a fixed
+    /// point rather than the character's middle plus `camera_offsets`.
+    #[serde(default, rename = "rmCameraNode", skip_serializing_if = "Option::is_none")]
+    pub rm_camera_node: Option<[f64; 2]>,
+}
+
+/// A camera node an RM stage adds (beyond `player`/`opponent`/`spectator`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CameraNode {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+fn zoom_return() -> [f64; 2] {
+    [crate::rmformat::stage::ZOOM_RETURN_VSLICE; 2]
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -231,22 +270,150 @@ pub struct StageData {
     /// Asset library for the stage's images (e.g. `week1`).
     #[serde(default)]
     pub directory: Option<String>,
+    /// RM stage camera options: follow speed (1 = normal), whether it speeds
+    /// up with the song, how fast world and HUD zoom ease back (per second),
+    /// and the stage's own camera nodes.
+    #[serde(default = "one", rename = "rmFollowSpeed")]
+    pub rm_follow_speed: f64,
+    #[serde(default, rename = "rmFollowScalesWithRate")]
+    pub rm_follow_scales_with_rate: bool,
+    #[serde(default = "zoom_return", rename = "rmZoomReturn")]
+    pub rm_zoom_return: [f64; 2],
+    #[serde(default, rename = "rmCameraNodes")]
+    pub rm_camera_nodes: Vec<CameraNode>,
+    /// An RM stage's camera bop (none: the engine's usual bop).
+    #[serde(default, rename = "rmCameraBop", skip_serializing_if = "Option::is_none")]
+    pub rm_camera_bop: Option<crate::rmformat::stage::Bop>,
     #[serde(skip)]
     pub id: String,
 }
 
-/// Load `data/stages/<id>.json`.
+/// An image named in a thing's file: in the thing's own folder (`dir`) if
+/// it's there, as a root path (`/stages/x/bg`); otherwise as written (a root
+/// path already, or a key in `shared/images/`).
+fn own_path(asset_root: &Path, dir: &str, image: &str) -> String {
+    if image.starts_with('/') || image.starts_with('#') || image.is_empty() {
+        return image.to_owned();
+    }
+    let key = image.split_once(':').map_or(image, |(_, k)| k);
+    let at = asset_root.join(dir).join(key);
+    if crate::vfs::is_file(&at.with_extension("png")) || crate::vfs::is_file(&PathBuf::from(format!("{}.png", at.display()))) || crate::vfs::is_dir(&at) {
+        format!("/{dir}/{key}")
+    } else {
+        image.to_owned()
+    }
+}
+
+/// Where an RM stage file would be: `stages/<id>/stage.json`.
+pub fn rm_stage_path(asset_root: &Path, id: &str) -> std::path::PathBuf {
+    asset_root.join("stages").join(id).join("stage.json")
+}
+
+thread_local! {
+    /// A stage being edited, played in place of another (the stage editor's
+    /// "Test with song"): the stage id it stands in for, its own id, and the stage.
+    static STAGE_OVERRIDE: std::cell::RefCell<Option<(String, String, crate::rmformat::stage::Stage)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Load `stage` (stage `own_id`) whenever stage `instead_of` is loaded, until cleared.
+pub fn set_stage_override(o: Option<(String, String, crate::rmformat::stage::Stage)>) {
+    STAGE_OVERRIDE.with(|s| *s.borrow_mut() = o);
+}
+
+/// An RM stage as the runtime reads it (V-Slice-shaped JSON), with bare image
+/// names found in the stage's own folder.
+pub fn rm_stage_runtime(asset_root: &Path, id: &str, stage: &crate::rmformat::stage::Stage) -> serde_json::Value {
+    let mut s = stage.clone();
+    let dir = format!("stages/{id}");
+    for l in &mut s.layers {
+        for it in &mut l.items {
+            if let Some(img) = &mut it.image {
+                *img = own_path(asset_root, &dir, img);
+            }
+        }
+    }
+    s.to_runtime()
+}
+
+/// [`rm_stage_runtime`] as stage data.
+pub fn rm_stage_data(asset_root: &Path, id: &str, stage: &crate::rmformat::stage::Stage) -> Result<StageData, String> {
+    let mut d: StageData = serde_json::from_value(rm_stage_runtime(asset_root, id, stage)).map_err(|e| e.to_string())?;
+    d.id = id.to_owned();
+    Ok(d)
+}
+
+/// A stage's data as the runtime reads it, from `stages/<id>/stage.json`
+/// (RM format) when there is one, else `data/stages/<id>.json`.
+pub fn stage_json(asset_root: &Path, id: &str) -> Result<serde_json::Value, SongError> {
+    if let Some(v) = STAGE_OVERRIDE.with(|s| s.borrow().as_ref().filter(|(i, ..)| i == id).map(|(_, own, st)| rm_stage_runtime(asset_root, own, st))) {
+        return Ok(v);
+    }
+    let rm = rm_stage_path(asset_root, id);
+    if crate::vfs::exists(&rm) {
+        let text = crate::vfs::read_to_string(&rm).map_err(|source| SongError::Io { path: rm.clone(), source })?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let s = crate::rmformat::stage::Stage::parse(text).map_err(|message| SongError::Format { path: rm.clone(), message })?;
+        return Ok(rm_stage_runtime(asset_root, id, &s));
+    }
+    read_json(&asset_root.join("data").join("stages").join(format!("{id}.json")))
+}
+
+/// Load a stage (RM `stage.json` or V-Slice `data/stages/<id>.json`).
 pub fn load_stage(asset_root: &Path, id: &str) -> Result<StageData, SongError> {
-    let path = asset_root.join("data").join("stages").join(format!("{id}.json"));
-    let mut s: StageData = read_json(&path)?;
+    let v = stage_json(asset_root, id)?;
+    let mut s: StageData = serde_json::from_value(v).map_err(|e| SongError::Format { path: id.into(), message: e.to_string() })?;
     s.id = id.to_owned();
     Ok(s)
 }
 
-/// Load `data/characters/<id>.json`.
+/// Where an RM character file would be: `characters/<id>/character.json`.
+pub fn rm_character_path(asset_root: &Path, id: &str) -> std::path::PathBuf {
+    asset_root.join("characters").join(id).join("character.json")
+}
+
+/// A character's data as the runtime reads it (V-Slice-shaped JSON), from
+/// `characters/<id>/character.json` (RM format) when there is one, else
+/// `data/characters/<id>.json`.
+pub fn character_json(asset_root: &Path, id: &str) -> Result<serde_json::Value, SongError> {
+    if let Some(v) = CHARACTER_OVERRIDE.with(|s| s.borrow().as_ref().filter(|(i, ..)| i == id).map(|(_, own, c)| rm_character_runtime(asset_root, own, c))) {
+        return Ok(v);
+    }
+    let rm = rm_character_path(asset_root, id);
+    if crate::vfs::exists(&rm) {
+        let text = crate::vfs::read_to_string(&rm).map_err(|source| SongError::Io { path: rm.clone(), source })?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let c = crate::rmformat::character::Character::parse(text).map_err(|message| SongError::Format { path: rm.clone(), message })?;
+        return Ok(rm_character_runtime(asset_root, id, &c));
+    }
+    read_json(&asset_root.join("data").join("characters").join(format!("{id}.json")))
+}
+
+thread_local! {
+    /// A character being edited, played in place of another (the character
+    /// editor's "Test with song"): the id it stands in for, its own id, and the character.
+    static CHARACTER_OVERRIDE: std::cell::RefCell<Option<(String, String, crate::rmformat::character::Character)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Load `character` (id `own_id`) whenever character `instead_of` is loaded, until cleared.
+pub fn set_character_override(o: Option<(String, String, crate::rmformat::character::Character)>) {
+    CHARACTER_OVERRIDE.with(|s| *s.borrow_mut() = o);
+}
+
+/// An RM character as the runtime reads it (V-Slice-shaped JSON), with bare
+/// sheet names found in the character's own folder.
+pub fn rm_character_runtime(asset_root: &Path, id: &str, c: &crate::rmformat::character::Character) -> serde_json::Value {
+    let mut c = c.clone();
+    let dir = format!("characters/{id}");
+    for sh in &mut c.sheets {
+        sh.image = own_path(asset_root, &dir, &sh.image);
+    }
+    c.to_runtime()
+}
+
+/// Load a character (RM `character.json` or V-Slice `data/characters/<id>.json`).
 pub fn load_character(asset_root: &Path, id: &str) -> Result<CharacterData, SongError> {
-    let path = asset_root.join("data").join("characters").join(format!("{id}.json"));
-    let mut c: CharacterData = read_json(&path)?;
+    let v = character_json(asset_root, id)?;
+    let mut c: CharacterData = serde_json::from_value(v).map_err(|e| SongError::Format { path: id.into(), message: e.to_string() })?;
     c.id = id.to_owned();
     Ok(c)
 }

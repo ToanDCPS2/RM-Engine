@@ -1,0 +1,21 @@
+{
+  "namespace": "sound",
+  "doc": "Sound effects and music.",
+  "items": [
+    {"name": "play", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "options", "type": "map", "default": "#{ volume: 1.0 }"}], "type": "sound", "status": "native", "doc": "Play a sound effect (from sounds/).", "example": "sound.play(\"thunder_1\", #{ volume: 0.7 });", "from": {"psych": ["playSound(path, volume, tag)"], "vslice": ["FunkinSound.playOnce(Paths.sound(path), volume)"], "codename": ["FlxG.sound.play(Paths.sound(path), volume)"]}},
+    {"name": "music", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "opts", "type": "#{ volume?, loop? }", "optional": true}], "type": "sound", "status": "native", "doc": "Play music, replacing what's playing.", "from": {"psych": ["playMusic(path, volume, loop)"]}},
+    {"name": "music_track", "kind": "field", "type": "sound", "read_only": true, "status": "native", "doc": "The music playing now.", "from": {"psych": ["stopSound()"]}},
+    {"name": "master_volume", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The game's master volume, 0 to 1.", "from": {}},
+    {"name": "volume", "kind": "field", "on": "sound", "type": "float", "status": "native", "doc": "0 silent to 1 full.", "from": {"psych": ["setSoundVolume(tag, v)"]}},
+    {"name": "time", "kind": "field", "on": "sound", "type": "float", "status": "native", "doc": "Where it's playing, in seconds.", "from": {"psych": ["getSoundTime(tag)"]}},
+    {"name": "pitch", "kind": "field", "on": "sound", "type": "float", "status": "planned", "doc": "Speed and pitch: 1 is normal.", "from": {"psych": ["setSoundPitch(tag, v)"]}},
+    {"name": "stop", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Stop it.", "from": {"psych": ["stopSound(tag)"]}},
+    {"name": "pause", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Pause it.", "from": {}},
+    {"name": "resume", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Carry on after pause.", "from": {}},
+    {"name": "fade", "kind": "fn", "on": "sound", "args": [{"name": "from", "type": "float | none"}, {"name": "to", "type": "float"}, {"name": "time", "type": "time"}], "status": "native", "doc": "Fade the volume (from none: from where it is).", "from": {"psych": ["soundFadeIn(tag, t, from, to)"]}},
+    {"name": "stop_fade", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Stop a fade where it is.", "from": {"psych": ["soundFadeCancel(tag)"]}},
+    {"name": "load", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "opts", "type": "#{ volume?, loop?, done? }", "optional": true}], "type": "sound", "status": "native", "doc": "A sound that stays quiet until its play(). \"@music/name\" takes one from the music folder; none makes an empty one to load() later.", "from": {"psych": ["new FlxSound().loadEmbedded(path)"]}},
+    {"name": "play", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Play it from the start.", "from": {}},
+    {"name": "load", "kind": "fn", "on": "sound", "args": [{"name": "path", "type": "string"}], "status": "native", "doc": "Give it another sound file.", "from": {"psych": ["sound.loadEmbedded(path)"]}}
+  ]
+}

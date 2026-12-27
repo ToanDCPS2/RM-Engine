@@ -1,0 +1,20 @@
+{
+  "namespace": "input",
+  "doc": "Keys and controls. Control names: left, down, up, right, accept, back, pause, reset.",
+  "items": [
+    {"name": "pressed", "kind": "fn", "args": [{"name": "control", "type": "string"}], "type": "bool", "status": "native", "doc": "True while a control is held.", "example": "if input.pressed(\"left\") { ... }", "from": {"psych": ["keyPressed('left')"], "vslice": ["PlayerSettings.player1.controls.NOTE_LEFT"]}},
+    {"name": "just_pressed", "kind": "fn", "args": [{"name": "control", "type": "string"}], "type": "bool", "status": "native", "doc": "True on the frame a control goes down.", "from": {"psych": ["keyJustPressed('accept')"], "vslice": ["controls.ACCEPT"]}},
+    {"name": "released", "kind": "fn", "args": [{"name": "control", "type": "string"}], "type": "bool", "status": "native", "doc": "True on the frame a control comes up.", "from": {"psych": ["keyReleased('left')"]}},
+    {"name": "key", "kind": "fn", "args": [{"name": "key", "type": "string"}], "type": "bool", "status": "native", "doc": "True while a keyboard key is held (\"space\", \"a\", \"f1\", \"shift\" ...).", "from": {"psych": ["keyboardPressed('SPACE')"], "vslice": ["FlxG.keys.pressed.SPACE"]}},
+    {"name": "key_just", "kind": "fn", "args": [{"name": "key", "type": "string"}], "type": "bool", "status": "native", "doc": "True on the frame a keyboard key goes down.", "from": {"psych": ["keyboardJustPressed('SPACE')"], "vslice": ["FlxG.keys.justPressed.SPACE"]}},
+    {"name": "key_released", "kind": "fn", "args": [{"name": "key", "type": "string"}], "type": "bool", "status": "native", "doc": "True on the frame a keyboard key is let go.", "from": {"psych": ["keyboardReleased(key)"]}},
+    {"name": "mouse_x", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The mouse's x on the screen.", "from": {"psych": ["getMouseX()"]}},
+    {"name": "mouse_y", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The mouse's y on the screen.", "from": {}},
+    {"name": "mouse", "kind": "fn", "args": [{"name": "button", "type": "string", "optional": true}], "type": "bool", "status": "native", "doc": "True while a mouse button (left, right, middle) is held.", "from": {"psych": ["mousePressed()"]}},
+    {"name": "mouse_just", "kind": "fn", "args": [{"name": "button", "type": "string", "optional": true}], "type": "bool", "status": "native", "doc": "True on the frame a mouse button is pressed.", "from": {"psych": ["mouseClicked()"]}},
+    {"name": "mouse_released", "kind": "fn", "args": [{"name": "button", "type": "string", "optional": true}], "type": "bool", "status": "native", "doc": "True on the frame a mouse button is let go.", "from": {"psych": ["mouseReleased()"]}},
+    {"name": "mouse_visible", "kind": "field", "type": "bool", "status": "native", "doc": "Show the mouse pointer during the song.", "from": {"psych": ["FlxG.mouse.visible"]}},
+    {"name": "locked", "kind": "field", "type": "bool", "status": "native", "doc": "The player's keys do nothing."},
+    {"name": "key_name", "kind": "fn", "args": [{"name": "control", "type": "string"}], "type": "string", "status": "native", "doc": "The key for a control, to show the player (`\"cutscene_advance\"`)."}
+  ]
+}

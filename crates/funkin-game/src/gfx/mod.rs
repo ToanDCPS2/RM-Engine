@@ -109,6 +109,9 @@ struct GpuTexture {
     /// The same texture sampled nearest-neighbour (antialiasing off), for
     /// smooth textures.
     nearest_group: Option<wgpu::BindGroup>,
+    /// A mipmapped copy sampled trilinear (Options > Mipmaps), made the
+    /// first time it's drawn with mipmaps on.
+    mip_group: Option<wgpu::BindGroup>,
     view: wgpu::TextureView,
     /// The texture itself, when its pixels can be written later ([`Gfx::write_rgba`]).
     writable: Option<wgpu::Texture>,
@@ -271,6 +274,8 @@ pub struct Gfx {
     scope: usize,
     next_scope: usize,
     white: TexId,
+    /// What a shader reads from a picture it was never given (OpenGL: black).
+    black: TexId,
     vertices: Vec<Vertex>,
     batches: Vec<Batch>,
     /// Pipelines that raise / lower the stencil (mask shapes, no colour).
@@ -283,8 +288,30 @@ pub struct Gfx {
     vbuf: wgpu::Buffer,
     vbuf_cap: usize,
     nearest: wgpu::Sampler,
+    /// [`Gfx::mipmapped`]'s downsampling pipeline and its trilinear sampler (made when first needed).
+    mip: Option<(wgpu::RenderPipeline, wgpu::Sampler)>,
+    /// Textures drawn in place of others (same size), while set: see [`Gfx::set_tex_override`].
+    tex_override: Vec<(TexId, TexId)>,
     /// Options > Antialiasing: off samples every texture nearest-neighbour.
     pub antialiasing: bool,
+    /// Options > Mipmaps: art drawn smaller than it is samples a mip chain.
+    pub mipmaps: bool,
+    /// Options > MSAA: samples per pixel for the frame (0 or 1 = off).
+    pub msaa: u32,
+    /// Options > Supersampling: draw the frame at twice the size, then shrink it.
+    pub supersample: bool,
+    /// Options > FXAA: smooth edges in the finished frame.
+    pub fxaa: bool,
+    /// Sample counts the window's format supports (for MSAA).
+    msaa_ok: Vec<u32>,
+    /// The core pipelines again, for a multisampled frame (sample count, draw, mask).
+    core_ms: Option<(u32, Vec<wgpu::RenderPipeline>, [wgpu::RenderPipeline; 2])>,
+    core_layout: wgpu::PipelineLayout,
+    core_shader: wgpu::ShaderModule,
+    /// The frame drawn off screen when MSAA, supersampling or FXAA is on.
+    final_target: Option<FinalTarget>,
+    /// Copying that frame to the window: plain, or through FXAA.
+    blit: Option<[wgpu::RenderPipeline; 2]>,
     /// Options > Performance Mode off: stage, script and camera shaders run
     /// (see `ShaderInst::program`). The engine's own shaders always do.
     pub script_shaders: bool,
@@ -320,6 +347,73 @@ pub struct Gfx {
     no_merge_at: usize,
 }
 
+/// The frame drawn off screen (MSAA, supersampling, FXAA), then copied to the window.
+struct FinalTarget {
+    w: u32,
+    h: u32,
+    samples: u32,
+    /// The single-sample frame (MSAA resolves into it), and its bind group.
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    /// The multisampled colour buffer, with MSAA.
+    ms_view: Option<wgpu::TextureView>,
+    stencil: wgpu::TextureView,
+}
+
+/// The core pipelines (one per blend mode, then the two mask ones) for
+/// targets of `format` with `samples` samples.
+fn make_core(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) -> (Vec<wgpu::RenderPipeline>, [wgpu::RenderPipeline; 2]) {
+    let make_with = |entry: &str, blend: wgpu::BlendState, op: wgpu::StencilOperation, writes: wgpu::ColorWrites| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(stencil_state(op)),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: writes })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let make = |entry: &str, blend: wgpu::BlendState| make_with(entry, blend, wgpu::StencilOperation::Keep, wgpu::ColorWrites::ALL);
+    let comp = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
+    use wgpu::BlendFactor as F;
+    let pipelines = vec![
+        make("fs", wgpu::BlendState::ALPHA_BLENDING),
+        make("fs", wgpu::BlendState { color: comp(F::SrcAlpha, F::One), alpha: comp(F::Zero, F::One) }),
+        make("fs_premul", wgpu::BlendState { color: comp(F::Dst, F::OneMinusSrcAlpha), alpha: comp(F::Zero, F::One) }),
+        // OpenFL's SCREEN: blendFunc(ONE, ONE_MINUS_SRC_COLOR) on premultiplied colour.
+        make("fs_premul", wgpu::BlendState { color: comp(F::One, F::OneMinusSrc), alpha: comp(F::One, F::OneMinusSrcAlpha) }),
+        make(
+            "fs",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent { src_factor: F::SrcAlpha, dst_factor: F::One, operation: wgpu::BlendOperation::ReverseSubtract },
+                alpha: comp(F::Zero, F::One),
+            },
+        ),
+    ];
+    let masks = [
+        make_with("fs_mask", wgpu::BlendState::REPLACE, wgpu::StencilOperation::IncrementClamp, wgpu::ColorWrites::empty()),
+        make_with("fs_mask", wgpu::BlendState::REPLACE, wgpu::StencilOperation::DecrementClamp, wgpu::ColorWrites::empty()),
+    ];
+    (pipelines, masks)
+}
+
 /// One filter pass over the frame: the shader uses (in order) run on either
 /// everything drawn so far, or (`layer`) only the batches since that index,
 /// which are then laid over what was drawn before them (a camera of its own,
@@ -328,6 +422,8 @@ struct Post {
     layer: Option<usize>,
     end: usize,
     draws: Vec<shader::FrameDraw>,
+    /// Where a layer smaller than the canvas goes (its filters see only that part).
+    rect: Option<[f32; 4]>,
 }
 
 /// A step of [`Gfx::present`]'s off-screen work.
@@ -371,6 +467,41 @@ fn shade(i: VsOut) -> vec4<f32> {
 @fragment fn fs_premul(i: VsOut) -> @location(0) vec4<f32> {
     let c = shade(i);
     return vec4<f32>(c.rgb * c.a, c.a);
+}
+// Copying the off-screen frame to the window: plain, or through FXAA
+// (a short version of FXAA 3.11's edge search).
+@fragment fn fs_blit(i: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(tex, smp, i.uv).rgb, 1.0);
+}
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+@fragment fn fs_fxaa(i: VsOut) -> @location(0) vec4<f32> {
+    let px = 1.0 / vec2<f32>(textureDimensions(tex));
+    let uv = i.uv;
+    let rgbM = textureSample(tex, smp, uv).rgb;
+    let rgbNW = textureSample(tex, smp, uv + vec2<f32>(-1.0, -1.0) * px).rgb;
+    let rgbNE = textureSample(tex, smp, uv + vec2<f32>(1.0, -1.0) * px).rgb;
+    let rgbSW = textureSample(tex, smp, uv + vec2<f32>(-1.0, 1.0) * px).rgb;
+    let rgbSE = textureSample(tex, smp, uv + vec2<f32>(1.0, 1.0) * px).rgb;
+    let lM = luma(rgbM);
+    let lNW = luma(rgbNW);
+    let lNE = luma(rgbNE);
+    let lSW = luma(rgbSW);
+    let lSE = luma(rgbSE);
+    let lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    let lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    var dir = vec2<f32>(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    let reduce = max((lNW + lNE + lSW + lSE) * 0.25 * 0.125, 1.0 / 128.0);
+    let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0)) * px;
+    let a = 0.5 * (textureSample(tex, smp, uv + dir * (1.0 / 3.0 - 0.5)).rgb + textureSample(tex, smp, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+    let b = a * 0.5 + 0.25 * (textureSample(tex, smp, uv - dir * 0.5).rgb + textureSample(tex, smp, uv + dir * 0.5).rgb);
+    let lB = luma(b);
+    if (lB < lMin || lB > lMax) {
+        return vec4<f32>(a, 1.0);
+    }
+    return vec4<f32>(b, 1.0);
 }
 // Mask shapes: only where the texture is solid counts.
 @fragment fn fs_mask(i: VsOut) -> @location(0) vec4<f32> {
@@ -416,7 +547,14 @@ impl Gfx {
                 ..Default::default()
             }))
             .map_err(|e| format!("no GPU adapter: {e}"))?;
-            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            // MSAA at 2x / 8x needs the adapter's own format features (4x always works).
+            let required_features = adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features,
+                // The biggest pictures the graphics card takes.
+                required_limits: wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, ..Default::default() },
+                ..Default::default()
+            }))
                 .map_err(|e| e.to_string())?;
             Ok((instance, surface, adapter, device, queue))
         };
@@ -485,56 +623,13 @@ impl Gfx {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make_with = |entry: &str, blend: wgpu::BlendState, op: wgpu::StencilOperation, writes: wgpu::ColorWrites| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(stencil_state(op)),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(blend),
-                    write_mask: writes,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let make = |entry: &str, blend: wgpu::BlendState| make_with(entry, blend, wgpu::StencilOperation::Keep, wgpu::ColorWrites::ALL);
-        let comp = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
-        use wgpu::BlendFactor as F;
-        let pipelines = vec![
-            make("fs", wgpu::BlendState::ALPHA_BLENDING),
-            make("fs", wgpu::BlendState { color: comp(F::SrcAlpha, F::One), alpha: comp(F::Zero, F::One) }),
-            make("fs_premul", wgpu::BlendState { color: comp(F::Dst, F::OneMinusSrcAlpha), alpha: comp(F::Zero, F::One) }),
-            // OpenFL's SCREEN: blendFunc(ONE, ONE_MINUS_SRC_COLOR) on premultiplied colour.
-            make("fs_premul", wgpu::BlendState { color: comp(F::One, F::OneMinusSrc), alpha: comp(F::One, F::OneMinusSrcAlpha) }),
-            make(
-                "fs",
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent { src_factor: F::SrcAlpha, dst_factor: F::One, operation: wgpu::BlendOperation::ReverseSubtract },
-                    alpha: comp(F::Zero, F::One),
-                },
-            ),
-        ];
-        let mask_pipelines = [
-            make_with("fs_mask", wgpu::BlendState::REPLACE, wgpu::StencilOperation::IncrementClamp, wgpu::ColorWrites::empty()),
-            make_with("fs_mask", wgpu::BlendState::REPLACE, wgpu::StencilOperation::DecrementClamp, wgpu::ColorWrites::empty()),
-        ];
+        let (pipelines, mask_pipelines) = make_core(&device, &pipeline_layout, &shader, config.format, 1);
+        let msaa_ok: Vec<u32> = if device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+            let flags = adapter.get_texture_format_features(config.format).flags;
+            [2, 4, 8].into_iter().filter(|&n| flags.sample_count_supported(n)).collect()
+        } else {
+            vec![4]
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -579,6 +674,7 @@ impl Gfx {
             scope: 0,
             next_scope: 0,
             white: TexId(0),
+            black: TexId(0),
             vertices: Vec::new(),
             batches: Vec::new(),
             mask_pipelines,
@@ -589,7 +685,19 @@ impl Gfx {
             vbuf,
             vbuf_cap,
             nearest,
+            mip: None,
+            tex_override: Vec::new(),
             antialiasing: true,
+            mipmaps: false,
+            msaa: 0,
+            supersample: false,
+            fxaa: false,
+            msaa_ok,
+            core_ms: None,
+            core_layout: pipeline_layout,
+            core_shader: shader,
+            final_target: None,
+            blit: None,
             script_shaders: true,
             adopt_from: None,
             cache: HashMap::new(),
@@ -601,6 +709,7 @@ impl Gfx {
             captured: None,
         };
         gfx.white = gfx.upload_rgba(1, 1, &[255, 255, 255, 255]);
+        gfx.black = gfx.upload_rgba(1, 1, &[0, 0, 0, 255]);
         Ok(gfx)
     }
 
@@ -677,7 +786,10 @@ impl Gfx {
     /// A transparent texture whose pixels are filled in later, a region at a
     /// time ([`Gfx::write_rgba`]): a glyph atlas page. It's kept for the whole run.
     pub fn new_writable(&mut self, width: u32, height: u32) -> TexId {
-        let clear = vec![0u8; (width * height * 4) as usize];
+        // Clear to see-through white, not black: smooth sampling at a glyph's
+        // edge then fades it out instead of darkening it (thin glyphs like
+        // "I" drew grey).
+        let clear: Vec<u8> = std::iter::repeat_n([255u8, 255, 255, 0], (width * height) as usize).flatten().collect();
         self.with_scope(0, |g| g.upload_rgba_with(width, height, &clear, true, true))
     }
 
@@ -734,7 +846,7 @@ impl Gfx {
         let bind_group = group(if smooth { &self.sampler } else { &self.nearest });
         let nearest_group = smooth.then(|| group(&self.nearest));
         let writable = writable.then_some(texture);
-        let t = Some(GpuTexture { bind_group, nearest_group, view, writable, width, height, scope: self.scope });
+        let t = Some(GpuTexture { bind_group, nearest_group, mip_group: None, view, writable, width, height, scope: self.scope });
         match self.free.pop() {
             Some(i) => {
                 self.textures[i] = t;
@@ -745,6 +857,149 @@ impl Gfx {
                 TexId(self.textures.len() - 1)
             }
         }
+    }
+
+    /// Draw each pair's second texture wherever its first is drawn (same size),
+    /// until set again; empty to stop. The chart editor draws game art through
+    /// [`Gfx::mipmapped`] copies this way.
+    pub fn set_tex_override(&mut self, pairs: &[(TexId, TexId)]) {
+        self.tex_override.clear();
+        self.tex_override.extend_from_slice(pairs);
+    }
+
+    /// A copy of `src` with a full mip chain, sampled trilinear: smooth when
+    /// drawn far smaller than it is (editor previews of note and icon art).
+    /// The copy belongs to the current scope; `src` is left as it is.
+    pub fn mipmapped(&mut self, src: TexId) -> Option<TexId> {
+        let (src_view, w, h) = {
+            let t = self.textures.get(src.0)?.as_ref()?;
+            (t.view.clone(), t.width, t.height)
+        };
+        let (view, bind_group) = self.build_mips(&src_view, w, h)?;
+        let t = Some(GpuTexture { bind_group, nearest_group: None, mip_group: None, view, writable: None, width: w, height: h, scope: self.scope });
+        Some(match self.free.pop() {
+            Some(i) => {
+                self.textures[i] = t;
+                TexId(i)
+            }
+            None => {
+                self.textures.push(t);
+                TexId(self.textures.len() - 1)
+            }
+        })
+    }
+
+    /// Give a texture its mipmapped copy (Options > Mipmaps), the first time
+    /// it's drawn with mipmaps on. Pixel art (sampled nearest) and textures
+    /// written to later keep drawing as they are.
+    fn ensure_mips(&mut self, tex: TexId) {
+        let Some(Some(t)) = self.textures.get(tex.0) else { return };
+        if t.mip_group.is_some() || t.nearest_group.is_none() || t.writable.is_some() || t.width.max(t.height) < 4 {
+            return;
+        }
+        let (view, w, h) = (t.view.clone(), t.width, t.height);
+        if let Some((_, group)) = self.build_mips(&view, w, h) {
+            if let Some(Some(t)) = self.textures.get_mut(tex.0) {
+                t.mip_group = Some(group);
+            }
+        }
+    }
+
+    /// A copy of the texture behind `src_view` with a full mip chain, and a
+    /// trilinear bind group for it.
+    fn build_mips(&mut self, src_view: &wgpu::TextureView, w: u32, h: u32) -> Option<(wgpu::TextureView, wgpu::BindGroup)> {
+        if self.mip.is_none() {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mip"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r"
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: V;
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSample(t, s, v.uv); }
+"
+                    .into(),
+                ),
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("mip"), bind_group_layouts: &[Some(&self.layout)], immediate_size: 0 });
+            let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mip"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            });
+            self.mip = Some((pipe, sampler));
+        }
+        let levels = 32 - w.max(h).max(1).leading_zeros();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mipmapped"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let (pipe, mip_sampler) = self.mip.as_ref()?;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mip") });
+        for level in 0..levels {
+            let from = if level == 0 { src_view.clone() } else { texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level - 1, mip_level_count: Some(1), ..Default::default() }) };
+            let to = texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..Default::default() });
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&from) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
+            });
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mip"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &to,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let view = texture.create_view(&Default::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(mip_sampler) }],
+        });
+        Some((view, bind_group))
     }
 
     /// Load a PNG from disk (cached by path).
@@ -765,11 +1020,28 @@ impl Gfx {
             return Ok(t);
         }
         let bytes = funkin_core::vfs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .to_rgba8();
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().map_err(|e| format!("{}: {e}", path.display()))?;
+        // Some mods ship enormous pictures (18000 x 12000).
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(1 << 30);
+        reader.limits(limits);
+        let img = reader.decode().map_err(|e| format!("{}: {e}", path.display()))?.into_rgba8();
         let (w, h) = img.dimensions();
-        let t = self.upload_rgba_filtered(w, h, &img, smooth);
+        let max = self.device.limits().max_texture_dimension_2d;
+        let t = if w > max || h > max {
+            // Too big for the graphics card: a smaller copy that draws at the full size.
+            let n = w.div_ceil(max).max(h.div_ceil(max)).max(2);
+            log::info!("{}: {w}x{h} is over {max}; using 1/{n}", path.display());
+            let small = image::imageops::thumbnail(&img, (w / n).max(1), (h / n).max(1));
+            drop(img);
+            let t = self.upload_rgba_filtered(small.width(), small.height(), &small, smooth);
+            if let Some(Some(g)) = self.textures.get_mut(t.0) {
+                (g.width, g.height) = (w, h);
+            }
+            t
+        } else {
+            self.upload_rgba_filtered(w, h, &img, smooth)
+        };
         self.cache.insert(key, t);
         Ok(t)
     }
@@ -796,6 +1068,12 @@ impl Gfx {
         let r = f(self);
         self.scope = prev;
         r
+    }
+
+    /// A new scope for [`Gfx::with_scope`], leaving the open one as it is.
+    pub fn new_scope(&mut self) -> usize {
+        self.next_scope += 1;
+        self.next_scope
     }
 
     /// Close the open scope, returning it (0 if none was open).
@@ -834,6 +1112,11 @@ impl Gfx {
     /// A perspective highway for what is queued next (before the transform).
     pub fn set_warp(&mut self, w: Option<Warp>) {
         self.warp = w;
+    }
+
+    /// The transform applied to what's queued now.
+    pub fn transform(&self) -> Affine {
+        self.transform
     }
 
     /// Transform applied to everything queued from now on (camera / HUD zoom).
@@ -946,10 +1229,16 @@ impl Gfx {
         // Never merge across the post-effect split.
         let split = self.no_merge_at == self.batches.len();
         let nearest = !self.antialiasing;
+        let tex = self.tex_override.iter().find(|(from, _)| *from == tex).map_or(tex, |(_, to)| *to);
         match self.batches.last_mut() {
             Some(b) if b.tex == tex && b.blend == blend && b.mode == mode && b.level == level && b.shader == shader && b.nearest == nearest && !split => b.end = start + 6,
             _ => self.batches.push(Batch { tex, blend, mode, level, start, end: start + 6, shader, nearest }),
         }
+    }
+
+    /// The blend mode set now.
+    pub fn blend(&self) -> Blend {
+        self.blend
     }
 
     /// Blend mode for what is queued next.
@@ -1058,7 +1347,7 @@ impl Gfx {
             .filter_map(|(id, params)| Some(shader::FrameDraw::new(*id, self.programs.get(id.0)?, params, Default::default())))
             .collect();
         if !draws.is_empty() {
-            self.posts.push(Post { layer: None, end: self.batches.len(), draws });
+            self.posts.push(Post { layer: None, end: self.batches.len(), draws, rect: None });
             self.no_merge_at = self.batches.len();
         }
     }
@@ -1073,13 +1362,24 @@ impl Gfx {
     /// End the layer [`Gfx::begin_layer`] started, filtering it with `chain`
     /// (an empty chain leaves it as drawn).
     pub fn end_layer(&mut self, chain: &[(shader::ShaderId, &shader::ShaderParams)]) {
+        self.end_layer_in(chain, None);
+    }
+
+    /// [`Gfx::end_layer`] for a camera that covers only `rect` of the canvas:
+    /// what it drew is cut to that part, and the filters work on it alone.
+    pub fn end_layer_in(&mut self, chain: &[(shader::ShaderId, &shader::ShaderParams)], rect: Option<[f32; 4]>) {
         let Some(start) = self.layer_start.take() else { return };
         let draws: Vec<_> = chain
             .iter()
             .filter_map(|(id, params)| Some(shader::FrameDraw::new(*id, self.programs.get(id.0)?, params, Default::default())))
             .collect();
         if !draws.is_empty() {
-            self.posts.push(Post { layer: Some(start), end: self.batches.len(), draws });
+            if let (Some([x, y, w, h]), Some(b)) = (rect, self.batches.get(start)) {
+                for v in &mut self.vertices[b.start as usize..] {
+                    v.pos = [(v.pos[0] - x) * VIEW_W / w, (v.pos[1] - y) * VIEW_H / h];
+                }
+            }
+            self.posts.push(Post { layer: Some(start), end: self.batches.len(), draws, rect });
             self.no_merge_at = self.batches.len();
         }
     }
@@ -1126,7 +1426,7 @@ impl Gfx {
         let views: Vec<&wgpu::TextureView> = d
             .textures
             .iter()
-            .map(|t| t.and_then(|t| self.textures.get(t.0).and_then(Option::as_ref)).map(|g| &g.view).unwrap_or(own))
+            .map(|t| Some(t.unwrap_or(self.black)).and_then(|t| self.textures.get(t.0).and_then(Option::as_ref)).map(|g| &g.view).unwrap_or(own))
             .collect();
         let mut entries = vec![];
         for i in 0..2 {
@@ -1145,17 +1445,85 @@ impl Gfx {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.group, entries: &entries })
     }
 
-    fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch], groups: &[Option<(usize, wgpu::BindGroup)>]) {
+    /// The off-screen frame for MSAA / supersampling / FXAA, `w`×`h` with
+    /// `samples` samples (remade when either changes).
+    fn final_target(&mut self, w: u32, h: u32, samples: u32) {
+        if matches!(&self.final_target, Some(f) if f.w == w && f.h == h && f.samples == samples) {
+            return;
+        }
+        let desc = |label, samples, format, usage| wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        };
+        let tex = self.device.create_texture(&desc("frame", 1, self.config.format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING));
+        let view = tex.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
+        });
+        let ms_view = (samples > 1).then(|| self.device.create_texture(&desc("frame msaa", samples, self.config.format, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default()));
+        let stencil = self.device.create_texture(&desc("frame stencil", samples, STENCIL, wgpu::TextureUsages::RENDER_ATTACHMENT)).create_view(&Default::default());
+        self.final_target = Some(FinalTarget { w, h, samples, view, group, ms_view, stencil });
+    }
+
+    /// The pipelines that copy the off-screen frame to the window (plain, FXAA).
+    fn ensure_blit(&mut self) {
+        if self.blit.is_some() {
+            return;
+        }
+        let make = |entry: &str| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("final"),
+                layout: Some(&self.core_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.core_shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.core_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: self.config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        self.blit = Some([make("fs_blit"), make("fs_fxaa")]);
+    }
+
+    fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch], groups: &[Option<(usize, wgpu::BindGroup)>], samples: u32) {
+        // A multisampled frame (MSAA) uses the pipelines made for it.
+        let (core, masks) = match &self.core_ms {
+            Some((n, p, m)) if samples > 1 && *n == samples => (p, m),
+            _ => (&self.pipelines, &self.mask_pipelines),
+        };
         for (b, g) in batches.iter().zip(groups) {
             let Batch { tex, blend, mode, level, start, end, nearest, .. } = *b;
             match (mode, g) {
                 (StencilMode::Draw, Some((prog, group))) => {
-                    pass.set_pipeline(&self.programs[*prog].pipelines[shader::blend_index(blend)]);
+                    pass.set_pipeline(&self.programs[*prog].for_samples(samples)[shader::blend_index(blend)]);
                     pass.set_bind_group(1, group, &[]);
                 }
-                (StencilMode::Draw, None) => pass.set_pipeline(&self.pipelines[blend as usize]),
-                (StencilMode::Raise, _) => pass.set_pipeline(&self.mask_pipelines[0]),
-                (StencilMode::Lower, _) => pass.set_pipeline(&self.mask_pipelines[1]),
+                (StencilMode::Draw, None) => pass.set_pipeline(&core[blend as usize]),
+                (StencilMode::Raise, _) => pass.set_pipeline(&masks[0]),
+                (StencilMode::Lower, _) => pass.set_pipeline(&masks[1]),
             }
             // Raising compares against the level below; drawing and lowering
             // against the mask's own level (the batch records which).
@@ -1163,7 +1531,13 @@ impl Gfx {
             // A released texture draws as plain white instead of crashing.
             let t = self.textures.get(tex.0).and_then(Option::as_ref).or(self.textures[self.white.0].as_ref());
             if let Some(t) = t {
-                let g = if !nearest { &t.bind_group } else { t.nearest_group.as_ref().unwrap_or(&t.bind_group) };
+                let g = if nearest {
+                    t.nearest_group.as_ref().unwrap_or(&t.bind_group)
+                } else if self.mipmaps {
+                    t.mip_group.as_ref().unwrap_or(&t.bind_group)
+                } else {
+                    &t.bind_group
+                };
                 pass.set_bind_group(0, g, &[]);
             }
             pass.draw(start..end, 0..1);
@@ -1176,6 +1550,31 @@ impl Gfx {
         self.layer_start = None;
         self.no_merge_at = usize::MAX;
         let draws = std::mem::take(&mut self.frame_draws);
+        // Options > Mipmaps: textures drawn this frame get their mip chains.
+        if self.mipmaps {
+            let mut seen: Vec<usize> = self.batches.iter().filter(|b| !b.nearest).map(|b| b.tex.0).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            for t in seen {
+                self.ensure_mips(TexId(t));
+            }
+        }
+        // MSAA (the largest supported count up to the one asked for), supersampling, FXAA.
+        let samples = self.msaa_ok.iter().copied().filter(|&n| n <= self.msaa).max().unwrap_or(1);
+        let ss: u32 = if self.supersample { 2 } else { 1 };
+        let use_final = samples > 1 || ss > 1 || self.fxaa;
+        if samples > 1 {
+            if !matches!(&self.core_ms, Some((n, _, _)) if *n == samples) {
+                let (p, m) = make_core(&self.device, &self.core_layout, &self.core_shader, self.config.format, samples);
+                self.core_ms = Some((samples, p, m));
+            }
+            let used: Vec<usize> = self.batches.iter().filter_map(|b| draws.get(b.shader? as usize)).map(|d| d.prog.0).collect();
+            for prog in used {
+                if let Some(p) = self.programs.get_mut(prog) {
+                    p.ensure_ms(&self.device, &self.shader_vs, self.config.format, samples);
+                }
+            }
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -1196,7 +1595,7 @@ impl Gfx {
 
         // A canvas-sized quad for the camera filters.
         let full = self.vertices.len() as u32;
-        if !posts.is_empty() {
+        if !posts.is_empty() || use_final {
             let corners = [([0.0, 0.0], [0.0, 0.0]), ([VIEW_W, 0.0], [1.0, 0.0]), ([VIEW_W, VIEW_H], [1.0, 1.0]), ([0.0, VIEW_H], [0.0, 1.0])];
             for i in [0, 1, 2, 0, 2, 3] {
                 let (pos, uv) = corners[i];
@@ -1285,7 +1684,11 @@ impl Gfx {
             .map(|op| match op {
                 PostOp::Filter { p, j, .. } => {
                     let d = &posts[*p].draws[*j];
-                    Some([push_uniforms(&mut ubytes, &d.builtin(tw as f32, th as f32)), push_uniforms(&mut ubytes, &d.user)])
+                    let [w, h] = posts[*p].rect.map_or([1.0, 1.0], |r| [r[2] / VIEW_W, r[3] / VIEW_H]);
+                    let mut b = d.builtin(tw as f32 * w, th as f32 * h);
+                    // (`_rm_drawn`: its picture is what a camera drew.)
+                    b[48..52].copy_from_slice(&1f32.to_le_bytes());
+                    Some([push_uniforms(&mut ubytes, &b), push_uniforms(&mut ubytes, &d.user)])
                 }
                 PostOp::Draw { .. } => None,
             })
@@ -1349,7 +1752,7 @@ impl Gfx {
                         let mut pass = begin(&mut enc, &self.post_targets[*target].2, &stencil, (!load).then_some(*clear_alpha));
                         pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
                         pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                        self.draw_batches(&mut pass, &batches[range.clone()], &groups[range.clone()]);
+                        self.draw_batches(&mut pass, &batches[range.clone()], &groups[range.clone()], 1);
                     }
                     PostOp::Filter { src, dst, load, p, j } => {
                         let Some(g) = g else { continue };
@@ -1358,7 +1761,15 @@ impl Gfx {
                         // only what the layer drew covers the frame under it.
                         let clear = if *dst >= 2 { 0.0 } else { 1.0 };
                         let mut pass = begin(&mut enc, &self.post_targets[*dst].2, &stencil, (!load).then_some(clear));
-                        pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                        // The last one puts a small layer where it goes.
+                        let r = posts[*p].rect.filter(|_| *load).unwrap_or([0.0, 0.0, VIEW_W, VIEW_H]);
+                        let (sx, sy) = (tw as f32 / VIEW_W, th as f32 / VIEW_H);
+                        let (x0, y0) = ((r[0] * sx).clamp(0.0, tw as f32), (r[1] * sy).clamp(0.0, th as f32));
+                        let (w, h) = ((r[2] * sx).min(tw as f32 - x0), (r[3] * sy).min(th as f32 - y0));
+                        if w <= 0.0 || h <= 0.0 {
+                            continue;
+                        }
+                        pass.set_viewport(x0, y0, w, h, 0.0, 1.0);
                         pass.set_vertex_buffer(0, self.vbuf.slice(..));
                         pass.set_pipeline(&self.programs[d.prog.0].pipelines[0]);
                         pass.set_stencil_reference(0);
@@ -1369,15 +1780,56 @@ impl Gfx {
                 }
             }
         }
+        if use_final {
+            self.final_target(tw * ss, th * ss, samples);
+        }
         {
-            let stencil = Self::stencil_view(&self.device, &mut self.stencil_main, self.config.width.max(1), self.config.height.max(1));
-            let mut pass = begin(&mut enc, &view, &stencil, Some(1.0));
-            pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+            // The window, or the off-screen frame (multisampled with MSAA, resolved into its texture).
+            let (target, resolve, stencil, viewport, pass_samples) = match (&self.final_target, use_final) {
+                (Some(f), true) => {
+                    let (t, r) = match &f.ms_view {
+                        Some(ms) => (ms.clone(), Some(f.view.clone())),
+                        None => (f.view.clone(), None),
+                    };
+                    (t, r, f.stencil.clone(), [0.0, 0.0, f.w as f32, f.h as f32], f.samples)
+                }
+                _ => {
+                    let stencil = Self::stencil_view(&self.device, &mut self.stencil_main, self.config.width.max(1), self.config.height.max(1));
+                    (view.clone(), None, stencil, [vx, vy, vw, vh], 1)
+                }
+            };
+            let mut pass = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: resolve.as_ref(),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                            store: if resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &stencil,
+                        depth_ops: None,
+                        stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             // The filtered frame so far, then what came after the last filter.
             let rest = match (ready, base) {
                 (true, Some(b)) => {
-                    pass.set_pipeline(&self.pipelines[Blend::Normal as usize]);
+                    let core = match &self.core_ms {
+                        Some((n, p, _)) if pass_samples > 1 && *n == pass_samples => p,
+                        _ => &self.pipelines,
+                    };
+                    pass.set_pipeline(&core[Blend::Normal as usize]);
                     pass.set_stencil_reference(0);
                     pass.set_bind_group(0, &self.post_targets[b].3, &[]);
                     pass.draw(full..full + 6, 0..1);
@@ -1385,7 +1837,31 @@ impl Gfx {
                 }
                 _ => 0,
             };
-            self.draw_batches(&mut pass, &batches[rest..], &groups[rest..]);
+            self.draw_batches(&mut pass, &batches[rest..], &groups[rest..], pass_samples);
+        }
+        // Copy the off-screen frame to the window (shrinking it when supersampled), through FXAA if on.
+        if use_final {
+            self.ensure_blit();
+            if let (Some(f), Some(blit)) = (&self.final_target, &self.blit) {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("final"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                pass.set_vertex_buffer(0, self.vbuf.slice(..));
+                pass.set_pipeline(&blit[usize::from(self.fxaa)]);
+                pass.set_bind_group(0, &f.group, &[]);
+                pass.draw(full..full + 6, 0..1);
+            }
         }
         self.batches = batches;
         let readback = if std::mem::take(&mut self.capture)
@@ -1459,6 +1935,13 @@ impl Gfx {
         self.stencil_level = 0;
         self.cur_shader = None;
         self.rect(0.0, 0.0, VIEW_W, VIEW_H, color);
+    }
+
+    /// Window pixels per canvas unit (the letterbox scale), for drawing
+    /// text and edges at the window's own resolution.
+    pub fn canvas_scale(&self) -> f32 {
+        let (ww, wh) = (self.config.width as f32, self.config.height as f32);
+        (ww / VIEW_W).min(wh / VIEW_H).max(0.25)
     }
 
     /// Convert window pixel coordinates into canvas coordinates.

@@ -1,0 +1,9 @@
+{
+  "namespace": "shared",
+  "doc": "A place every script in the song can read and write: shared.anything = value. It lasts until the song ends.",
+  "items": [
+    { "name": "get", "kind": "fn", "args": [{ "name": "name", "type": "string" }, { "name": "default", "type": "any", "optional": true }], "type": "any", "status": "native", "doc": "A shared value by name (shared.name works too).", "example": "let n = shared.get(\"hits\", 0);", "from": { "psych": ["getVar(name)", "getOnLuas"], "vslice": ["PlayState.instance.scriptVars"], "codename": ["PlayState.instance.variables"] } },
+    { "name": "set", "kind": "fn", "args": [{ "name": "name", "type": "string" }, { "name": "value", "type": "any" }], "status": "native", "doc": "Share a value by name (shared.name = v works too).", "from": { "psych": ["setVar(name, v)", "setOnLuas(name, v)"], "codename": ["public var"] } },
+    { "name": "has", "kind": "fn", "args": [{ "name": "name", "type": "string" }], "type": "bool", "status": "native", "doc": "Whether a shared value exists.", "from": {} }
+  ]
+}

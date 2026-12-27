@@ -1,0 +1,12 @@
+{
+  "namespace": "video",
+  "doc": "Videos: cutscenes and video sprites.",
+  "items": [
+    {"name": "play", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "opts", "type": "#{ skip?, done?, then? }", "optional": true}], "status": "native", "doc": "Play a cutscene video over the song; the song waits for it. then: false: the countdown (or the end) waits for song.start() / song.finish().", "from": {"psych": ["startVideo(name)"], "codename": ["startCutscene / new FlxVideo"]}},
+    {"name": "sprite", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "opts", "type": "#{ x?, y?, loop?, camera?, name?, size?, front?, done? }", "optional": true}], "type": "sprite", "status": "native", "doc": "A video as a sprite, playing at once: in front of the stage, or behind the characters with `front: false`. `size: [w, h]` stretches it; `done` runs when it ends.", "from": {"psych": ["makeVideoSprite(tag, video, x, y)"], "codename": ["new FlxVideoSprite()"]}},
+    {"name": "on_start", "kind": "fn", "args": [{"name": "f", "type": "fn()"}], "status": "native", "doc": "Run f once, when the cutscene video starts showing.", "from": {"psych": ["videoCutscene.videoSprite.bitmap.onFormatSetup.add(f)"]}},
+    {"name": "on_end", "kind": "fn", "args": [{"name": "f", "type": "fn()"}], "status": "native", "doc": "Run f once, when the cutscene video ends or is skipped.", "from": {"psych": ["videoCutscene.videoSprite.bitmap.onEndReached.add(f)"]}},
+    {"name": "hide", "kind": "fn", "args": [], "status": "native", "doc": "Hide the video without stopping it."},
+    {"name": "show", "kind": "fn", "args": [], "status": "native", "doc": "Show it again."}
+  ]
+}

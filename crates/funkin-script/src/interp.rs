@@ -148,6 +148,12 @@ pub struct Interp {
     warned: HashSet<String>,
     /// Don't log (while the engine probes classes by constructing them).
     pub quiet: bool,
+    /// The plain scripts loaded (`load_module`), in load order, for `scripts.call`.
+    pub(crate) modules: Vec<(mixtape::ScriptId, Vec<(String, String, mixtape::Value)>)>,
+    /// Their files, for `scripts.running`.
+    pub(crate) module_files: Vec<Rc<str>>,
+    /// Ones that were stopped (`scripts.stop`).
+    pub(crate) stopped: Vec<mixtape::ScriptId>,
 }
 
 impl Default for Interp {
@@ -158,7 +164,7 @@ impl Default for Interp {
 
 impl Interp {
     pub fn new() -> Self {
-        Self { classes: HashMap::new(), builtins: crate::builtins::globals(), in_accessor: Vec::new(), depth: 0, warned: HashSet::new(), quiet: false, tape: None }
+        Self { classes: HashMap::new(), builtins: crate::builtins::globals(), in_accessor: Vec::new(), depth: 0, warned: HashSet::new(), quiet: false, tape: None, modules: Vec::new(), module_files: Vec::new(), stopped: Vec::new() }
     }
 
     /// Log `msg` the first time it comes up.

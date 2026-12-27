@@ -164,6 +164,11 @@ pub enum SongError {
         found: String,
         supported: &'static str,
     },
+    #[error("{path}: {message}")]
+    Format {
+        path: std::path::PathBuf,
+        message: String,
+    },
     #[error("song '{0}' was not found")]
     NotFound(String),
     #[error("song '{0}' isn't part of RM Engine")]

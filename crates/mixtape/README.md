@@ -5,24 +5,24 @@ Rust, it's forgiving like a scripting language, and its error messages are
 written for people who are new to programming.
 
 ```rust
-// song.tape
-let mut combo = 0;
+// songs/bopeebo/combo.tape
+let mut best = 0;
 
-fn on_note_hit(lane: int, rating: string) {
-    combo += 1;
-    if combo % 10 == 0 {
-        print("{combo} combo!");
+after note_hit(e) {
+    if stats.combo > best {
+        best = stats.combo;
+        if best % 50 == 0 { print("{best} combo!"); }
     }
 }
 ```
 
-Status: the language core is done. It has a lexer, a parser, a compiler to
-bytecode, a stack VM, built-ins, a host API and tests. The game doesn't load
-`.tape` files yet. That comes next: the engine bindings, then a `.hxc` →
-`.tape` translator. [MIGRATION.md](MIGRATION.md) lists everything that still
-runs on HScript.
+This page is about the language. What a script can do in the game (move the
+camera, change the arrows, add sprites, ...) is the **Mixtape API**:
+[its reference](../mixtape-api/reference/README.md) lists every name, and the
+[main README](../../README.md#making-a-mod) says where scripts go.
 
-Try it:
+The language has a lexer, a parser, a compiler to bytecode and a stack VM, and
+nothing in it needs the game:
 
 ```
 cargo run --release -p mixtape -- crates/mixtape/examples/notes.tape
@@ -140,42 +140,35 @@ match score {
 }
 ```
 
-### Classes that extend the engine's
+### Event blocks
 
-A `class` is for the engine: it extends one of the engine's classes (a
-stage, a character, a sprite) or another script's class, the way the game's
-own scripts do. The engine makes it, calls its methods as hooks and reads its
-fields.
+A game script is made of blocks for the events it wants to hear:
 
 ```rust
-use funkin::play::character::SparrowCharacter;
-use FlxG;
+on beat(e) {            // before the engine does what it does on a beat
+    if e.beat % 4 == 0 { cam.bump(); }
+}
 
-class SpookyKid: SparrowCharacter {
-    static let mut made = 0;          // one for the whole class: `SpookyKid::made`
-    let mut scared = false;           // one for each object, with a start value
-    let mut fright { get, set } = 0;  // read and written through get_fright / set_fright
+on note_miss(e) {
+    e.cancel();         // the engine skips it: no miss is counted
+}
 
-    fn new(&mut self, id) {
-        super.new(id);                // the engine class's constructor
-        SpookyKid::made += 1;
-    }
-
-    fn onBeatHit(&mut self, event) {
-        super.onBeatHit(event);       // what the engine does on a beat
-        if event.beat % 4 == 0 {
-            self.playAnimation("scared", true);
-        }
-    }
-
-    fn get_fright(&mut self) { self.fright * 2 }
-    fn set_fright(&mut self, v) { self.fright = v; v }
+after note_hit(e) {     // once the hit has counted
+    print(e.note.lane);
 }
 ```
 
-`use a::b::Name;` brings in one of the engine's classes (`use ... as Other;`
-renames it). Engine objects are read, changed and called like Mixtape ones;
-lists and maps a script gives the engine become the engine's own.
+`e` can be left out (`on update { }`). A file can have several blocks for one
+event; they run top to bottom. `e.stop()` keeps later scripts from hearing it.
+
+### Things of the engine's
+
+`cam.world`, a sprite or a character belongs to the engine. Its fields can be
+set without `mut`: `let logo = sprite.load("logo"); logo.x = 5.0;`. Mixtape's own
+data (structs, lists, maps) still needs `let mut` to change.
+
+A script can also have a `class` that extends one of the engine's older classes.
+That's there for scripts converted from the official game's mods; new ones don't need it.
 
 ### Sharing
 
@@ -229,16 +222,4 @@ vm.call(&mut host, song, "on_beat_hit", &[Value::Int(4)])?; // Ok(None) if it ha
 
 Engine objects are `HostRef` handles. The engine's `Host` implementation
 answers `get`, `set` and `call` on them and can call scripts back
-(`vm.call_value`). This is the same shape as the HScript bindings in
-`funkin-game/src/scripting.rs`, so those can move over.
-
-## Next
-
-1. ~~Engine bindings~~ and ~~the `.hxc` → `.tape` translator~~: done. Setup
-   translates the game's scripts (`crates/hx2tape`) and Mixtape classes run on
-   the engine through `funkin-script/src/tape.rs` ([MIGRATION.md](MIGRATION.md)).
-2. Translating mods' scripts, and Mixtape bindings that don't go through the
-   HScript interpreter (so it can be removed).
-3. Waiting in place (`wait_beats(4).await`), modules across a mod's files,
-   hot reload, and faster engine calls (names resolved once instead of on
-   every call).
+(`vm.call_value`).

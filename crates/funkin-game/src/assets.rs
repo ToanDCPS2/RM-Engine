@@ -1,5 +1,12 @@
-//! Path resolution for the user's imported assets, mirroring `Paths.hx` libraries:
-//! `default`/`preload` → `assets/`, any other library → `assets/<library>/`.
+//! Path resolution for the game's files.
+//!
+//! The base game lives in `game/` next to the executable, laid out like an RM
+//! mod (see `funkin_assets::convert`): every asset library is merged into
+//! `shared/`, so `"week3:philly/train"` is `shared/images/philly/train.png`,
+//! and a key that starts with `/` is a path from the root
+//! (`"/stages/philly/train"` is `stages/philly/train.png`): art kept in a
+//! song's, character's or stage's own folder.
+
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,16 +26,82 @@ impl Assets {
         Self { root: root.into() }
     }
 
-    fn lib_dir(&self, lib: &str) -> PathBuf {
-        match lib {
-            "" | "default" | "preload" => self.root.clone(),
-            other => self.root.join(other),
+    /// Every library is `shared/` now.
+    fn lib_dir(&self, _lib: &str) -> PathBuf {
+        self.root.join("shared")
+    }
+
+    /// A shared folder: `shared/<sub>` (`images`, `sounds`, `music`,
+    /// `shaders`, `videos`, `fonts`, `scripts`).
+    pub fn shared(&self, sub: &str) -> PathBuf {
+        self.root.join("shared").join(sub)
+    }
+
+    /// A data file that isn't a song, character, stage, skin or week
+    /// (`ui/freeplay/albums/x.json`, `players/bf.json`, `dialogue/...`):
+    /// `shared/data/<rel>`.
+    pub fn data(&self, rel: &str) -> PathBuf {
+        let base = self.root.join("shared").join("data");
+        if rel.is_empty() {
+            base
+        } else {
+            base.join(rel)
         }
+    }
+
+    /// A health icon by id (no extension): `characters/<id>/icon` when the
+    /// character of that id keeps it, else `shared/images/icons/icon-<id>`.
+    pub fn icon_path(&self, id: &str) -> PathBuf {
+        let own = self.root.join("characters").join(id).join("icon.png");
+        if funkin_core::vfs::is_file(&own) {
+            return own;
+        }
+        self.image_path(&format!("icons/icon-{id}"))
+    }
+
+    /// A file by a path from the old asset tree (`shaders/x.frag`,
+    /// `week3/sounds/x.ogg`, `data/ui/x.json`): where it is now. Tries the
+    /// path from the root, then under `shared/` (a library's folder dropped).
+    pub fn file(&self, rel: &str) -> PathBuf {
+        let rel = rel.trim_start_matches('/');
+        let direct = self.root.join(rel);
+        if funkin_core::vfs::exists(&direct) {
+            return direct;
+        }
+        let mut rest = rel;
+        if let Some((first, after)) = rel.split_once('/') {
+            if ["images/", "sounds/", "music/"].iter().any(|d| after.starts_with(d)) {
+                rest = after;
+            } else if first == "shared" {
+                rest = after;
+            }
+        }
+        let shared = self.root.join("shared").join(rest);
+        // A mod's own folders are kept in `shared/misc`.
+        let misc = self.root.join("shared/misc").join(rel);
+        if !funkin_core::vfs::exists(&shared) && funkin_core::vfs::exists(&misc) {
+            return misc;
+        }
+        shared
+    }
+
+    /// The data folder for [`Assets::data`] files.
+    pub fn data_dir(&self) -> PathBuf {
+        self.data("")
+    }
+
+    /// A path from the root for a `/`-led key (`/stages/x/bg` + `png`).
+    fn rooted(&self, key: &str, ext: &str) -> Option<PathBuf> {
+        let k = key.strip_prefix('/')?;
+        Some(if ext.is_empty() { self.root.join(k) } else { self.root.join(format!("{k}.{ext}")) })
     }
 
     /// Resolve `"lib:key"` (or bare `key`, searched in `shared` then `default`).
     fn resolve(&self, spec: &str, sub: &str, ext: &str) -> PathBuf {
         let (lib, key) = spec.split_once(':').unwrap_or(("", spec));
+        if let Some(p) = self.rooted(key, ext) {
+            return p;
+        }
         let try_lib = |l: &str| self.lib_dir(l).join(sub).join(format!("{key}.{ext}"));
         if lib.is_empty() {
             let shared = try_lib("shared");
@@ -44,6 +117,9 @@ impl Assets {
     /// An empty `ext` returns the folder path (Animate atlases).
     pub fn level_image(&self, spec: &str, level: Option<&str>, ext: &str) -> PathBuf {
         let (lib, key) = spec.split_once(':').unwrap_or(("", spec));
+        if let Some(p) = self.rooted(key, ext) {
+            return p;
+        }
         let file = if ext.is_empty() { key.to_owned() } else { format!("{key}.{ext}") };
         let at = |l: &str| self.lib_dir(l).join("images").join(&file);
         if !lib.is_empty() {
@@ -91,7 +167,7 @@ impl Assets {
     /// A TrueType font extracted at import: `<data>/fonts/<file>` (next to the
     /// copied assets, or in `%LOCALAPPDATA%\RM Engine\fonts`), or `assets/fonts/<file>`.
     pub fn ttf_path(&self, file: &str) -> Option<PathBuf> {
-        let mut dirs = vec![self.root.join("fonts")];
+        let mut dirs = vec![self.root.join("shared").join("fonts")];
         if let Some(p) = self.root.parent() {
             dirs.push(p.join("fonts"));
         }
@@ -103,12 +179,7 @@ impl Assets {
 
     /// `Paths.music(id/id)`.
     pub fn music_path(&self, id: &str) -> PathBuf {
-        let p = self.root.join("music").join(id).join(format!("{id}.ogg"));
-        if funkin_core::vfs::exists(&p) {
-            return p;
-        }
-        let shared = self.root.join("shared").join("music").join(id).join(format!("{id}.ogg"));
-        if funkin_core::vfs::exists(&shared) { shared } else { p }
+        self.root.join("shared").join("music").join(id).join(format!("{id}.ogg"))
     }
 
     pub fn sound(&self, spec: &str) -> Option<Arc<Pcm>> {

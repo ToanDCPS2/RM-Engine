@@ -1,0 +1,16 @@
+{
+  "namespace": "dialogue",
+  "doc": "Dialogue boxes.",
+  "items": [
+    {"name": "start", "kind": "fn", "args": [{"name": "path", "type": "string"}, {"name": "opts", "type": "#{ music? }", "optional": true}], "status": "native", "doc": "Start a conversation from a dialogue file.", "from": {"psych": ["startDialogue(file, music)"]}},
+    {"name": "state", "kind": "field", "type": "string", "status": "native", "doc": "start, opening, speaking, idle or ending.", "from": {"vslice": ["Conversation.state"]}},
+    {"name": "id", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "The conversation's id."},
+    {"name": "alpha", "kind": "field", "type": "number", "status": "native", "doc": "How solid it is.", "from": {"vslice": ["Conversation.alpha"]}},
+    {"name": "speaker", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "Who's talking (none if nobody).", "from": {"vslice": ["currentSpeaker.id"]}},
+    {"name": "music", "kind": "field", "type": "sound", "read_only": true, "status": "native", "doc": "Its music, or none.", "from": {"vslice": ["Conversation.music"]}},
+    {"name": "box", "kind": "field", "type": "box", "read_only": true, "status": "native", "doc": "The box: `play(anim, #{ force })`, `has_anim`, `anim`, `anim_done`, `x`, `y`, `alpha`.", "from": {"vslice": ["currentDialogueBox"]}},
+    {"name": "text", "kind": "field", "type": "text", "read_only": true, "status": "native", "doc": "The box's text: `visible`, `text`.", "from": {"vslice": ["textDisplay"]}},
+    {"name": "start_music", "kind": "fn", "args": [], "status": "native", "doc": "Start the conversation's music.", "from": {"vslice": ["setupMusic"]}},
+    {"name": "stop_music", "kind": "fn", "args": [], "status": "native", "doc": "Stop it.", "from": {"vslice": ["music.stop"]}}
+  ]
+}

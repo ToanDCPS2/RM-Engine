@@ -63,12 +63,11 @@ pub fn mount(assets: &Assets) {
     funkin_core::vfs::set_user_layer(assets.root(), &[user_dir()]);
 }
 
-/// A mod folder's title (`_polymod_meta.json`), else its folder name.
+/// A mod folder's title (its metadata's), else its folder name.
 fn mod_title(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("_polymod_meta.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_owned))
+    crate::rm_mod::info(dir)
+        .get("title")
+        .and_then(|t| t.as_str().map(str::to_owned))
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
 }

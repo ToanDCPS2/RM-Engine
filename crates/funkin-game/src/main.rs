@@ -7,7 +7,7 @@
 //! ```text
 //! RMEngine                         boot: run setup if needed, then open the game window
 //! RMEngine play <song> [difficulty] [variation]
-//! RMEngine setup [--path DIR] [--reference]
+//! RMEngine setup [--path DIR]
 //! RMEngine setup --download [--accept-license]   get the files from The Funkin' Crew's repository
 //! RMEngine status
 //! RMEngine songs
@@ -20,11 +20,17 @@ mod app;
 mod assets;
 mod hud_scan;
 mod audio;
-mod chart_editor;
-mod char_editor;
-mod stage_editor;
+mod file_dialog;
+mod console;
+mod modchart;
+mod modchart_editor;
+mod dialogue_editor;
 mod game_over;
 mod gfx;
+mod glass;
+mod rm_chart;
+mod rm_char;
+mod rm_stage;
 mod health_icon;
 #[cfg(feature = "importer")]
 mod install;
@@ -69,7 +75,8 @@ use funkin_core::scoring::{calculate_rank, tally_completion};
 use funkin_core::song::SongRegistry;
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // env_logger as before, plus script prints and warnings for the console.
+    console::install_logger();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The binary an update replaced.
     #[cfg(feature = "importer")]
@@ -118,11 +125,7 @@ fn run(args: &[String]) -> Result<(), String> {
             setup::run_download(args.iter().any(|a| a == "--accept-license")).map(|_| ())
         }
         #[cfg(feature = "importer")]
-        Some("setup") => setup::run_setup(
-            flag_value(args, "--path").map(PathBuf::from),
-            args.iter().any(|a| a == "--reference"),
-        )
-        .map(|_| ()),
+        Some("setup") => setup::run_setup(flag_value(args, "--path").map(PathBuf::from)).map(|_| ()),
         #[cfg(feature = "importer")]
         Some("reset") => {
             funkin_assets::marker::clear_marker().map_err(|e| e.to_string())?;
@@ -155,6 +158,22 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("songs") => list_songs(&asset_root(args)?),
+        // `RMEngine convert-base <assets folder> <out folder>`: convert
+        // the base game into RM Engine's `game/` layout.
+        Some("convert-base") => {
+            let (Some(src), Some(dst)) = (pos.get(1), pos.get(2)) else {
+                return Err("usage: RMEngine convert-base <assets folder> <out folder>".into());
+            };
+            let src = PathBuf::from(src);
+            let t = std::time::Instant::now();
+            let r = funkin_assets::convert::convert_base(&src, None, Path::new(dst), &[], |p| eprint!("\r{}/{}", p.done, p.total)).map_err(|e| e.to_string())?;
+            eprintln!();
+            println!(
+                "{} songs, {} characters, {} stages, {} skins, {} weeks, {} scripts; {} files, {} MB in {:.1}s; {} notes (see conversion-report.txt)",
+                r.songs, r.characters, r.stages, r.skins, r.weeks, r.scripts, r.files, r.bytes / 1_000_000, t.elapsed().as_secs_f32(), r.notes.len()
+            );
+            Ok(())
+        }
         // `RMEngine convert <mod folder>...`: convert V-Slice, Psych and Codename Engine mods
         // into RM Engine mods (a new folder next to each; the original is kept).
         Some("convert") => {
@@ -171,7 +190,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     base = Some(base_asset_root(args)?);
                 }
                 let result = match kind {
-                    crate::menus::mods::ModKind::VSlice => crate::rm_mod::convert_vslice(&src, &crate::psych::Progress::default()),
+                    crate::menus::mods::ModKind::VSlice | crate::menus::mods::ModKind::OldRm => crate::rm_mod::convert_vslice(&src, &crate::psych::Progress::default()),
                     // A Psych mod's conversion reads the base game's files (its characters and stages).
                     crate::menus::mods::ModKind::Psych => crate::psych::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
                     crate::menus::mods::ModKind::Codename => crate::codename::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
@@ -256,14 +275,8 @@ fn asset_root(args: &[String]) -> Result<PathBuf, String> {
 fn base_asset_root(args: &[String]) -> Result<PathBuf, String> {
     if let Some(p) = flag_value(args, "--assets") {
         let p = PathBuf::from(p);
-        if p.is_file() {
-            funkin_core::vfs::mount(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-        if !funkin_core::vfs::is_dir(&p.join("data").join("songs")) {
-            return Err(format!(
-                "'{}' is not a game asset folder (no data\\songs).",
-                p.display()
-            ));
+        if !p.join("mod.json").is_file() || !p.join("songs").is_dir() {
+            return Err(format!("'{}' is not a converted game folder (no mod.json and songs\\).", p.display()));
         }
         return Ok(p);
     }
@@ -271,24 +284,6 @@ fn base_asset_root(args: &[String]) -> Result<PathBuf, String> {
     {
         match funkin_assets::resolve_asset_root() {
             funkin_assets::AssetStatus::Ready(m) => {
-                // Imports from before font extraction existed: pull the fonts out now.
-                let fonts = funkin_assets::paths::fonts_dir();
-                if m.mode == funkin_assets::ImportMode::Reference && !fonts.join("5by7.ttf").exists() {
-                    for exe in funkin_assets::validate::EXECUTABLE_NAMES {
-                        let p = m.source_install_dir.join(exe);
-                        if p.is_file() {
-                            if let Err(e) = funkin_assets::fonts::extract_embedded_fonts(&p, &fonts) {
-                                log::warn!("fonts: {e}");
-                            }
-                            break;
-                        }
-                    }
-                }
-                // Credits (and audio) the official build keeps inside its
-                // executable. A download has no executable: its pack holds them.
-                if !m.source_install_dir.as_os_str().is_empty() {
-                    funkin_assets::embedded::prepare(&m.source_install_dir, &m.asset_root);
-                }
                 Ok(m.asset_root)
             }
             funkin_assets::AssetStatus::SetupRequired(why) => {
@@ -459,8 +454,7 @@ mod setup {
     use std::path::PathBuf;
 
     use funkin_assets::{
-        import_installation, scan_common_locations, validate_installation, ImportMode,
-        InstallMarker,
+        import_installation, scan_common_locations, validate_installation, InstallMarker,
     };
 
     fn prompt(q: &str) -> String {
@@ -488,7 +482,7 @@ mod setup {
     }
 
     /// Interactive first-boot setup. Refuses to finish without a valid installation.
-    pub fn run_setup(path: Option<PathBuf>, reference: bool) -> Result<InstallMarker, String> {
+    pub fn run_setup(path: Option<PathBuf>) -> Result<InstallMarker, String> {
         let source = match path {
             Some(p) => p,
             None => {
@@ -536,21 +530,15 @@ mod setup {
             inst.song_count
         );
 
-        let mode = if reference {
-            ImportMode::Reference
-        } else {
-            ImportMode::Pack
-        };
         let mut last_pct = u64::MAX;
-        let marker = import_installation(&inst.install_dir, mode, |p| {
+        let marker = import_installation(&inst.install_dir, |p| {
             let pct = p.files_done * 100 / p.files_total.max(1);
             if pct != last_pct {
                 last_pct = pct;
                 print!(
-                    "\rImporting... {pct:>3}% ({}/{} files, {} MB)",
+                    "\rMaking the game folder... {pct:>3}% ({}/{} files)",
                     p.files_done,
-                    p.files_total,
-                    p.bytes_done / 1_048_576
+                    p.files_total
                 );
                 let _ = std::io::stdout().flush();
             }
@@ -586,7 +574,7 @@ mod setup {
             let pct = match p.stage {
                 Stage::Listing => 0,
                 Stage::Downloading => p.bytes_done * 100 / p.bytes_total.max(1),
-                Stage::Packing => p.files_done * 100 / p.files_total.max(1),
+                Stage::Converting => p.files_done * 100 / p.files_total.max(1),
             };
             if (p.stage, pct) != shown {
                 if p.stage != shown.0 && shown.1 != u64::MAX {
@@ -602,7 +590,7 @@ mod setup {
                         p.bytes_done / 1_048_576,
                         p.bytes_total / 1_048_576
                     ),
-                    Stage::Packing => print!("\rPacking... {pct:>3}% ({}/{} files)", p.files_done, p.files_total),
+                    Stage::Converting => print!("\rMaking the game folder... {pct:>3}% ({}/{} files)", p.files_done, p.files_total),
                 }
                 let _ = std::io::stdout().flush();
             }

@@ -726,7 +726,7 @@ impl Results {
 
     /// The player character owning `character_id` (`getCharacterOwnerId`), default bf.
     fn player_data(assets: &Assets, character_id: &str) -> PlayerJson {
-        let dir = assets.root().join("data").join("players");
+        let dir = assets.data_dir().join("players");
         let read = |id: &str| -> Option<PlayerJson> {
             let s = funkin_core::vfs::read_to_string(&dir.join(format!("{id}.json"))).ok()?;
             serde_json::from_str(&s).map_err(|e| log::warn!("players/{id}: {e}")).ok()

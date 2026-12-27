@@ -1,7 +1,8 @@
 //! Where this port keeps its own data.
 //!
 //! On Windows 11 this is `%LOCALAPPDATA%\RM Engine\` (local, not roaming:
-//! the imported assets are large and should not sync across machines).
+//! an unfinished download is large and should not sync across machines). The
+//! game itself is the `game/` folder next to the executable.
 
 use std::path::PathBuf;
 
@@ -41,29 +42,15 @@ pub fn migrate_old_dir(old: &std::path::Path, new: &std::path::Path) -> PathBuf 
     }
 }
 
-/// Where imported assets are copied to.
-pub fn imported_assets_dir() -> PathBuf {
-    data_dir().join("assets")
-}
-
 /// The first-boot marker file.
 pub fn marker_path() -> PathBuf {
     data_dir().join("install.json")
 }
 
-/// File name of the asset pack.
-pub const PACK_FILE_NAME: &str = "assets.pak";
-
-/// The asset pack: `assets.pak` next to the executable.
-pub fn pack_path() -> PathBuf {
+/// The folder the executable is in.
+pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_owned()))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(PACK_FILE_NAME)
-}
-
-/// Fonts extracted from the game executable (`<data_dir>/fonts`).
-pub fn fonts_dir() -> PathBuf {
-    data_dir().join("fonts")
 }

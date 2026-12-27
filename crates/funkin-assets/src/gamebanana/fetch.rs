@@ -92,9 +92,14 @@ pub fn download(file: &GbFile, dest: &Path, done: &AtomicU64, abort: &AtomicBool
     }
     let part = dest.with_extension("part");
     let chunks = dest.with_extension("chunks");
-    let digest = fetch(&file.url, file.size, &part, &chunks, done, abort, true)?;
+    // MediaFire and Google Drive: ask for the file's address first.
+    let (url, size) = super::offsite::direct(file).map_err(FetchError::Net)?;
+    if size > MAX_DOWNLOAD {
+        return Err(FetchError::TooBig(size));
+    }
+    let digest = fetch(&url, size, &part, &chunks, done, abort, true)?;
     let len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let ok_size = file.size == 0 || len == file.size;
+    let ok_size = size == 0 || len == size;
     let ok_sum = file.md5.len() != 32 || digest == file.md5;
     let _ = fs::remove_file(&chunks);
     if !(ok_size && ok_sum) {
@@ -333,6 +338,9 @@ fn fetch(url: &str, size_hint: u64, part: &Path, chunks: &Path, done: &AtomicU64
         resp.get_uri().to_string()
     };
     let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if header("content-type").is_some_and(|t| t.starts_with("text/html")) {
+        return Err(FetchError::Net(GbError::Bad("a web page came back instead of the file".into())));
+    }
     let ranged = resp.status().as_u16() == 206;
     let (from, total) = if ranged {
         header("content-range").as_deref().and_then(content_range).unwrap_or((u64::MAX, None))

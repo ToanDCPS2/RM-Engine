@@ -132,6 +132,8 @@ impl MapKey {
         Ok(match v {
             Value::Bool(b) => MapKey::Bool(*b),
             Value::Int(i) => MapKey::Int(*i),
+            // 2.0 and 2 are one key, as they are equal.
+            Value::Float(f) if f.fract() == 0.0 && f.abs() < 9e15 => MapKey::Int(*f as i64),
             Value::Str(s) => MapKey::Str(s.clone()),
             other => return Err(format!("a {} can't be a map key (use a string, an int or a bool)", other.type_name())),
         })

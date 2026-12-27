@@ -57,6 +57,8 @@ impl Pcm {
 pub struct Track {
     pub pcm: Pcm,
     volume: AtomicU32,
+    /// Silent whatever its volume (`song.player_voice` / `song.opponent_voice` off).
+    muted: AtomicBool,
 }
 
 impl Track {
@@ -64,7 +66,15 @@ impl Track {
         Arc::new(Self {
             pcm,
             volume: AtomicU32::new(1.0f32.to_bits()),
+            muted: AtomicBool::new(false),
         })
+    }
+    pub fn set_muted(&self, m: bool) {
+        self.muted.store(m, Ordering::Relaxed);
+    }
+    /// What the mixer plays it at.
+    fn gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) { 0.0 } else { self.volume() }
     }
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.to_bits(), Ordering::Relaxed);
@@ -231,7 +241,7 @@ impl Mixer {
                 for t in &self.tracks {
                     let src = ms / 1000.0 * t.pcm.rate as f64;
                     let (sl, sr) = sample(&t.pcm, src);
-                    let v = t.volume();
+                    let v = t.gain();
                     l += sl * v;
                     r += sr * v;
                 }
@@ -250,7 +260,7 @@ impl Mixer {
                     *pos = 0.0;
                 }
                 let (sl, sr) = sample(&t.pcm, *pos);
-                let v = t.volume();
+                let v = t.gain();
                 l += sl * v;
                 r += sr * v;
                 *pos += t.pcm.rate as f64 / rate;

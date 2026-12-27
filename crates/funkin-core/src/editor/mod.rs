@@ -144,6 +144,7 @@ pub fn new_metadata(variation: &str) -> SongMetadata {
             album: None,
             discord_rpc_image: None,
             sticker_pack: None,
+            freeplay_player: None,
             preview_start: DEFAULT_PREVIEW_START_TIME,
             preview_end: DEFAULT_PREVIEW_END_TIME,
         },

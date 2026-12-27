@@ -664,7 +664,7 @@ pub fn write_song(ctx: &mut Ctx, s: &SongSource, [player, gf, opponent]: [&Strin
             // Codename reads a legacy chart as opponent, player and girlfriend lines.
             write_strum_lines(ctx, &s.id, vec![json!({ "slot": 1, "type": 0, "own": true }), json!({ "slot": 0, "type": 1, "own": true }), json!({ "slot": 2, "type": 2, "own": true })])?;
             let tcs = c.time_changes();
-            let mut ev = c.camera_events(&[]);
+            let mut ev = c.camera_events(&[], false);
             let mut sk = HashMap::new();
             let mut resolve = |name: &str, slot: usize| crate::psych::resolve_character(ctx, Some(name), [Role::Player, Role::Opponent, Role::Girlfriend][slot.min(2)]);
             ev.extend(crate::psych::chart::convert_events(&c.events, &tcs, &mut sk, &mut resolve));

@@ -1,0 +1,7 @@
+{
+  "namespace": "note",
+  "doc": "The kinds of notes a chart can use.",
+  "items": [
+    {"name": "define", "kind": "fn", "args": [{"name": "kind", "type": "string"}, {"name": "opts", "type": "#{ title?, no_anim? }", "optional": true}], "status": "native", "doc": "Add a kind of note a chart can use. `title` is its name in the chart editor; `no_anim` leaves the characters' animation to the script.", "from": {"vslice": ["NoteKind.new"]}}
+  ]
+}

@@ -97,7 +97,7 @@ impl TtfFont {
         self.line_height(size) * lines.max(1) as f32 + 2.0 * GUTTER
     }
 
-    fn ascent(&self, size: f32) -> f32 {
+    pub fn ascent(&self, size: f32) -> f32 {
         self.font.horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.8)
     }
 
@@ -173,6 +173,20 @@ impl TtfFont {
             pen += adv;
         }
         (pen - GUTTER) * sx
+    }
+
+    /// [`Self::draw`] with `gap` more pixels after each letter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_spaced(&self, gfx: &mut Gfx, text: &str, x: f32, y: f32, size: f32, gap: f32, color: Color) {
+        if gap == 0.0 {
+            self.draw(gfx, text, x, y, size, color);
+            return;
+        }
+        let mut pen = x;
+        let mut one = [0u8; 4];
+        for c in text.chars() {
+            pen += self.draw(gfx, c.encode_utf8(&mut one), pen, y, size, color) + gap;
+        }
     }
 
     pub fn draw(&self, gfx: &mut Gfx, text: &str, x: f32, y: f32, size: f32, color: Color) -> f32 {

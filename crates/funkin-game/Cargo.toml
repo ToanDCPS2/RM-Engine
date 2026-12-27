@@ -15,16 +15,18 @@ default = ["importer", "dialog"]
 # First-boot detection / validation / import. Disable with
 # `--no-default-features` to remove the importer entirely; you then pass an
 # asset folder with `--assets <dir>`.
-importer = ["dep:funkin-assets"]
+importer = []
 # Native Windows folder picker for setup.
 dialog = ["importer", "dep:rfd"]
 
 [dependencies]
 funkin-core = { path = "../funkin-core" }
 funkin-script = { path = "../funkin-script" }
+mixtape-api = { path = "../mixtape-api" }
 hx2tape = { path = "../hx2tape" }
 lua2tape = { path = "../lua2tape" }
-funkin-assets = { path = "../funkin-assets", optional = true }
+# Also the RM layout writer the mod importers use, so always built.
+funkin-assets = { path = "../funkin-assets" }
 rfd = { version = "0.14", optional = true }
 log.workspace = true
 env_logger = "0.11"
@@ -45,6 +47,9 @@ openh264 = "0.9.10"
 mp4 = "0.14.0"
 matroska-demuxer = "0.8.1"
 rusty_vp9 = "0.3.0"
+# AV1. Without its assembly, which would need `nasm` to build; 1080p still
+# decodes several times faster than it plays.
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 de265-sys = { path = "../de265-sys" }
 symphonia = { version = "0.5.4", default-features = false, features = ["aac"] }
 gilrs = "0.11.2"

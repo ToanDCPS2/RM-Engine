@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
-/// The HUDs a strumline offset can be set for (Options > Strumline Position).
-pub const HUD_NAMES: [&str; 4] = ["Base Game", "Psych Engine", "Leather Engine", "Forever Engine"];
+/// Options > HUD > Time Bar: what the text over the bar shows.
+pub const TIME_BAR_NAMES: [&str; 3] = ["Off", "Time Left", "Song Name"];
 
-/// New: where one HUD's strumlines sit, moved from their usual place (px,
+/// New: where the strumlines sit, moved from their usual place (px,
 /// x right and y down): each strumline as a whole, and each lane on top.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,18 +88,41 @@ pub struct Settings {
     pub hide_opponent_notes: bool,
     /// New on desktop: pressing a key with no note to hit isn't penalized.
     pub ghost_tapping: bool,
-    /// New: Psych Engine's HUD (its time bar at the top, its health bar in
-    /// the characters' colours). Not with another engine's HUD.
-    pub psych_hud: bool,
-    /// New: Leather Engine's HUD (time bar with the song name, "<  Score ~
-    /// Misses ~ Accuracy ~ rank  >", side ratings). Not with another engine's HUD.
-    pub leather_hud: bool,
-    /// New: Forever Engine's HUD ("Score • Accuracy • Combo Breaks • Rank",
-    /// the song title and engine mark, its strumlines and popups). Not with
-    /// another engine's HUD.
-    pub forever_hud: bool,
-    /// New: each HUD's strumline offsets, in [`HUD_NAMES`] order.
-    pub strum_offsets: [StrumOffsets; 4],
+    /// New: the reset key doesn't end the song.
+    pub no_reset: bool,
+    /// New (Options > HUD): the time bar, 0 off, 1 with the time left, 2
+    /// with the song name ([`TIME_BAR_NAMES`]).
+    pub time_bar: u8,
+    /// New: the time bar's width, percent of the screen (20..=100).
+    pub time_bar_length: i32,
+    /// New: the health bar in the characters' colours (their files'
+    /// `icon.color`, else the icon's main colour).
+    pub colored_health_bar: bool,
+    /// New: what the stats line under the health bar shows.
+    pub hud_score: bool,
+    pub hud_misses: bool,
+    pub hud_accuracy: bool,
+    /// The rating word (Sick!, Great, ...).
+    pub hud_rating: bool,
+    /// The full combo mark (SFC, GFC, FC, SDCB, Clear).
+    pub hud_fc: bool,
+    pub hud_combo: bool,
+    /// Notes per second.
+    pub hud_nps: bool,
+    /// Sick / Good / Bad / Shit / Miss counts down the left side.
+    pub judgement_counter: bool,
+    /// New: the strumline offsets (Options > Strumline Position).
+    pub strum_offset: StrumOffsets,
+    /// Before 0.6.1: one HUD style of four and a set of offsets each (read,
+    /// turned into the HUD options above, then dropped).
+    #[serde(skip_serializing)]
+    psych_hud: bool,
+    #[serde(skip_serializing)]
+    leather_hud: bool,
+    #[serde(skip_serializing)]
+    forever_hud: bool,
+    #[serde(skip_serializing)]
+    strum_offsets: Option<Vec<StrumOffsets>>,
     /// New: notes come toward you down tilted 3D highways, one per strumline
     /// (only the player's, centred, with middlescroll). Forces downscroll.
     pub note_highway: bool,
@@ -134,6 +157,15 @@ pub struct Settings {
     pub performance_mode: bool,
     /// New: smooth texture filtering; off draws everything nearest-neighbour.
     pub antialiasing: bool,
+    /// New: trilinear mipmaps for smooth art, so it doesn't shimmer when drawn
+    /// smaller than it was made (pixel art is never mipmapped).
+    pub mipmaps: bool,
+    /// New: multisample anti-aliasing for sprite and shape edges: 0 (off), 2, 4 or 8.
+    pub msaa: u32,
+    /// New: draw at twice the window's resolution and shrink it (supersampling).
+    pub supersampling: bool,
+    /// New: FXAA, a smoothing filter over the finished picture.
+    pub fxaa: bool,
     pub flashing_lights: bool,
     pub zoom_camera: bool,
     pub subtitles: bool,
@@ -177,10 +209,23 @@ impl Default for Settings {
             middlescroll: false,
             hide_opponent_notes: false,
             ghost_tapping: false,
+            no_reset: false,
+            time_bar: 0,
+            time_bar_length: 35,
+            colored_health_bar: false,
+            hud_score: true,
+            hud_misses: false,
+            hud_accuracy: false,
+            hud_rating: false,
+            hud_fc: false,
+            hud_combo: false,
+            hud_nps: false,
+            judgement_counter: false,
+            strum_offset: StrumOffsets::default(),
             psych_hud: false,
             leather_hud: false,
             forever_hud: false,
-            strum_offsets: [StrumOffsets::default(); 4],
+            strum_offsets: None,
             note_highway: false,
             highway_angled_notes: false,
             drum_mode: false,
@@ -194,6 +239,10 @@ impl Default for Settings {
             video_cutscenes: true,
             performance_mode: false,
             antialiasing: true,
+            mipmaps: false,
+            msaa: 0,
+            supersampling: false,
+            fxaa: false,
             flashing_lights: true,
             zoom_camera: true,
             subtitles: true,
@@ -243,19 +292,6 @@ pub fn settings_path() -> PathBuf {
 }
 
 impl Settings {
-    /// Which of [`HUD_NAMES`] is on.
-    pub fn hud_index(&self) -> usize {
-        if self.psych_hud {
-            1
-        } else if self.leather_hud {
-            2
-        } else if self.forever_hud {
-            3
-        } else {
-            0
-        }
-    }
-
     pub fn load() -> Self {
         let p = settings_path();
         match std::fs::read_to_string(&p) {
@@ -296,18 +332,29 @@ impl Settings {
     }
 
     pub(crate) fn clamp(&mut self) {
-        // The old split options become the one Psych Engine HUD.
-        if std::mem::take(&mut self.psych_time_bar) | std::mem::take(&mut self.psych_health_bar) {
-            self.psych_hud = true;
+        // The old HUD styles become the HUD options that look most like them.
+        let psych = std::mem::take(&mut self.psych_time_bar) | std::mem::take(&mut self.psych_health_bar) | std::mem::take(&mut self.psych_hud);
+        let leather = std::mem::take(&mut self.leather_hud) && !psych;
+        let forever = std::mem::take(&mut self.forever_hud) && !psych && !leather;
+        let old = [psych, leather, forever];
+        if let Some(i) = old.iter().position(|&o| o) {
+            self.time_bar = [1, 2, 0][i];
+            self.colored_health_bar = i < 2;
+            self.hud_misses = true;
+            self.hud_accuracy = true;
+            self.hud_rating = true;
+            self.hud_fc = true;
+            self.judgement_counter = i == 1;
         }
-        // One HUD at a time.
-        if self.psych_hud {
-            self.leather_hud = false;
-            self.forever_hud = false;
+        // Keep the offsets of the HUD that was in use.
+        if let Some(v) = self.strum_offsets.take() {
+            let i = old.iter().position(|&o| o).map_or(0, |i| i + 1);
+            if let Some(o) = v.get(i).or(v.first()) {
+                self.strum_offset = *o;
+            }
         }
-        if self.leather_hud {
-            self.forever_hud = false;
-        }
+        self.time_bar = self.time_bar.min(2);
+        self.time_bar_length = self.time_bar_length.clamp(20, 100);
         self.strumline_background = self.strumline_background.clamp(0, 100);
         self.note_splash_opacity = self.note_splash_opacity.clamp(0, 100);
         self.debug_display_bg = self.debug_display_bg.clamp(0, 100);
@@ -665,16 +712,22 @@ mod tests {
     }
 
     #[test]
-    fn old_psych_bars_become_psych_hud() {
+    fn old_hud_styles_become_hud_options() {
         let mut s: Settings = serde_json::from_str(r#"{"psych_health_bar": true, "leather_hud": true}"#).unwrap();
         s.clamp();
-        assert!(s.psych_hud);
-        assert!(!s.leather_hud, "only one HUD style at a time");
-        let mut s: Settings = serde_json::from_str(r#"{"leather_hud": true, "forever_hud": true}"#).unwrap();
+        assert_eq!(s.time_bar, 1);
+        assert!(s.colored_health_bar && s.hud_accuracy && !s.judgement_counter);
+        let off = r#"{"side": [[0.0, 0.0], [0.0, 0.0]], "lanes": [[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]]}"#;
+        let moved = off.replacen("[[0.0, 0.0], [0.0, 0.0]]", "[[5.0, 6.0], [0.0, 0.0]]", 1);
+        let mut s: Settings = serde_json::from_str(&format!(r#"{{"leather_hud": true, "forever_hud": true, "strum_offsets": [{off}, {off}, {moved}, {off}]}}"#)).unwrap();
         s.clamp();
-        assert!(s.leather_hud && !s.forever_hud);
+        assert_eq!(s.time_bar, 2);
+        assert!(s.judgement_counter);
+        assert_eq!(s.strum_offset.side[0], [5.0, 6.0]);
         let out = serde_json::to_string(&s).unwrap();
-        assert!(!out.contains("psych_health_bar") && !out.contains("psych_time_bar"));
+        for old in ["psych_health_bar", "psych_time_bar", "psych_hud", "leather_hud", "forever_hud", "strum_offsets"] {
+            assert!(!out.contains(&format!("\"{old}\"")), "{old}");
+        }
     }
 
     #[test]

@@ -1,25 +1,29 @@
-//! lua2tape: Psych Engine Lua scripts → Mixtape (`.tape`).
+//! lua2tape: Psych Engine Lua scripts → Mixtape (`.tape`) on the Mixtape API.
 //!
-//! Each Lua script becomes a Mixtape file with one class, extending the
-//! engine's `PsychLua` (a `Module` that serves Psych's Lua API and turns the
-//! engine's events into Psych's callbacks). The script's own code becomes
-//! plain Mixtape: its functions are top-level `fn`s, its globals (and
-//! top-level locals) top-level `let mut`s, and its main chunk `lua_main()`,
-//! run on the script's `onCreate` as Psych runs it when the script loads.
-//! Psych's functions (`setProperty`, `makeLuaSprite`, ...) are calls on
-//! `game`, the script object; Psych's variables (`curBeat`, ...) are read
-//! from it. Lua's own semantics (tables, `..`, `#`, the `string` / `math` /
-//! `table` libraries) come from small `lua_*` helpers written into the file,
-//! only those it uses. The file is marked `//! lua-conditions`, so conditions
-//! work as in Lua (only `nil` and `false` are false) and `and` / `or` give
-//! back values.
+//! Each Lua script becomes a plain Mixtape API script: its functions are
+//! top-level `fn`s, its globals (and top-level locals) top-level `let mut`s,
+//! its main chunk `setup()`, run when the script loads as Psych runs it,
+//! and each Psych callback it defines an `on` / `after` block calling it
+//! with the event's values ([`psych_api::BLOCKS`]). Psych's functions,
+//! variables and property paths become Mixtape API code ([`psych_api`]):
+//! no Psych or Flixel name is left. Lua's own semantics (tables, `..`, `#`,
+//! the `string` / `math` / `table` libraries) that Mixtape has no operation for come from small
+//! helpers written into the file, only those it uses. The file is marked
+//! `//! loose-conditions` (only `nil` and
+//! `false` are false) and `and` / `or` give back values.
 //!
 //! What isn't translated stops the translation (`goto`, ...) or is listed in
-//! [`Translation::unsupported`]: Psych functions the engine doesn't serve yet,
-//! multiple return values, varargs.
+//! [`Translation::unsupported`] and left as a comment: Psych functions with
+//! no Mixtape API name yet, multiple return values, varargs.
 
+mod haxe;
+pub mod hx_native;
 mod lexer;
 mod parser;
+mod prepare;
+mod psych_api;
+pub mod vslice;
+pub use psych_api::property_path;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -62,8 +66,6 @@ impl Scope {
 #[derive(Debug, Clone)]
 pub struct Translation {
     pub tape: String,
-    /// The Mixtape class's name.
-    pub class: String,
     /// Psych functions the script calls, that the engine serves.
     pub api: BTreeSet<String>,
     /// Psych callbacks the script defines.
@@ -117,6 +119,51 @@ pub const CALLBACKS: &[(&str, &[&str])] = &[
     ("onCustomSubstateDestroy", &["name"]),
 ];
 
+/// Psych 1.0.4's functions, for a script that asks whether one is there
+/// (`if cancelTween then`): it always is.
+const PSYCH_FUNCS: &[&str] = &[
+    "FlxColor", "addAnimation", "addAnimationByIndices", "addAnimationByIndicesLoop", "addAnimationByPrefix",
+    "addAnimationBySymbol", "addAnimationBySymbolIndices", "addCameraFollowPoint", "addCameraScroll",
+    "addCharacterToList", "addHScript", "addHaxeLibrary", "addHealth", "addHits", "addInstance", "addLuaScript",
+    "addLuaSprite", "addLuaText", "addMisses", "addOffset", "addScore", "addToGroup", "anyGamepadJustPressed",
+    "anyGamepadPressed", "anyGamepadReleased", "callMethod", "callMethodFromClass", "callOnHScript", "callOnLuas",
+    "callOnScripts", "callScript", "cameraFade", "cameraFlash", "cameraSetTarget", "cameraShake", "cancelTimer",
+    "cancelTween", "characterDance", "characterPlayAnim", "checkFileExists", "close", "createInstance",
+    "debugPrint", "deleteFile", "directoryFileList", "doTweenAlpha", "doTweenAngle", "doTweenColor", "doTweenX",
+    "doTweenY", "doTweenZoom", "endSong", "eraseSaveData", "exitSong", "flushSaveData", "gamepadAnalogX",
+    "gamepadAnalogY", "gamepadJustPressed", "gamepadPressed", "gamepadReleased", "getCharacterX", "getCharacterY",
+    "getColorFromHex", "getColorFromName", "getColorFromString", "getDataFromSave", "getGraphicMidpointX",
+    "getGraphicMidpointY", "getHealth", "getMidpointX", "getMidpointY", "getModSetting", "getMouseX", "getMouseY",
+    "getObjectOrder", "getPixelColor", "getProperty", "getPropertyFromClass", "getPropertyFromGroup",
+    "getPropertyLuaSprite", "getRandomBool", "getRandomFloat", "getRandomInt", "getRunningScripts",
+    "getScreenPositionX", "getScreenPositionY", "getShaderBool", "getShaderBoolArray", "getShaderFloat",
+    "getShaderFloatArray", "getShaderInt", "getShaderIntArray", "getSongPosition", "getSoundPitch",
+    "getSoundTime", "getSoundVolume", "getTextFont", "getTextFromFile", "getTextSize", "getTextString",
+    "getTextWidth", "getVar", "initLuaShader", "initSaveData", "instanceArg", "isRunning", "keyJustPressed",
+    "keyPressed", "keyReleased", "keyboardJustPressed", "keyboardPressed", "keyboardReleased", "loadAnimateAtlas",
+    "loadFrames", "loadGraphic", "loadMultipleFrames", "loadSong", "luaSoundExists",
+    "luaSpriteAddAnimationByIndices", "luaSpriteAddAnimationByPrefix", "luaSpriteExists", "luaSpriteMakeGraphic",
+    "luaSpritePlayAnimation", "luaTextExists", "makeAnimatedLuaSprite", "makeFlxAnimateSprite", "makeGraphic",
+    "makeLuaSprite", "makeLuaText", "mouseClicked", "mousePressed", "mouseReleased", "musicFadeIn",
+    "musicFadeOut", "noteTweenAlpha", "noteTweenAngle", "noteTweenDirection", "noteTweenX", "noteTweenY",
+    "objectPlayAnimation", "objectsOverlap", "pauseSound", "playAnim", "playMusic", "playSound", "precacheImage",
+    "precacheMusic", "precacheSound", "removeFromGroup", "removeHScript", "removeLuaScript", "removeLuaSprite",
+    "removeLuaText", "removeSpriteShader", "restartSong", "resumeSound", "runHaxeCode", "runHaxeFunction",
+    "runTimer", "saveFile", "scaleLuaSprite", "scaleObject", "screenCenter", "setBlendMode",
+    "setCameraFollowPoint", "setCameraScroll", "setCharacterX", "setCharacterY", "setDataFromSave",
+    "setGraphicSize", "setHealth", "setHealthBarColors", "setHits", "setLuaSpriteCamera",
+    "setLuaSpriteScrollFactor", "setMisses", "setObjectCamera", "setObjectOrder", "setOnHScript", "setOnLuas",
+    "setOnScripts", "setProperty", "setPropertyFromClass", "setPropertyFromGroup", "setPropertyLuaSprite",
+    "setRatingFC", "setRatingName", "setRatingPercent", "setScore", "setScrollFactor", "setShaderBool",
+    "setShaderBoolArray", "setShaderFloat", "setShaderFloatArray", "setShaderInt", "setShaderIntArray",
+    "setShaderSampler2D", "setSoundPitch", "setSoundTime", "setSoundVolume", "setSpriteShader",
+    "setTextAlignment", "setTextAutoSize", "setTextBorder", "setTextColor", "setTextFont", "setTextHeight",
+    "setTextItalic", "setTextSize", "setTextString", "setTextWidth", "setTimeBarColors", "setVar",
+    "soundFadeCancel", "soundFadeIn", "soundFadeOut", "startCountdown", "startDialogue", "startTween",
+    "startVideo", "stopSound", "stringEndsWith", "stringSplit", "stringStartsWith", "stringTrim", "triggerEvent",
+    "updateHitbox", "updateHitboxFromGroup", "updateScoreText",
+];
+
 /// Every variable Psych 1.0.4 sets for Lua scripts (FunkinLua's `set(...)`):
 /// one the engine doesn't serve is worth reporting; any other unset global
 /// is nil in Psych too.
@@ -136,72 +183,6 @@ const PSYCH_ALL_VARS: &[&str] = &[
     "timeBarType", "totalNotesHit", "totalPlayed", "version", "week", "weekRaw",
 ];
 
-/// Psych Lua functions the engine's `PsychLua` serves.
-pub const API: &[&str] = &[
-    // Properties.
-    "getProperty", "setProperty", "getPropertyFromClass", "setPropertyFromClass", "getPropertyFromGroup", "setPropertyFromGroup",
-    "getVar", "setVar", "setGlobalFromScript", "getGlobalFromScript",
-    // Sprites.
-    "makeLuaSprite", "makeAnimatedLuaSprite", "makeGraphic", "addLuaSprite", "removeLuaSprite", "luaSpriteExists",
-    "addAnimationByPrefix", "addAnimationByIndices", "addAnimationByIndicesLoop", "addAnimation", "addOffset", "playAnim", "objectPlayAnimation",
-    "luaSpritePlayAnimation", "luaSpriteAddAnimationByPrefix", "setScrollFactor", "scaleObject", "setGraphicSize", "updateHitbox", "screenCenter",
-    "setObjectCamera", "setObjectOrder", "getObjectOrder", "setBlendMode", "objectsOverlap", "getMidpointX", "getMidpointY", "getGraphicMidpointX",
-    "getGraphicMidpointY", "getScreenPositionX", "getScreenPositionY", "loadGraphic", "loadFrames", "setColor",
-    // Texts.
-    "makeLuaText", "addLuaText", "removeLuaText", "setTextString", "setTextSize", "setTextColor", "setTextFont", "setTextWidth", "setTextAlignment",
-    "setTextBorder", "getTextString", "luaTextExists",
-    // Tweens and timers.
-    "doTweenX", "doTweenY", "doTweenAngle", "doTweenAlpha", "doTweenZoom", "doTweenColor", "startTween", "cancelTween", "noteTweenX", "noteTweenY",
-    "noteTweenAngle", "noteTweenAlpha", "noteTweenDirection", "runTimer", "cancelTimer",
-    // Characters and the camera.
-    "characterPlayAnim", "characterDance", "triggerEvent", "cameraFlash", "cameraShake", "cameraFade", "cameraSetTarget", "setCameraScroll",
-    "getCameraFollowX", "getCameraFollowY",
-    // Song and game.
-    "startVideo", "playSound", "playMusic", "stopSound", "soundFadeIn", "soundFadeOut", "setSoundVolume", "getSoundVolume", "pauseSound", "resumeSound",
-    "precacheImage", "precacheSound", "precacheMusic", "getSongPosition", "setHealth", "getHealth", "addHealth", "setScore", "addScore", "getScore",
-    "setMisses", "addMisses", "getMisses", "setHits", "addHits", "getHits", "getRandomInt", "getRandomFloat", "getRandomBool", "debugPrint", "close",
-    "endSong", "restartSong", "exitSong", "keyJustPressed", "keyPressed", "keyReleased", "keyboardJustPressed", "keyboardPressed", "keyboardReleased",
-    "getColorFromHex", "callOnLuas", "callScript", "setHealthBarColors", "setTimeBarColors", "changeIcon", "getCharacterX", "getCharacterY",
-    "setCharacterX", "setCharacterY", "stringStartsWith", "stringEndsWith", "stringSplit", "stringTrim", "getDataFromSave", "setDataFromSave",
-    "initSaveData", "flushSaveData", "addLuaScript", "addHaxeLibrary", "runHaxeCode", "setOnLuas", "isRunning", "getRunningScripts", "getSongName",
-    "musicFadeIn", "musicFadeOut", "startDialogue", "addCharacterToList",
-    // More of Psych 0.6-1.0's functions.
-    "luaSpriteMakeGraphic", "luaSpriteAddAnimationByIndices", "luaSoundExists", "callMethod", "callMethodFromClass", "createInstance", "addInstance",
-    "isRoomConnected", "playsAsBF", "send", "makeVideoSprite", "initLuaShader", "setSpriteShader", "removeSpriteShader", "setShaderFloat", "setShaderInt", "setShaderBool",
-    "setShaderFloatArray", "setShaderIntArray", "setShaderBoolArray", "setShaderSampler2D", "getShaderFloat", "getShaderInt", "getShaderBool",
-    "getShaderFloatArray", "getShaderIntArray", "getShaderBoolArray",
-    "removeLuaScript", "openCustomSubstate", "closeCustomSubstate", "insertToCustomSubstate", "getTextSize", "getTextWidth",
-    "setTextHeight", "setTextAutoSize", "getTextFont", "setTextItalic", "soundFadeCancel", "getSoundTime", "setSoundTime", "getSoundPitch",
-    "setSoundPitch", "anyGamepadJustPressed", "anyGamepadPressed", "anyGamepadReleased", "gamepadJustPressed", "gamepadPressed",
-    "gamepadReleased", "gamepadAnalogX", "gamepadAnalogY", "getMouseX", "getMouseY", "mouseClicked", "mousePressed", "mouseReleased",
-    "eraseSaveData", "getModSetting", "checkFileExists", "getTextFromFile", "directoryFileList", "saveFile", "deleteFile", "loadSong",
-    "startCountdown", "setRatingPercent", "setRatingName", "setRatingFC", "updateScoreText", "getCameraScrollX", "getCameraScrollY",
-    "addCameraScroll", "setCameraFollowPoint", "addCameraFollowPoint", "getColorFromName", "getColorFromString", "FlxColor",
-    "loadMultipleFrames", "updateHitboxFromGroup", "addToGroup", "removeFromGroup", "setLuaSpriteCamera", "setLuaSpriteScrollFactor",
-    "scaleLuaSprite", "getPropertyLuaSprite", "setPropertyLuaSprite", "runHaxeFunction",
-    // Psych 1.0's Adobe Animate atlases.
-    "makeFlxAnimateSprite", "loadAnimateAtlas", "addAnimationBySymbol", "addAnimationBySymbolIndices",
-];
-
-/// Psych's own variables: read from the script object.
-const PSYCH_VARS: &[&str] = &[
-    "curBpm", "loadedSongName", "loadedSongPath", "difficultyNameTranslation", "deaths", "totalNotesHit", "totalPlayed", "chartPath", "noteSkin",
-    "noteSkinPostfix", "splashSkinPostfix", "splashSkin", "splashAlpha",
-    "curBeat", "curStep", "curSection", "curDecBeat", "curDecStep", "songPosition", "crochet", "stepCrochet", "bpm", "scrollSpeed", "songLength",
-    "songName", "songPath", "difficulty", "difficultyName", "difficultyPath", "isStoryMode", "weekRaw", "week", "seenCutscene", "hasVocals",
-    "screenWidth", "screenHeight", "cameraX", "cameraY", "startedCountdown", "inGameOver", "mustHitSection", "altAnim", "gfSection",
-    "boyfriendName", "dadName", "gfName", "curStage", "defaultBoyfriendX", "defaultBoyfriendY", "defaultOpponentX", "defaultOpponentY",
-    "defaultGirlfriendX", "defaultGirlfriendY", "downscroll", "middlescroll", "framerate", "ghostTapping", "hideHud", "timeBarType",
-    "scoreZoom", "cameraZoomOnBeat", "flashingLights", "noteOffset", "healthBarAlpha", "noResetButton", "lowQuality", "shadersEnabled",
-    "version", "psychVersion", "luaDebugMode", "luaDeprecatedWarnings", "score", "misses", "hits", "combo", "rating", "ratingName", "ratingFC",
-    "botPlay", "practice", "healthGainMult", "healthLossMult", "instakillOnMiss", "playbackRate", "guitarHeroSustains", "buildTarget",
-    "scriptName", "currentModDirectory", "modFolder", "antialiasing", "onlinePlay", "localPlay", "leftSide", "runningUMM", "Hosting",
-    "defaultPlayerStrumX0", "defaultPlayerStrumX1", "defaultPlayerStrumX2", "defaultPlayerStrumX3", "defaultPlayerStrumY0",
-    "defaultPlayerStrumY1", "defaultPlayerStrumY2", "defaultPlayerStrumY3", "defaultOpponentStrumX0", "defaultOpponentStrumX1",
-    "defaultOpponentStrumX2", "defaultOpponentStrumX3", "defaultOpponentStrumY0", "defaultOpponentStrumY1", "defaultOpponentStrumY2",
-    "defaultOpponentStrumY3",
-];
-
 /// Mixtape's keywords (and the words it reserves to explain other languages).
 const RESERVED: &[&str] = &[
     "let", "mut", "fn", "return", "if", "else", "while", "loop", "for", "in", "break", "continue", "match", "true", "false", "none", "struct", "enum",
@@ -211,35 +192,65 @@ const RESERVED: &[&str] = &[
 /// Translate a Psych Lua script. `file` is its path in the mod (for
 /// messages and the class name).
 pub fn translate(src: &str, file: &str, scope: &Scope) -> Result<Translation, String> {
+    translate_in(src, file, scope, &std::rc::Rc::new(hx_native::Shared::scan([src])))
+}
+
+/// [`translate`], for a script of a mod: `shared` is what the mod's scripts
+/// share ([`hx_native::Shared::scan`] of all of them).
+pub fn translate_in(src: &str, file: &str, scope: &Scope, shared: &std::rc::Rc<hx_native::Shared>) -> Result<Translation, String> {
     let src = src.trim_start_matches('\u{feff}');
     let tokens = lexer::lex(src).map_err(|e| format!("{file}: {e}"))?;
-    let block = parser::parse(tokens).map_err(|e| format!("{file}: {e}"))?;
+    let mut block = parser::parse(tokens).map_err(|e| format!("{file}: {e}"))?;
     let mut em = Emitter::new(file);
+    em.shared = shared.clone();
+    if prepare::prepare(&mut block) {
+        em.unsupported.insert("Lua `_G` as a value (kept as a table of the script's own)".into());
+    }
     em.collect(&block);
-    let class = class_name(file);
-    let tape = em.emit_file(&block, &class, scope);
+    let tape = em.emit_file(&block, scope);
+    compiles(file, &tape)?;
+    Ok(Translation { tape, api: em.api, callbacks: em.callbacks, unsupported: em.unsupported })
+}
+
+/// Check that a translation compiles.
+fn compiles(file: &str, tape: &str) -> Result<(), String> {
     // Anything the translator wrote that Mixtape can't compile is a bug here;
     // say so rather than writing a script that won't load.
     let mut vm = mixtape::Vm::new();
-    vm.compile(file, &tape).map_err(|e| format!("{file}: the translation doesn't compile (a lua2tape bug): {}", e.to_string().lines().next().unwrap_or("")))?;
-    Ok(Translation { tape, class, api: em.api, callbacks: em.callbacks, unsupported: em.unsupported })
+    for n in mixtape_api::top_level_names() {
+        if vm.builtin(n).is_none() {
+            vm.set_builtin(n, mixtape::Value::None);
+        }
+    }
+    vm.compile(file, tape).map_err(|e| {
+        let msg = e.to_string();
+        let first = msg.lines().next().unwrap_or("").to_owned();
+        // The line it stopped at, for the report.
+        let at = msg.lines().find(|l| l.trim_start().starts_with("-->")).map(|l| l.trim().to_owned()).unwrap_or_default();
+        let line = at.rsplit(':').nth(1).and_then(|n| n.parse::<usize>().ok()).and_then(|n| tape.lines().nth(n - 1)).unwrap_or("").trim().to_owned();
+        format!("{file}: the translation doesn't compile (a lua2tape bug): {first} {at} `{line}`")
+    })?;
+    Ok(())
 }
 
-/// `data/pissy-rivals/video.lua` → `PsychLua_data_pissy_rivals_video`.
-pub fn class_name(file: &str) -> String {
-    let stem = file.trim_end_matches(".lua").trim_end_matches(".LUA");
-    let mut s = String::from("PsychLua_");
-    for c in stem.chars() {
-        s.push(if c.is_ascii_alphanumeric() { c } else { '_' });
-    }
-    s
+/// Names the Mixtape API and Mixtape give every script: a script's own
+/// variable with one of these names gets a `_` so it doesn't hide them.
+fn api_names() -> &'static HashSet<String> {
+    static N: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let mut n: HashSet<String> = mixtape_api::top_level_names().into_iter().map(str::to_owned).collect();
+        for b in ["random", "min", "max", "print", "type_of", "math", "or_empty", "abs"] {
+            n.insert(b.to_owned());
+        }
+        n
+    })
 }
 
 fn mangle(n: &str) -> String {
     if n == "_" {
         return "dummy_".into();
     }
-    if RESERVED.contains(&n) || n.starts_with("lua_") || n.ends_with('_') {
+    if RESERVED.contains(&n) || helper(n).is_some() || matches!(n, "setup" | "script_closed" | "global_get" | "global_set" | "match_pattern") || n.ends_with('_') || api_names().contains(n) {
         format!("{n}_")
     } else {
         n.to_owned()
@@ -277,13 +288,13 @@ fn num(n: f64, int: bool) -> String {
     }
 }
 
-/// The `lua_*` helpers: (name, arity, Mixtape source, helpers it uses).
+/// Behaviour Mixtape has no operation for, as functions the script gets: (name, arity, Mixtape source, helpers it uses).
 const HELPERS: &[(&str, usize, &str, &[&str])] = &[
     (
-        "lua_str",
+        "text_of",
         1,
-        "// Lua's tostring.
-fn lua_str(v) {
+        "// A value as text.
+fn text_of(v) {
     let t = type_of(v);
     if t == \"float\" {
         if v == v.floor() && v.abs() < 1e15 {
@@ -299,10 +310,10 @@ fn lua_str(v) {
         &[],
     ),
     (
-        "lua_num",
+        "number_of",
         1,
-        "// Lua's tonumber.
-fn lua_num(v) {
+        "// The number in a value, or none.
+fn number_of(v) {
     let t = type_of(v);
     if t == \"int\" || t == \"float\" {
         return v;
@@ -331,10 +342,10 @@ fn lua_num(v) {
         &[],
     ),
     (
-        "lua_type",
+        "kind_of",
         1,
         "// Lua's type.
-fn lua_type(v) {
+fn kind_of(v) {
     let t = type_of(v);
     if t == \"int\" || t == \"float\" {
         return \"number\";
@@ -359,63 +370,51 @@ fn lua_type(v) {
         &[],
     ),
     (
-        "lua_key",
-        1,
-        "// A table key as Lua keeps it: 2.0 is 2.
-fn lua_key(k) {
-    if type_of(k) == \"float\" && k == k.floor() {
-        return k.to_int();
-    }
-    k
-}",
-        &[],
-    ),
-    (
-        "lua_get",
+        "item",
         2,
         "// t[k], or nil.
-fn lua_get(t, k) {
+fn item(t, k) {
     let ty = type_of(t);
     if ty == \"map\" {
-        return t.get(lua_key(k));
+        return t.get(k);
     }
     if ty == \"none\" || ty == \"string\" || ty == \"int\" || ty == \"float\" || ty == \"bool\" || ty == \"fn\" {
         return none;
     }
     if ty == \"list\" {
-        return t.get(lua_key(k) - 1);
+        return t.get(k.to_int() - 1);
     }
     t[k]
 }",
-        &["lua_key"],
+        &[],
     ),
     (
-        "lua_set",
+        "set_item",
         3,
         "// t[k] = v (nil removes it).
-fn lua_set(mut t, k, v) {
+fn set_item(mut t, k, v) {
     let ty = type_of(t);
     if ty == \"map\" {
         if v == none {
-            t.remove(lua_key(k));
+            t.remove(k);
         } else {
-            t[lua_key(k)] = v;
+            t[k] = v;
         }
         return;
     }
     if ty == \"list\" {
-        t[lua_key(k) - 1] = v;
+        t[k.to_int() - 1] = v;
         return;
     }
     t[k] = v;
 }",
-        &["lua_key"],
+        &[],
     ),
     (
-        "lua_len",
+        "count_of",
         1,
         "// #t.
-fn lua_len(t) {
+fn count_of(t) {
     let ty = type_of(t);
     if ty == \"string\" || ty == \"list\" {
         return t.len();
@@ -432,10 +431,10 @@ fn lua_len(t) {
         &[],
     ),
     (
-        "lua_mod",
+        "floor_mod",
         2,
-        "// a % b, rounding down as Lua does.
-fn lua_mod(a, b) {
+        "// a % b, never on the other side of zero from b.
+fn floor_mod(a, b) {
     if type_of(a) == \"int\" && type_of(b) == \"int\" {
         let r = a % b;
         if r != 0 && (r < 0) != (b < 0) {
@@ -447,12 +446,11 @@ fn lua_mod(a, b) {
 }",
         &[],
     ),
-    ("lua_pow", 2, "fn lua_pow(a, b) {\n    (a * 1.0).pow(b)\n}", &[]),
     (
-        "lua_pairs",
+        "pairs_of",
         1,
         "// pairs(t): [key, value] pairs.
-fn lua_pairs(t) {
+fn pairs_of(t) {
     let ty = type_of(t);
     if ty == \"none\" {
         return [];
@@ -469,14 +467,14 @@ fn lua_pairs(t) {
         &[],
     ),
     (
-        "lua_ipairs",
+        "numbered_items",
         1,
         "// ipairs(t): [index, value] from 1 to the first nil.
-fn lua_ipairs(t) {
+fn numbered_items(t) {
     let mut out = [];
     let mut i = 1;
     loop {
-        let v = lua_get(t, i);
+        let v = item(t, i);
         if v == none {
             break;
         }
@@ -485,69 +483,69 @@ fn lua_ipairs(t) {
     }
     out
 }",
-        &["lua_get"],
+        &["item"],
     ),
     (
-        "lua_insert",
+        "insert_item",
         3,
         "// table.insert(t, v) / table.insert(t, pos, v).
-fn lua_insert(t, a, b) {
-    let n = lua_len(t);
+fn insert_item(t, a, b) {
+    let n = count_of(t);
     if b == none {
-        lua_set(t, n + 1, a);
+        set_item(t, n + 1, a);
         return;
     }
     let mut i = n;
     while i >= a {
-        lua_set(t, i + 1, lua_get(t, i));
+        set_item(t, i + 1, item(t, i));
         i -= 1;
     }
-    lua_set(t, a, b);
+    set_item(t, a, b);
 }",
-        &["lua_len", "lua_set", "lua_get"],
+        &["count_of", "set_item", "item"],
     ),
     (
-        "lua_remove",
+        "remove_item",
         2,
         "// table.remove(t, pos): the removed value.
-fn lua_remove(t, pos) {
-    let n = lua_len(t);
+fn remove_item(t, pos) {
+    let n = count_of(t);
     let mut i = if pos == none { n } else { pos };
-    let v = lua_get(t, i);
+    let v = item(t, i);
     while i < n {
-        lua_set(t, i, lua_get(t, i + 1));
+        set_item(t, i, item(t, i + 1));
         i += 1;
     }
     if n > 0 {
-        lua_set(t, n, none);
+        set_item(t, n, none);
     }
     v
 }",
-        &["lua_len", "lua_set", "lua_get"],
+        &["count_of", "set_item", "item"],
     ),
     (
-        "lua_concat",
+        "join_items",
         2,
         "// table.concat(t, sep).
-fn lua_concat(t, sep) {
+fn join_items(t, sep) {
     let mut out = \"\";
     let s = if sep == none { \"\" } else { sep };
-    for (i, v) in lua_ipairs(t) {
+    for (i, v) in numbered_items(t) {
         if i > 1 {
             out = out + s;
         }
-        out = out + lua_str(v);
+        out = out + text_of(v);
     }
     out
 }",
-        &["lua_ipairs", "lua_str"],
+        &["numbered_items", "text_of"],
     ),
     (
-        "lua_sub",
+        "text_part",
         3,
         "// string.sub(s, i, j): 1-based, negative from the end.
-fn lua_sub(s, i, j) {
-    let s = lua_str(s);
+fn text_part(s, i, j) {
+    let s = text_of(s);
     let n = s.len();
     let mut a = if i == none { 1 } else { i.to_int() };
     let mut b = if j == none { -1 } else { j.to_int() };
@@ -566,16 +564,16 @@ fn lua_sub(s, i, j) {
     }
     s.slice(a - 1, b)
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_find",
+        "text_find",
         4,
         "// string.find(s, text, init): plain text only; the start (1-based) or nil.
-fn lua_find(s, p, init, plain) {
-    let s = lua_str(s);
+fn text_find(s, p, init, plain) {
+    let s = text_of(s);
     if plain != true && plain != none {
-        let m = lua_pattern(s, lua_str(p), if init == none { 1 } else { init }, false);
+        let m = match_pattern(s, text_of(p), if init == none { 1 } else { init }, false);
         return if m == none { none } else { m[0] };
     }
     let from = if init == none { 0 } else { max(init.to_int() - 1, 0) };
@@ -583,39 +581,70 @@ fn lua_find(s, p, init, plain) {
         return none;
     }
     if plain == none {
-        let m = lua_pattern(s, lua_str(p), from + 1, false);
+        let m = match_pattern(s, text_of(p), from + 1, false);
         return if m == none { none } else { m[0] };
     }
-    let i = s.slice(from, s.len()).find(lua_str(p));
+    let i = s.slice(from, s.len()).find(text_of(p));
     if i == none {
         return none;
     }
     from + i + 1
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_match",
+        "text_span",
+        4,
+        "// string.find's results: the start, the end, then any captures.
+fn text_span(s, p, init, plain) {
+    if plain != true {
+        return match_pattern(text_of(s), text_of(p), if init == none { 1 } else { init }, false);
+    }
+    let at = text_find(s, p, init, true);
+    if at == none { none } else { [at, at + text_of(p).len() - 1] }
+}",
+        &["text_of", "text_find"],
+    ),
+    (
+        "captures_of",
+        1,
+        "// string.match's results: the captures of a match.
+fn captures_of(m) {
+    if m == none { none } else { m.slice(2, m.len()) }
+}",
+        &[],
+    ),
+    (
+        "nth_of",
+        2,
+        "// One of several results, or none.
+fn nth_of(list, i) {
+    if list == none || i >= list.len() { none } else { list[i] }
+}",
+        &[],
+    ),
+    (
+        "text_match",
         3,
         "// string.match(s, pattern, init): the first capture (or the whole match).
-fn lua_match(s, p, init) {
-    let m = lua_pattern(lua_str(s), lua_str(p), if init == none { 1 } else { init }, false);
+fn text_match(s, p, init) {
+    let m = match_pattern(text_of(s), text_of(p), if init == none { 1 } else { init }, false);
     if m == none { none } else { m[2] }
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_gmatch",
+        "text_matches",
         2,
         "// string.gmatch(s, pattern): every match's captures, as lists.
-fn lua_gmatch(s, p) {
-    let s = lua_str(s);
-    let p = lua_str(p);
+fn text_matches(s, p) {
+    let s = text_of(s);
+    let p = text_of(p);
     let mut out = [];
     let mut pos = 1;
     let mut last = -1;
     while pos <= s.len() + 1 {
-        let m = lua_pattern(s, p, pos, true);
+        let m = match_pattern(s, p, pos, true);
         if m != none && m[1] != last {
             out.push(m.slice(2, m.len()));
             pos = m[1] + 1;
@@ -626,23 +655,23 @@ fn lua_gmatch(s, p) {
     }
     out
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_gsub",
+        "text_swap",
         4,
         "// string.gsub(s, pattern, repl, n): repl is text (`%1` for captures),
 // a table or a function.
-fn lua_gsub(s, p, r, n) {
-    let s = lua_str(s);
-    let p = lua_str(p);
+fn text_swap(s, p, r, n) {
+    let s = text_of(s);
+    let p = text_of(p);
     let anchor = p.starts_with(\"^\");
     let mut out = \"\";
     let mut pos = 1;
     let mut last = -1;
     let mut count = 0;
     while n == none || count < n {
-        let m = lua_pattern(s, p, pos, true);
+        let m = match_pattern(s, p, pos, true);
         if m != none && m[1] != last {
             count += 1;
             let whole = s.slice(m[0] - 1, m[1]);
@@ -650,7 +679,7 @@ fn lua_gsub(s, p, r, n) {
             let mut v = none;
             let t = type_of(r);
             if t == \"string\" || t == \"int\" || t == \"float\" {
-                let rs = lua_str(r);
+                let rs = text_of(r);
                 v = \"\";
                 let mut i = 0;
                 while i < rs.len() {
@@ -661,7 +690,7 @@ fn lua_gsub(s, p, r, n) {
                             v += whole;
                         } else if d.to_int() != none {
                             let k = d.to_int() - 1;
-                            v += lua_str(if k < c.len() { c[k] } else { whole });
+                            v += text_of(if k < c.len() { c[k] } else { whole });
                         } else {
                             v += d;
                         }
@@ -679,7 +708,7 @@ fn lua_gsub(s, p, r, n) {
                 let c2 = if c.len() > 2 { c[2] } else { none };
                 v = if a == 0 { r() } else if a == 1 { r(c[0]) } else if a == 2 { r(c[0], c1) } else { r(c[0], c1, c2) };
             }
-            out += if v == none || v == false { whole } else { lua_str(v) };
+            out += if v == none || v == false { whole } else { text_of(v) };
             pos = m[1] + 1;
             last = m[1];
         } else if pos <= s.len() {
@@ -697,34 +726,13 @@ fn lua_gsub(s, p, r, n) {
     }
     out
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_rep",
-        2,
-        "fn lua_rep(s, n) {\n    lua_str(s).repeat(max(n.to_int(), 0))\n}",
-        &["lua_str"],
-    ),
-    (
-        "lua_random",
-        2,
-        "// math.random(), math.random(n), math.random(a, b).
-fn lua_random(a, b) {
-    if a == none {
-        return random();
-    }
-    if b == none {
-        return random(1, a.to_int());
-    }
-    random(a.to_int(), b.to_int())
-}",
-        &[],
-    ),
-    (
-        "lua_format",
+        "format_text",
         2,
         "// string.format(fmt, args): %s %d %i %f %.Nf %x %%.
-fn lua_format(fmt, args) {
+fn format_text(fmt, args) {
     let mut out = \"\";
     let cs = fmt.chars();
     let mut i = 0;
@@ -780,35 +788,46 @@ fn lua_format(fmt, args) {
             }
             out = out + if k == \"X\" { h.to_upper() } else { h };
         } else {
-            out = out + lua_str(v);
+            out = out + text_of(v);
         }
     }
     out
 }",
-        &["lua_str"],
+        &["text_of"],
     ),
     (
-        "lua_byte",
+        "char_code",
         2,
         "// string.byte(s, i) for ASCII text.
-fn lua_byte(s, i) {
-    let c = lua_sub(s, if i == none { 1 } else { i }, if i == none { 1 } else { i });
+fn char_code(s, i) {
+    let c = text_part(s, if i == none { 1 } else { i }, if i == none { 1 } else { i });
     let table = \" !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{{|}~\";
     let f = table.find(c);
     if f == none { none } else { f + 32 }
 }",
-        &["lua_sub"],
+        &["text_part"],
     ),
 ];
 
 fn helper(name: &str) -> Option<&'static (&'static str, usize, &'static str, &'static [&'static str])> {
-    HELPERS.iter().find(|h| h.0 == name)
+    HELPERS.iter().chain(psych_api::PSYCH_HELPERS.iter()).find(|h| h.0 == name)
+}
+
+/// `local a, b = string.find(...)`: whether a call's results are wanted, and
+/// were given, as a list.
+#[derive(Clone, Copy, PartialEq)]
+enum Several {
+    No,
+    Asked,
+    Given,
 }
 
 struct Emitter {
     file: String,
     /// Top-level functions: name → number of parameters.
     funcs: HashMap<String, usize>,
+    /// The top-level function being written.
+    in_func: String,
     /// The script's globals (and top-level locals).
     globals: BTreeSet<String>,
     /// Local scopes while emitting a function.
@@ -817,16 +836,62 @@ struct Emitter {
     api: BTreeSet<String>,
     callbacks: BTreeSet<String>,
     unsupported: BTreeSet<String>,
+    several: Several,
     tmp: usize,
     out: String,
     indent: usize,
-    /// The script reads or writes `_G[...]`: emit `lua_G_get` / `lua_G_set`.
+    /// The script reads or writes `_G[...]`: emit `global_get` / `global_set`.
     uses_g: bool,
+    /// Writing code that runs before Psych has made its HUD (a stage's or
+    /// global script's `onCreate`): what it adds goes under the HUD.
+    before_hud: bool,
     /// The next closure is a Psych callback set at run time: give it this many parameters.
     closure_arity: Option<usize>,
     /// Names holding LuaJIT's `require("ffi")` (or what came of it): native
     /// code the engine never runs, so their calls do nothing.
     native: HashSet<String>,
+    /// The script calls Psych's `close()`: its blocks check `script_closed`.
+    uses_close: bool,
+    /// What each of the script's names always holds (`Kind::Any`: not known).
+    kinds: HashMap<String, Kind>,
+    /// Names that hold text at times: an event's two values and what's copied from them.
+    texts: HashSet<String>,
+    /// Names that hold the pieces of a split text.
+    split: HashSet<String>,
+    /// What the mod's scripts share (what `setVar` names hold), for Haxe.
+    shared: std::rc::Rc<hx_native::Shared>,
+    /// Helpers the script's Haxe needs, by the name they're written under.
+    hx_helpers: BTreeMap<String, String>,
+}
+
+/// What a value is, when the script makes that plain: then it needs no helper.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Not worked out yet (only while finding the names' kinds).
+    Open,
+    Any,
+    Bool,
+    Int,
+    Num,
+    Str,
+    Table,
+}
+
+impl Kind {
+    /// Never nil.
+    fn sure(self) -> bool {
+        !matches!(self, Kind::Open | Kind::Any)
+    }
+
+    /// Either of two values.
+    fn or(self, o: Kind) -> Kind {
+        match (self, o) {
+            (Kind::Open, k) | (k, Kind::Open) => k,
+            (a, b) if a == b => a,
+            (Kind::Int | Kind::Num, Kind::Int | Kind::Num) => Kind::Num,
+            _ => Kind::Any,
+        }
+    }
 }
 
 impl Emitter {
@@ -834,18 +899,27 @@ impl Emitter {
         Self {
             file: file.to_owned(),
             funcs: HashMap::new(),
+            in_func: String::new(),
             globals: BTreeSet::new(),
             scopes: vec![],
             helpers: BTreeSet::new(),
             api: BTreeSet::new(),
             callbacks: BTreeSet::new(),
             unsupported: BTreeSet::new(),
+            several: Several::No,
             native: HashSet::new(),
             tmp: 0,
             out: String::new(),
             indent: 0,
             uses_g: false,
+            before_hud: false,
             closure_arity: None,
+            uses_close: false,
+            kinds: HashMap::new(),
+            texts: HashSet::new(),
+            split: HashSet::new(),
+            shared: Default::default(),
+            hx_helpers: BTreeMap::new(),
         }
     }
 
@@ -999,10 +1073,169 @@ impl Emitter {
                 self.globals.insert(n);
             }
         }
+        self.find_kinds(block);
         // A name that's both a top-level function and a reassigned global
         // stays a function (the reassignment is rare and kept as written).
         for f in self.funcs.keys() {
             self.globals.remove(f);
+        }
+    }
+
+    /// The kind of value each name holds, over every place the script sets it.
+    /// Names are taken together wherever they are: one unclear use of a name
+    /// makes it unclear everywhere.
+    fn find_kinds(&mut self, block: &Block) {
+        let mut set: Vec<(String, Option<Expr>)> = vec![];
+        let mut any_global = false;
+        kind_block(block, &mut set, &mut any_global);
+        for s in block {
+            if let Stat::Function(p, f) = s {
+                if matches!(p.first().map(|s| s.as_str()), Some("onEvent" | "onEventPushed" | "eventEarlyTrigger")) {
+                    self.texts.extend(f.params.iter().skip(1).take(2).cloned());
+                }
+            }
+        }
+        loop {
+            let was = self.texts.len() + self.split.len();
+            for (n, e) in &set {
+                match e {
+                    Some(e) if self.is_text(e) => {
+                        self.texts.insert(n.clone());
+                    }
+                    Some(Expr::Call(f, _)) if matches!(&**f, Expr::Name(f) if f == "stringSplit") => {
+                        self.split.insert(n.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if self.texts.len() + self.split.len() == was {
+                break;
+            }
+        }
+        if any_global {
+            // `_G[name] = v` can set any of them.
+            return;
+        }
+        for (n, _) in &set {
+            self.kinds.insert(n.clone(), Kind::Open);
+        }
+        for f in self.funcs.keys() {
+            self.kinds.insert(f.clone(), Kind::Any);
+        }
+        loop {
+            let mut changed = false;
+            for (n, e) in &set {
+                let was = self.kinds[n];
+                let k = match e {
+                    None => Kind::Any,
+                    // nil: the name is empty, not another kind.
+                    Some(Expr::Nil) => Kind::Open,
+                    Some(e) => self.kind(e),
+                };
+                let now = was.or(k);
+                if now != was {
+                    self.kinds.insert(n.clone(), now);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for k in self.kinds.values_mut() {
+            if *k == Kind::Open {
+                *k = Kind::Any;
+            }
+        }
+    }
+
+    /// Whether a value can be text where a number is meant.
+    fn is_text(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Paren(e) => self.is_text(e),
+            Expr::Name(n) => self.texts.contains(n),
+            Expr::Index(t, _) => matches!(&**t, Expr::Name(n) if self.split.contains(n)),
+            e => self.kind(e) == Kind::Str,
+        }
+    }
+
+    /// A value in arithmetic, where Lua reads a text's number.
+    fn number(&mut self, e: &Expr) -> String {
+        let v = self.expr(e);
+        if self.is_text(e) {
+            return self.call_helper("number_of", vec![v]);
+        }
+        v
+    }
+
+    fn kind(&self, e: &Expr) -> Kind {
+        let whole = |a: Kind, b: Kind| match (a, b) {
+            (Kind::Open, _) | (_, Kind::Open) => Kind::Open,
+            (Kind::Int, Kind::Int) => Kind::Int,
+            _ => Kind::Num,
+        };
+        match e {
+            Expr::True | Expr::False => Kind::Bool,
+            Expr::Num(n, int) => if *int && n.fract() == 0.0 { Kind::Int } else { Kind::Num },
+            Expr::Str(_) => Kind::Str,
+            Expr::Table(_) => Kind::Table,
+            Expr::Paren(e) => self.kind(e),
+            Expr::Name(n) => match self.kinds.get(n) {
+                Some(k) => *k,
+                None => match n.as_str() {
+                    "curBeat" | "curStep" | "curSection" | "misses" | "combo" => Kind::Int,
+                    "songName" | "curStage" | "difficultyName" => Kind::Str,
+                    _ => Kind::Any,
+                },
+            },
+            Expr::Un("-", x) => match self.kind(x) {
+                k @ (Kind::Int | Kind::Open) => k,
+                _ => Kind::Num,
+            },
+            Expr::Un("not", _) => Kind::Bool,
+            Expr::Un(..) => Kind::Int,
+            Expr::Bin(op, a, b) => match *op {
+                ".." => Kind::Str,
+                "==" | "~=" | "<" | ">" | "<=" | ">=" => Kind::Bool,
+                "+" | "-" | "*" | "%" => whole(self.kind(a), self.kind(b)),
+                "/" | "^" => Kind::Num,
+                // `c and a or b`: one of the two.
+                "or" => match &**a {
+                    Expr::Bin("and", _, x) => self.kind(x).or(self.kind(b)),
+                    a => self.kind(a).or(self.kind(b)),
+                },
+                _ => Kind::Any,
+            },
+            Expr::Call(f, _) => match &**f {
+                Expr::Name(n) if !self.kinds.contains_key(n) => match n.as_str() {
+                    "tostring" => Kind::Str,
+                    "stringSplit" => Kind::Table,
+                    "getRandomInt" => Kind::Int,
+                    "getRandomFloat" => Kind::Num,
+                    _ => Kind::Any,
+                },
+                Expr::Index(l, k) => match (&**l, &**k) {
+                    (Expr::Name(l), Expr::Str(k)) if l == "math" && !self.kinds.contains_key(l) => match k.as_str() {
+                        "floor" | "ceil" => Kind::Int,
+                        "sin" | "cos" | "tan" | "sqrt" | "pow" | "rad" | "deg" | "atan2" | "exp" | "log" => Kind::Num,
+                        _ => Kind::Any,
+                    },
+                    (Expr::Name(l), Expr::Str(k)) if l == "string" && matches!(k.as_str(), "sub" | "upper" | "lower" | "rep" | "reverse" | "format" | "gsub") => Kind::Str,
+                    _ => Kind::Any,
+                },
+                _ => Kind::Any,
+            },
+            Expr::Method(_, m, _) if matches!(m.as_str(), "sub" | "upper" | "lower" | "rep" | "reverse" | "format" | "gsub") => Kind::Str,
+            _ => Kind::Any,
+        }
+    }
+
+    /// A value in text: itself when it's text or a whole number already.
+    fn text(&mut self, v: String, k: Kind) -> String {
+        match k {
+            Kind::Str => v,
+            Kind::Int if v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') && !v.starts_with(|c: char| c.is_ascii_digit()) => format!("(\"\" + {v})"),
+            _ => self.call_helper("text_of", vec![v]),
         }
     }
 
@@ -1043,53 +1276,62 @@ impl Emitter {
 
     fn fresh(&mut self, base: &str) -> String {
         self.tmp += 1;
-        format!("lua_{base}{}", self.tmp)
+        format!("{base}{}_", self.tmp)
     }
 
-    fn emit_file(&mut self, block: &Block, class: &str, scope: &Scope) -> String {
+    fn emit_file(&mut self, block: &Block, scope: &Scope) -> String {
+        let early = matches!(scope, Scope::Stage(_) | Scope::Global);
         let (kind, target) = scope.parts();
         let mut head = String::new();
-        let _ = writeln!(head, "// {} in Mixtape, translated by RM Engine from the Psych Engine mod's Lua script.", self.file);
-        let _ = writeln!(head, "// Edit freely. Psych's functions are called on `game` (see the engine's PsychLua);");
-        let _ = writeln!(head, "// conditions work as in Lua here: only `none` and `false` are false.");
-        let _ = writeln!(head, "//! lua-conditions");
+        let _ = writeln!(head, "// {}: a Psych Engine Lua script, converted by RM Engine to the Mixtape API.", self.file);
+        let when = match (kind, target.as_str()) {
+            ("global", _) => "every song".to_owned(),
+            ("added", _) => "when another script loads it".to_owned(),
+            (k, t) => format!("the {k} {t}"),
+        };
+        let _ = writeln!(head, "// Runs in {when}. In conditions here only `none` and `false` are false.");
+        let _ = writeln!(head, "//! loose-conditions");
         head.push('\n');
 
-        // The script object, then the script's globals.
-        let mut body = String::new();
-        body.push_str("// The script object: Psych's functions and variables.\nlet mut game = none;\n");
-        if !self.globals.is_empty() {
-            body.push_str("\n// The script's variables.\n");
-            for g in self.globals.clone() {
-                let _ = writeln!(body, "let mut {} = none;", mangle(&g));
-            }
-        }
-
-        // Functions, then the main chunk.
+        // Functions and the main chunk first: emitting them finds what the file needs.
+        let mut funcs = String::new();
         let mut main = vec![];
         for s in block {
             match s {
                 Stat::Function(path, f) if path.len() == 1 => {
                     self.out.clear();
                     let name = path[0].clone();
+                    self.before_hud = early && name == "onCreate";
+                    self.in_func = name.clone();
                     self.function(&mangle(&name), f);
-                    body.push('\n');
-                    body.push_str(&self.out);
+                    funcs.push('\n');
+                    funcs.push_str(&self.out);
                 }
                 Stat::LocalFunction(name, f) => {
                     self.out.clear();
+                    self.before_hud = early && name == "onCreate";
+                    self.in_func = name.clone();
                     self.function(&mangle(name), f);
-                    body.push('\n');
-                    body.push_str(&self.out);
+                    funcs.push('\n');
+                    funcs.push_str(&self.out);
                 }
                 other => main.push(other.clone()),
             }
         }
         self.out.clear();
-        self.line("// The script's main chunk, run when it loads.");
-        self.line("fn lua_main() {");
+        self.in_func.clear();
+        self.line("// Run when the script loads.");
+        self.before_hud = early;
+        self.line("fn setup() {");
         self.indent += 1;
         self.scopes.push(HashSet::new());
+        // Psych's notes copy their receptor's x / y: a script that moves lanes expects it.
+        if funcs.contains(".lane(") || funcs.contains("lane_at(") {
+            self.line("strum.player.notes_follow = true;");
+            self.line("strum.opponent.notes_follow = true;");
+            self.line("strum.player.notes_fade = true;");
+            self.line("strum.opponent.notes_fade = true;");
+        }
         for s in &main {
             match s {
                 // Top-level locals are the script's variables.
@@ -1104,65 +1346,72 @@ impl Emitter {
         self.scopes.pop();
         self.indent -= 1;
         self.line("}");
-        body.push('\n');
-        body.push_str(&self.out);
+        let main_src = std::mem::take(&mut self.out);
 
-        // The class.
-        self.out.clear();
-        self.line(&format!("class {class}: PsychLua {{"));
-        self.indent += 1;
-        self.line("fn new(&mut self) {");
-        self.indent += 1;
-        self.line(&format!("super.new({}, {}, {});", quote(&format!("psych-lua:{}", self.file)), quote(kind), quote(&target)));
-        self.line("game = self;");
-        self.indent -= 1;
-        self.line("}");
-        self.line("");
-        self.line("fn luaMain(&mut self) {");
-        self.line("    lua_main();");
-        self.line("}");
-        for (cb, params) in CALLBACKS {
-            let ps: Vec<String> = params.iter().map(|p| mangle(p)).collect();
-            let sig = if ps.is_empty() { "&mut self".to_owned() } else { format!("&mut self, {}", ps.join(", ")) };
-            if let Some(&arity) = self.funcs.get(*cb) {
-                self.callbacks.insert((*cb).to_owned());
-                self.line("");
-                self.line(&format!("fn psych_{cb}({sig}) {{"));
-                self.line(&format!("    return {}({});", mangle(cb), fit(ps.clone(), arity).join(", ")));
-                self.line("}");
-            } else if self.globals.contains(*cb) {
-                // Set at run time (`function onX() ... end` inside another function).
-                self.callbacks.insert((*cb).to_owned());
-                self.line("");
-                self.line(&format!("fn psych_{cb}({sig}) {{"));
-                self.line(&format!("    if {} != none {{", mangle(cb)));
-                self.line(&format!("        return {}({});", mangle(cb), ps.join(", ")));
-                self.line("    }");
-                self.line("    none");
-                self.line("}");
+        // The blocks: when Psych calls each callback the script defines.
+        for &(cb, phase, event, args, cond) in psych_api::BLOCKS {
+            let defined = self.funcs.get(cb).copied();
+            let runtime = defined.is_none() && self.globals.contains(cb);
+            if defined.is_none() && !runtime {
+                continue;
             }
-        }
-        // `callOnLuas` / `callScript`: any of the script's functions, by name.
-        let mut names: Vec<(String, usize)> = self.funcs.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        names.sort();
-        if !names.is_empty() {
+            self.callbacks.insert(cb.to_owned());
+            let all = split_args(args);
+            for h in ["item", "or_empty", "focus_name"] {
+                if args.contains(&format!("{h}(")) {
+                    self.use_helper(h);
+                }
+            }
+            let call_args = match defined {
+                Some(arity) => fit(all, arity),
+                None => all,
+            };
+            let call = format!("{}({})", mangle(cb), call_args.join(", "));
             self.line("");
-            self.line("fn luaCall(&mut self, name, a, b, c, d, e) {");
+            self.line(&format!("{phase} {event}(e) {{"));
             self.indent += 1;
-            self.line("let args = [a, b, c, d, e];");
-            for (n, arity) in &names {
-                let args: Vec<String> = (0..*arity).map(|i| if i < 5 { format!("args[{i}]") } else { "none".into() }).collect();
-                self.line(&format!("if name == {} {{", quote(n)));
-                self.line(&format!("    return {}({});", mangle(n), args.join(", ")));
+            if self.uses_close {
+                self.line("if script_closed { return; }");
+            }
+            let mut depth = 0;
+            if runtime {
+                self.line(&format!("if {} != none {{", mangle(cb)));
+                self.indent += 1;
+                depth += 1;
+            }
+            if !cond.is_empty() {
+                self.line(&format!("if {cond} {{"));
+                self.indent += 1;
+                depth += 1;
+            }
+            if phase == "on" {
+                // Psych's `Function_Stop` cancels what the engine was about to do.
+                self.line(&format!("if {call} == \"stop\" {{"));
+                self.line("    e.cancel();");
+                self.line("}");
+            } else {
+                self.line(&format!("{call};"));
+            }
+            for _ in 0..depth {
+                self.indent -= 1;
                 self.line("}");
             }
-            self.line("none");
             self.indent -= 1;
             self.line("}");
         }
-        self.indent -= 1;
-        self.line("}");
-        let class_src = std::mem::take(&mut self.out);
+        let blocks = std::mem::take(&mut self.out);
+
+        // The script's variables.
+        let mut vars = String::new();
+        if self.uses_close {
+            vars.push_str("\n// Psych's close() stops the script.\nlet mut script_closed = false;\n");
+        }
+        if !self.globals.is_empty() {
+            vars.push_str("\n// The script's variables.\n");
+            for g in self.globals.clone() {
+                let _ = writeln!(vars, "let mut {} = none;", mangle(&g));
+            }
+        }
 
         // Helpers last, so they're out of the way.
         let mut helpers = String::new();
@@ -1173,26 +1422,34 @@ impl Emitter {
                 helpers.push('\n');
             }
         }
+        for src in self.hx_helpers.values() {
+            helpers.push('\n');
+            helpers.push_str(src);
+            helpers.push('\n');
+        }
         if self.uses_g {
-            // `_G[name]`: the script's globals by name, else Psych's variables.
+            // `_G[name]`: the script's globals by name, else values every script shares.
             let globals: Vec<String> = self.globals.iter().filter(|g| *g != "_G").cloned().collect();
-            helpers.push_str("\nfn lua_G_get(k) {\n");
+            helpers.push_str("\nfn global_get(k) {\n");
             for g in &globals {
                 let _ = writeln!(helpers, "    if k == {} {{ return {}; }}", quote(g), mangle(g));
             }
-            helpers.push_str("    game.psychVar(\"\" + k)\n}\n");
-            helpers.push_str("\nfn lua_G_set(k, v) {\n");
+            helpers.push_str("    shared.get(\"\" + k, none)\n}\n");
+            helpers.push_str("\nfn global_set(k, v) {\n");
             for g in &globals {
                 let _ = writeln!(helpers, "    if k == {} {{ {} = v; return; }}", quote(g), mangle(g));
             }
-            helpers.push_str("    game.setVar(\"\" + k, v);\n}\n");
+            helpers.push_str("    shared.set(\"\" + k, v);\n}\n");
         }
         let mut file = head;
-        file.push_str(&body);
+        file.push_str(vars.trim_start_matches('\n'));
+        file.push_str(&funcs);
         file.push('\n');
-        file.push_str(&class_src);
+        file.push_str(&main_src);
+        file.push_str("\nsetup();\n");
+        file.push_str(&blocks);
         if !helpers.is_empty() {
-            file.push_str("\n// Lua's own semantics.");
+            file.push_str("\n// Helpers for what the script does that Mixtape has no operation for.");
             file.push_str(&helpers);
         }
         file
@@ -1238,21 +1495,42 @@ impl Emitter {
     }
 
     /// The Mixtape for assigning `v` to `target`.
-    fn assign_to(&mut self, target: &Expr, v: String) -> String {
+    /// `sure`: the value is never nil (nil takes a table's entry away).
+    fn assign_to(&mut self, target: &Expr, v: String, sure: bool) -> String {
         match target {
             Expr::Name(n) => format!("{} = {v};", self.name_target(n)),
             Expr::Index(t, k) if self.is_g(t) => {
                 self.uses_g = true;
                 let k = self.expr(k);
-                format!("lua_G_set({k}, {v});")
+                format!("global_set({k}, {v});")
             }
             Expr::Index(t, k) => {
+                let table = self.kind(t) == Kind::Table;
                 let t = self.expr(t);
                 let k = self.expr(k);
-                format!("{};", self.call_helper("lua_set", vec![t, k, v]))
+                if table && v == "none" {
+                    format!("{t}.remove({k});")
+                } else if table && sure {
+                    format!("{t}[{k}] = {v};")
+                } else {
+                    format!("{};", self.call_helper("set_item", vec![t, k, v]))
+                }
             }
             _ => format!("// can't assign to this: {v};"),
         }
+    }
+
+    /// `getRunningScripts ~= nil`: asking whether Psych has a function.
+    fn known_function(&mut self, a: &Expr, b: &Expr) -> bool {
+        let (Expr::Name(n), Expr::Nil) = (a, b) else { return false };
+        if self.is_local(n) || self.globals.contains(n) || self.funcs.contains_key(n) {
+            return false;
+        }
+        // Tried out, without keeping what it notes down.
+        let (was, helpers) = (self.unsupported.clone(), self.helpers.clone());
+        let known = self.psych_call(n, &[]).is_some();
+        (self.unsupported, self.helpers) = (was, helpers);
+        known
     }
 
     /// Is this Lua's `_G` (the table of globals)?
@@ -1306,6 +1584,10 @@ impl Emitter {
                 }
                 return;
             }
+            Stat::Call(Expr::Call(f, args)) if args.len() == 1 && matches!(&**f, Expr::Name(n) if n == "runHaxeCode" && !self.is_local(n) && !self.funcs.contains_key(n)) => {
+                self.haxe_stat(&args[0]);
+                return;
+            }
             Stat::Call(e) if self.is_native(e) => {
                 self.unsupported.insert("LuaJIT `ffi` (native code; its calls are skipped)".into());
                 return;
@@ -1314,43 +1596,48 @@ impl Emitter {
         }
         match s {
             Stat::Local(names, vals) => {
-                let mut vs: Vec<String> = vals.iter().map(|v| self.expr(v)).collect();
-                if vals.len() == 1 && names.len() > 1 && matches!(vals[0], Expr::Call(..) | Expr::Method(..)) {
-                    self.unsupported.insert("multiple return values".into());
-                }
-                vs.resize(names.len(), "none".into());
+                let vs = self.values_for(vals, names.len());
                 for (n, v) in names.iter().zip(vs) {
                     self.declare(n);
                     self.line(&format!("let mut {} = {v};", mangle(n)));
                 }
             }
             Stat::Assign(targets, vals) => {
-                let mut vs: Vec<String> = vals.iter().map(|v| self.expr(v)).collect();
-                if vals.len() == 1 && targets.len() > 1 && matches!(vals[0], Expr::Call(..) | Expr::Method(..)) {
-                    self.unsupported.insert("multiple return values".into());
-                }
-                vs.resize(targets.len(), "none".into());
+                let mut vs = self.values_for(vals, targets.len());
                 if targets.len() == 1 {
-                    let a = self.assign_to(&targets[0], vs.remove(0));
+                    let sure = vals.first().is_some_and(|v| self.kind(v).sure());
+                    let a = self.assign_to(&targets[0], vs.remove(0), sure);
                     self.line(&a);
                 } else {
                     // Lua evaluates every value before assigning.
                     let tmps: Vec<String> = vs
                         .into_iter()
                         .map(|v| {
-                            let t = self.fresh("v");
+                            let t = self.fresh("new");
                             self.line(&format!("let {t} = {v};"));
                             t
                         })
                         .collect();
                     for (t, v) in targets.iter().zip(tmps) {
-                        let a = self.assign_to(t, v);
+                        let a = self.assign_to(t, v, false);
                         self.line(&a);
                     }
                 }
             }
             Stat::Call(e) => {
-                let c = self.expr(e);
+                let c = match e {
+                    Expr::Call(f, args) => self.call(f, args),
+                    e => self.expr(e),
+                };
+                if c == "none" {
+                    // Psych calls with nothing to do here (precaching, ...).
+                    if let Expr::Call(f, _) = e {
+                        if let Expr::Name(n) = &**f {
+                            self.line(&format!("// {n}: not needed in RM Engine."));
+                            return;
+                        }
+                    }
+                }
                 self.line(&format!("{c};"));
             }
             Stat::Do(b) => self.block("", b),
@@ -1392,9 +1679,16 @@ impl Emitter {
                 self.line("}");
             }
             Stat::NumFor(v, a, b, step, body) => {
+                let whole = self.kind(a) == Kind::Int && self.kind(b) == Kind::Int && matches!(step, None | Some(Expr::Num(1.0, _)));
                 let (a, b) = (self.expr(a), self.expr(b));
-                let i = self.fresh("i");
-                let e = self.fresh("end");
+                if whole {
+                    self.scopes.push(HashSet::from([v.clone()]));
+                    self.block(&format!("for mut {} in {a}..={b}", mangle(v)), body);
+                    self.scopes.pop();
+                    return;
+                }
+                let i = self.fresh("count");
+                let e = self.fresh("last");
                 self.line("{");
                 self.indent += 1;
                 self.line(&format!("let mut {i} = {a};"));
@@ -1428,24 +1722,25 @@ impl Emitter {
                         let a = self.args(args);
                         let mut it = a.into_iter();
                         let (s0, p0) = (it.next().unwrap_or_else(|| "none".into()), it.next().unwrap_or_else(|| "none".into()));
-                        Some(format!("@gmatch:{}", self.call_helper("lua_gmatch", vec![s0, p0])))
+                        Some(format!("@gmatch:{}", self.call_helper("text_matches", vec![s0, p0])))
                     }
                     [Expr::Call(f, args)] => match (&**f, args.as_slice()) {
                         (Expr::Name(n), [t]) if (n == "pairs" || n == "ipairs") && !self.is_local(n) => {
+                            let table = self.kind(t) == Kind::Table;
                             let t = self.expr(t);
-                            Some(self.call_helper(if n == "pairs" { "lua_pairs" } else { "lua_ipairs" }, vec![t]))
+                            Some(if n == "pairs" && table { format!("pairs({t})") } else { self.call_helper(if n == "pairs" { "pairs_of" } else { "numbered_items" }, vec![t]) })
                         }
                         _ => None,
                     },
                     [Expr::Method(o, m, args)] if m == "gmatch" => {
                         let (o, a) = (self.expr(o), self.args(args));
-                        Some(format!("@gmatch:{}", self.call_helper("lua_gmatch", vec![o, a.into_iter().next().unwrap_or_else(|| "none".into())])))
+                        Some(format!("@gmatch:{}", self.call_helper("text_matches", vec![o, a.into_iter().next().unwrap_or_else(|| "none".into())])))
                     }
                     _ => None,
                 };
                 if let Some(g) = iter.as_deref().and_then(|i| i.strip_prefix("@gmatch:")) {
                     // `for a, b in s:gmatch(p)`: each match's captures.
-                    let m = self.fresh("m");
+                    let m = self.fresh("found");
                     self.scopes.push(vars.iter().cloned().collect());
                     self.line(&format!("for {m} in {g} {{"));
                     self.indent += 1;
@@ -1488,7 +1783,7 @@ impl Emitter {
                         t = Expr::Index(Box::new(t), Box::new(Expr::Str(p.clone())));
                     }
                     let target = Expr::Index(Box::new(t), Box::new(Expr::Str(path.last().unwrap().clone())));
-                    let a = self.assign_to(&target, c);
+                    let a = self.assign_to(&target, c, true);
                     self.line(&a);
                 }
             }
@@ -1567,19 +1862,25 @@ impl Emitter {
             return mangle(n);
         }
         match n {
-            "Function_Stop" => return quote("##PSYCHLUA_FUNCTIONSTOP"),
-            "Function_Continue" => return quote("##PSYCHLUA_FUNCTIONCONTINUE"),
-            "Function_StopLua" => return quote("##PSYCHLUA_FUNCTIONSTOPLUA"),
-            "Function_StopHScript" => return quote("##PSYCHLUA_FUNCTIONSTOPHSCRIPT"),
-            "Function_StopAll" => return quote("##PSYCHLUA_FUNCTIONSTOPALL"),
+            // Returned from a callback: "stop" cancels the event (see `emit_file`).
+            "Function_Stop" | "Function_StopAll" => return quote("stop"),
+            "Function_Continue" | "Function_StopHScript" => return quote("continue"),
+            "Function_StopLua" => return quote("stop_scripts"),
             _ => {}
         }
-        if !PSYCH_VARS.contains(&n) && PSYCH_ALL_VARS.contains(&n) {
-            // A Psych variable the engine doesn't serve yet. (Any other global
-            // nothing sets is nil, as in Psych, unless another script shares it.)
-            self.unsupported.insert(format!("Psych variable `{n}`"));
+        if let Some(v) = self.psych_var(n) {
+            return v;
         }
-        format!("game.psychVar({})", quote(n))
+        if PSYCH_ALL_VARS.contains(&n) {
+            self.unsupported.insert(format!("Psych variable `{n}`"));
+            return format!("none /* not converted: Psych variable `{n}` */");
+        }
+        if PSYCH_FUNCS.contains(&n) {
+            return "true".to_owned();
+        }
+        // Any other global nothing in the script sets: one another script
+        // shares (`setOnLuas`, `setVar`), else nil as in Psych.
+        format!("shared.get({}, none)", quote(n))
     }
 
     fn args(&mut self, args: &[Expr]) -> Vec<String> {
@@ -1607,29 +1908,57 @@ impl Emitter {
                 let a = self.args(args);
                 return format!("{}({})", mangle(n), fit(a, arity).join(", "));
             }
+            if n == "runHaxeCode" && args.len() == 1 {
+                return self.haxe_value(&args[0]);
+            }
+            // Psych's functions read their arguments themselves (tags, paths).
+            if !matches!(n.as_str(), "print" | "tostring" | "tonumber" | "type" | "pairs" | "ipairs" | "assert" | "error" | "close" | "unpack" | "setmetatable" | "rawget" | "rawset" | "require" | "pcall" | "select" | "next" | "loadstring" | "dofile" | "getmetatable") {
+                if let Some(code) = self.psych_call(n, args) {
+                    self.api.insert(n.clone());
+                    return code;
+                }
+            }
             let a = self.args(args);
             let first = a.first().cloned().unwrap_or_else(|| "none".into());
             return match n.as_str() {
-                "print" => format!("trace({})", a.iter().map(|x| self.call_helper("lua_str", vec![x.clone()])).collect::<Vec<_>>().join(", ")),
-                "tostring" => self.call_helper("lua_str", vec![first]),
-                "tonumber" => self.call_helper("lua_num", vec![first]),
-                "type" => self.call_helper("lua_type", vec![first]),
-                "pairs" => self.call_helper("lua_pairs", vec![first]),
-                "ipairs" => self.call_helper("lua_ipairs", vec![first]),
+                "print" => {
+                    let parts: Vec<String> = a.iter().map(|x| self.call_helper("text_of", vec![x.clone()])).collect();
+                    if parts.is_empty() {
+                        "print(\"\")".into()
+                    } else {
+                        format!("print({})", parts.join(" + \" \" + "))
+                    }
+                }
+                "tostring" => self.call_helper("text_of", vec![first]),
+                "tonumber" => self.call_helper("number_of", vec![first]),
+                "type" => self.call_helper("kind_of", vec![first]),
+                "pairs" => self.call_helper("pairs_of", vec![first]),
+                "ipairs" => self.call_helper("numbered_items", vec![first]),
                 "assert" => first,
-                "error" => format!("game.luaError({first})"),
+                "error" => format!("print(\"error: \" + {})", self.call_helper("text_of", vec![first])),
+                "close" => {
+                    self.uses_close = true;
+                    "script_closed = true".into()
+                }
                 "unpack" | "setmetatable" | "rawget" | "rawset" | "require" | "pcall" | "select" | "next" | "loadstring" | "dofile" | "getmetatable" => {
                     self.unsupported.insert(format!("Lua `{n}`"));
-                    format!("game.unsupported({})", quote(n))
+                    format!("none /* not converted: Lua `{n}` */")
                 }
-                _ if API.contains(&n.as_str()) => {
-                    self.api.insert(n.clone());
-                    format!("game.{n}({})", a.join(", "))
+                // One the mod's Haxe gives every script.
+                _ if self.shared.given.contains_key(n) => {
+                    let mut a = a;
+                    a.resize(self.shared.given[n], "none".into());
+                    format!("(if shared.has(\"{n}\") {{ shared.get(\"{n}\", none)({}) }} else {{ none }})", a.join(", "))
                 }
                 _ => {
-                    // Unless HScript made it (`createGlobalCallback`) by the time it's called.
+                    if let Some(code) = self.psych_call(n, args) {
+                        self.api.insert(n.clone());
+                        return code;
+                    }
+                    // No Mixtape API name for it yet (or a function another engine
+                    // adds): left out, and listed in the report.
                     self.unsupported.insert(format!("Psych `{n}`"));
-                    format!("game.luaCustom({}, [{}])", quote(n), a.join(", "))
+                    format!("none /* not converted: {n}({}) */", psych_api::comment_safe(&a.join(", ")))
                 }
             };
         }
@@ -1637,7 +1966,8 @@ impl Emitter {
             if let (Expr::Name(l), Expr::Str(k)) = (&**lib, &**key) {
                 if !self.is_local(l) && !self.globals.contains(l) && matches!(l.as_str(), "math" | "string" | "table" | "os") {
                     let a = self.args(args);
-                    return self.library(l, k, a);
+                    let k0 = args.first().map_or(Kind::Any, |a| self.kind(a));
+                    return self.library(l, k, k0, a);
                 }
             }
         }
@@ -1646,7 +1976,134 @@ impl Emitter {
         format!("({fv})({a})")
     }
 
-    fn library(&mut self, lib: &str, f: &str, a: Vec<String>) -> String {
+    /// `runHaxeCode("...")`: the Haxe as Mixtape, with the values the script
+    /// put in its text. An error says what has no equivalent.
+    fn haxe(&mut self, code: &Expr) -> Result<hx_native::Inline, String> {
+        // The text up to here is inside: code, a string (and its quote), a comment.
+        #[derive(Clone, Copy, PartialEq)]
+        enum In {
+            Code,
+            Text(char),
+            Line,
+            Block,
+        }
+        let mut at = In::Code;
+        let mut src = String::new();
+        let mut holes: Vec<String> = vec![];
+        let mut parts = vec![];
+        flatten_concat(code, &mut parts);
+        if !parts.iter().any(|p| matches!(p, Expr::Str(_))) {
+            return Err("code only known while running".into());
+        }
+        for p in parts {
+            if let Expr::Str(s) = p {
+                let mut it = s.chars().peekable();
+                while let Some(c) = it.next() {
+                    src.push(c);
+                    at = match (at, c) {
+                        (In::Code, '\'' | '"') => In::Text(c),
+                        (In::Code, '/') if it.peek() == Some(&'/') => In::Line,
+                        (In::Code, '/') if it.peek() == Some(&'*') => In::Block,
+                        (In::Text(_), '\\') => {
+                            src.extend(it.next());
+                            at
+                        }
+                        (In::Text(q), c) if c == q => In::Code,
+                        (In::Line, '\n') => In::Code,
+                        (In::Block, '*') if it.peek() == Some(&'/') => {
+                            src.extend(it.next());
+                            In::Code
+                        }
+                        _ => at,
+                    };
+                }
+                continue;
+            }
+            let n = format!("__l{}__", holes.len());
+            match at {
+                In::Text(q) => {
+                    let k = self.kind(p);
+                    let v = self.expr(p);
+                    holes.push(self.text(v, k));
+                    src.push_str(&format!("{q}+{n}+{q}"));
+                }
+                In::Code => {
+                    // `tostring(flag)`: written out to be read back.
+                    let p = match p {
+                        Expr::Call(f, a) if matches!((&**f, a.as_slice()), (Expr::Name(f), [_]) if f == "tostring") => &a[0],
+                        p => p,
+                    };
+                    let v = self.number(p);
+                    holes.push(v);
+                    src.push_str(&n);
+                }
+                In::Line | In::Block => {}
+            }
+        }
+        // Nothing beside a value inside quotes: only the value.
+        for i in 0..holes.len() {
+            for q in ["\"\"", "''"] {
+                src = src.replace(&format!("{q}+__l{i}__"), &format!("__l{i}__")).replace(&format!("__l{i}__+{q}"), &format!("__l{i}__"));
+            }
+        }
+        let shared = self.shared.clone();
+        let (mut code, helpers) = hx_native::inline(&src, &holes, &self.file, &shared, self.before_hud)?;
+        for h in helpers {
+            if helper(h).is_some() {
+                self.use_helper(helper(h).map_or("", |h| h.0));
+                continue;
+            }
+            let Some(def) = hx_native::helper(h) else { continue };
+            // The script may have a function of that name.
+            let taken = |n: &str| self.funcs.contains_key(n) || self.globals.contains(n);
+            let clash: Vec<&str> = std::iter::once(h).chain(def.1.iter().copied()).filter(|n| taken(n)).collect();
+            let mut body = def.2.to_owned();
+            for n in &clash {
+                body = rename_call(&body, n);
+                match &mut code {
+                    hx_native::Inline::Value(c) | hx_native::Inline::Lines { code: c, .. } => *c = rename_call(c, n),
+                }
+            }
+            self.hx_helpers.insert(h.to_owned(), body);
+        }
+        Ok(code)
+    }
+
+    /// What's written where Haxe has no equivalent.
+    fn haxe_left_out(&mut self, why: &str) -> String {
+        self.unsupported.insert(format!("Haxe in `runHaxeCode`: {why}"));
+        format!("none /* not converted: Haxe ({}) */", psych_api::comment_safe(why).replace('\n', " "))
+    }
+
+    /// `runHaxeCode(...)` where its value is used.
+    fn haxe_value(&mut self, code: &Expr) -> String {
+        match self.haxe(code) {
+            Ok(hx_native::Inline::Value(v)) => format!("({v})"),
+            Ok(hx_native::Inline::Lines { code, .. }) => format!("(|| {{\n{code}}})()"),
+            Err(why) => self.haxe_left_out(&why),
+        }
+    }
+
+    /// `runHaxeCode(...)` as a statement.
+    fn haxe_stat(&mut self, code: &Expr) {
+        match self.haxe(code) {
+            Ok(hx_native::Inline::Value(v)) => self.line(&format!("{v};")),
+            Ok(hx_native::Inline::Lines { code, .. }) if code.trim().is_empty() => {}
+            Ok(hx_native::Inline::Lines { code, returns }) => {
+                self.line(if returns { "(|| {" } else { "{" });
+                for l in code.lines() {
+                    self.line(l);
+                }
+                self.line(if returns { "})();" } else { "}" });
+            }
+            Err(why) => {
+                let c = self.haxe_left_out(&why);
+                self.line(&format!("{c};"));
+            }
+        }
+    }
+
+    fn library(&mut self, lib: &str, f: &str, k0: Kind, a: Vec<String>) -> String {
         let x = |i: usize| a.get(i).cloned().unwrap_or_else(|| "none".into());
         let fl = |s: String| format!("({s} * 1.0)");
         match (lib, f) {
@@ -1661,7 +2118,7 @@ impl Emitter {
             ("math", "log") if a.len() > 1 => format!("(math::ln({}) / math::ln({}))", fl(x(0)), fl(x(1))),
             ("math", "log") => format!("math::ln({})", fl(x(0))),
             ("math", "log10") => format!("math::log10({})", fl(x(0))),
-            ("math", "pow") => self.call_helper("lua_pow", vec![x(0), x(1)]),
+            ("math", "pow") => format!("{}.pow({})", fl(x(0)), x(1)),
             ("math", "fmod") => format!("({} % {})", fl(x(0)), x(1)),
             ("math", "rad") => format!("({} * math::PI / 180.0)", fl(x(0))),
             ("math", "deg") => format!("({} * 180.0 / math::PI)", fl(x(0))),
@@ -1673,50 +2130,90 @@ impl Emitter {
                 }
                 s
             }
-            ("math", "random") => self.call_helper("lua_random", vec![x(0), x(1)]),
+            ("math", "random") => match a.len() {
+                0 => "random()".into(),
+                1 => format!("random(1, ({}).to_int())", x(0)),
+                _ => format!("random(({}).to_int(), ({}).to_int())", x(0), x(1)),
+            },
             ("math", "randomseed") => "none".into(),
             ("string", "format") => {
                 let rest = a.iter().skip(1).cloned().collect::<Vec<_>>().join(", ");
-                self.call_helper("lua_format", vec![x(0), format!("[{rest}]")])
+                self.call_helper("format_text", vec![x(0), format!("[{rest}]")])
             }
-            ("string", m) => self.string_method(m, x(0), a.into_iter().skip(1).collect()),
-            ("table", "insert") => self.call_helper("lua_insert", vec![x(0), x(1), x(2)]),
-            ("table", "remove") => self.call_helper("lua_remove", vec![x(0), x(1)]),
-            ("table", "concat") => self.call_helper("lua_concat", vec![x(0), x(1)]),
-            ("table", "getn") => self.call_helper("lua_len", vec![x(0)]),
-            ("os", "time" | "clock" | "date") => format!("game.luaOs({})", quote(f)),
+            ("string", m) => self.string_method(m, x(0), k0, a.into_iter().skip(1).collect()),
+            ("table", "insert") => self.call_helper("insert_item", vec![x(0), x(1), x(2)]),
+            ("table", "remove") => self.call_helper("remove_item", vec![x(0), x(1)]),
+            ("table", "concat") => self.call_helper("join_items", vec![x(0), x(1)]),
+            ("table", "getn") => self.call_helper("count_of", vec![x(0)]),
+            ("os", "clock") => "song.time".into(),
+            ("os", "time") => "(song.time).to_int()".into(),
+            ("os", "date") => "\"\"".into(),
             _ => {
                 self.unsupported.insert(format!("Lua `{lib}.{f}`"));
-                format!("game.unsupported({})", quote(&format!("{lib}.{f}")))
+                format!("none /* not converted: {lib}.{f} */")
             }
         }
     }
 
-    fn string_method(&mut self, m: &str, s: String, a: Vec<String>) -> String {
+    /// `n` values from the right side of an assignment.
+    fn values_for(&mut self, vals: &[Expr], n: usize) -> Vec<String> {
+        let one = vals.len() == 1 && n > 1 && matches!(vals[0], Expr::Call(..) | Expr::Method(..));
+        if one {
+            self.several = Several::Asked;
+        }
+        let mut vs: Vec<String> = vals.iter().map(|v| self.expr(v)).collect();
+        let several = std::mem::replace(&mut self.several, Several::No);
+        if several == Several::Given {
+            let all = self.fresh("found");
+            self.line(&format!("let {all} = {};", vs[0]));
+            return (0..n).map(|i| self.call_helper("nth_of", vec![all.clone(), i.to_string()])).collect();
+        }
+        if one {
+            self.unsupported.insert("multiple return values".into());
+        }
+        vs.resize(n, "none".into());
+        vs
+    }
+
+    fn string_method(&mut self, m: &str, s: String, k: Kind, a: Vec<String>) -> String {
         let x = |i: usize| a.get(i).cloned().unwrap_or_else(|| "none".into());
         match m {
-            "sub" => self.call_helper("lua_sub", vec![s, x(0), x(1)]),
-            "upper" => format!("{}.to_upper()", self.call_helper("lua_str", vec![s])),
-            "lower" => format!("{}.to_lower()", self.call_helper("lua_str", vec![s])),
-            "len" => self.call_helper("lua_len", vec![s]),
-            "rep" => self.call_helper("lua_rep", vec![s, x(0)]),
-            "reverse" => format!("{}.chars().reverse().join(\"\")", self.call_helper("lua_str", vec![s])),
+            // `s:sub(2, 5)`: counted from the front.
+            "sub" if k == Kind::Str && x(0).parse::<i64>().is_ok_and(|i| i > 0) && x(1).parse::<i64>().is_ok_and(|j| j > 0) => {
+                format!("{s}.slice({}, {})", x(0).parse::<i64>().unwrap_or(1) - 1, x(1))
+            }
+            "sub" => self.call_helper("text_part", vec![s, x(0), x(1)]),
+            "upper" => format!("{}.to_upper()", self.text(s, k)),
+            "lower" => format!("{}.to_lower()", self.text(s, k)),
+            "len" if k == Kind::Str => format!("{s}.len()"),
+            "len" => self.call_helper("count_of", vec![s]),
+            "rep" => format!("{}.repeat(max(({}).to_int(), 0))", self.text(s, k), x(0)),
+            "reverse" => format!("{}.chars().reverse().join(\"\")", self.text(s, k)),
             "find" => {
                 // A plain-text search when it says so or has no magic characters.
                 let plain = if x(2) == "true" || a.get(0).is_some_and(|p| is_plain_pattern(p)) { "true".to_owned() } else if x(2) == "none" { "false".to_owned() } else { x(2) };
-                self.call_helper("lua_find", vec![s, x(0), x(1), plain])
+                let all = std::mem::replace(&mut self.several, Several::No) == Several::Asked;
+                if all {
+                    self.several = Several::Given;
+                }
+                self.call_helper(if all { "text_span" } else { "text_find" }, vec![s, x(0), x(1), plain])
             }
-            "match" => self.call_helper("lua_match", vec![s, x(0), x(1)]),
-            "gmatch" => self.call_helper("lua_gmatch", vec![s, x(0)]),
-            "gsub" => self.call_helper("lua_gsub", vec![s, x(0), x(1), x(2)]),
-            "byte" => self.call_helper("lua_byte", vec![s, x(0)]),
+            "match" if self.several == Several::Asked => {
+                self.several = Several::Given;
+                let m = self.call_helper("text_span", vec![s, x(0), x(1), "false".into()]);
+                self.call_helper("captures_of", vec![m])
+            }
+            "match" => self.call_helper("text_match", vec![s, x(0), x(1)]),
+            "gmatch" => self.call_helper("text_matches", vec![s, x(0)]),
+            "gsub" => self.call_helper("text_swap", vec![s, x(0), x(1), x(2)]),
+            "byte" => self.call_helper("char_code", vec![s, x(0)]),
             "format" => {
                 let rest = a.join(", ");
-                self.call_helper("lua_format", vec![s, format!("[{rest}]")])
+                self.call_helper("format_text", vec![s, format!("[{rest}]")])
             }
             _ => {
                 self.unsupported.insert(format!("Lua `string.{m}`"));
-                format!("game.unsupported({})", quote(&format!("string.{m}")))
+                format!("none /* not converted: string.{m} */")
             }
         }
     }
@@ -1759,7 +2256,7 @@ impl Emitter {
                                 Expr::Str(s) => quote(s),
                                 other => {
                                     let k = self.expr(other);
-                                    format!("({})", self.call_helper("lua_key", vec![k]))
+                                    format!("({k})")
                                 }
                             };
                             let v = self.expr(v);
@@ -1781,7 +2278,7 @@ impl Emitter {
             Expr::Index(t, k) if self.is_g(t) => {
                 self.uses_g = true;
                 let k = self.expr(k);
-                format!("lua_G_get({k})")
+                format!("global_get({k})")
             }
             Expr::Index(t, k) => {
                 if let (Expr::Name(l), Expr::Str(key)) = (&**t, &**k) {
@@ -1793,28 +2290,41 @@ impl Emitter {
                         }
                     }
                 }
+                let table = self.kind(t) == Kind::Table;
                 let t = self.expr(t);
                 let k = self.expr(k);
-                self.call_helper("lua_get", vec![t, k])
+                if table { format!("{t}.get({k})") } else { self.call_helper("item", vec![t, k]) }
             }
-            Expr::Call(f, args) => self.call(f, args),
+            Expr::Call(f, args) => {
+                let c = self.call(f, args);
+                // A Psych call that became an assignment, used as a value.
+                if assigns(&c) {
+                    // `setProperty` gives back the value: true is close enough.
+                    let gives = matches!(&**f, Expr::Name(n) if n.starts_with("setProperty"));
+                    format!("{{ {c}; {} }}", if gives { "true" } else { "none" })
+                } else {
+                    c
+                }
+            }
             Expr::Method(o, m, args) => {
                 let a = self.args(args);
                 let s = self.expr(o);
                 if matches!(m.as_str(), "sub" | "upper" | "lower" | "len" | "rep" | "reverse" | "find" | "gsub" | "match" | "gmatch" | "byte" | "format") {
-                    return self.string_method(m, s, a);
+                    let k = self.kind(o);
+                    return self.string_method(m, s, k, a);
                 }
                 let mut all = vec![s.clone()];
                 all.extend(a);
-                let f = self.call_helper("lua_get", vec![s, quote(m)]);
+                let f = self.call_helper("item", vec![s, quote(m)]);
                 format!("({f})({})", all.join(", "))
             }
             Expr::Un(op, x) => {
-                let s = self.expr(x);
+                let s = if *op == "-" { self.number(x) } else { self.expr(x) };
                 match *op {
                     "not" => format!("!({s})"),
                     "-" => format!("(-{s})"),
-                    _ => self.call_helper("lua_len", vec![s]),
+                    _ if self.kind(x) == Kind::Str => format!("{s}.len()"),
+                    _ => self.call_helper("count_of", vec![s]),
                 }
             }
             Expr::Bin(op, a, b) => match *op {
@@ -1826,8 +2336,9 @@ impl Emitter {
                         .map(|p| match p {
                             Expr::Str(s) => quote(s),
                             other => {
+                                let k = self.kind(other);
                                 let v = self.expr(other);
-                                self.call_helper("lua_str", vec![v])
+                                self.text(v, k)
                             }
                         })
                         .collect();
@@ -1839,19 +2350,22 @@ impl Emitter {
                     }
                 }
                 "/" => {
-                    let (a, b) = (self.expr(a), self.expr(b));
+                    let (a, b) = (self.number(a), self.number(b));
                     format!("({a} * 1.0 / {b})")
                 }
                 "%" => {
-                    let (a, b) = (self.expr(a), self.expr(b));
-                    self.call_helper("lua_mod", vec![a, b])
+                    let (a, b) = (self.number(a), self.number(b));
+                    self.call_helper("floor_mod", vec![a, b])
                 }
                 "^" => {
-                    let (a, b) = (self.expr(a), self.expr(b));
-                    self.call_helper("lua_pow", vec![a, b])
+                    let (a, b) = (self.number(a), self.number(b));
+                    format!("({a} * 1.0).pow({b})")
                 }
+                "==" | "~=" if self.known_function(a, b) => (*op == "~=").to_string(),
+                "==" | "~=" if self.rating_check(if *op == "==" { "==" } else { "~=" }, a, b).is_some() => self.rating_check(if *op == "==" { "==" } else { "~=" }, a, b).unwrap(),
                 _ => {
-                    let (a, b) = (self.expr(a), self.expr(b));
+                    let sum = matches!(*op, "+" | "-" | "*");
+                    let (a, b) = if sum { (self.number(a), self.number(b)) } else { (self.expr(a), self.expr(b)) };
                     let o = match *op {
                         "and" => "&&",
                         "or" => "||",
@@ -1861,6 +2375,133 @@ impl Emitter {
                     format!("({a} {o} {b})")
                 }
             },
+        }
+    }
+}
+
+/// `name(` as `name_hx(`, wherever it's a word of its own.
+fn rename_call(code: &str, name: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = code;
+    while let Some(i) = rest.find(name) {
+        let (before, after) = (&rest[..i], &rest[i + name.len()..]);
+        out.push_str(before);
+        out.push_str(name);
+        if after.starts_with('(') && !out[..out.len() - name.len()].ends_with(|c| word(c) || c == '.') {
+            out.push_str("_hx");
+        }
+        rest = after;
+    }
+    out + rest
+}
+
+/// Whether code is an assignment (` = ` outside brackets and text).
+fn assigns(code: &str) -> bool {
+    let (mut depth, mut text, mut last) = (0, false, ' ');
+    for (i, c) in code.char_indices() {
+        match c {
+            '"' if last != '\\' => text = !text,
+            _ if text => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 && last == ' ' && code[i + 1..].starts_with(' ') => return true,
+            _ => {}
+        }
+        last = if last == '\\' { ' ' } else { c };
+    }
+    false
+}
+
+/// Every name the script sets, with what to (`None`: something unclear, as a
+/// function's parameter is).
+fn kind_block(b: &Block, out: &mut Vec<(String, Option<Expr>)>, any_global: &mut bool) {
+    fn func(f: &FuncBody, out: &mut Vec<(String, Option<Expr>)>, g: &mut bool) {
+        out.extend(f.params.iter().map(|p| (p.clone(), None)));
+        kind_block(&f.body, out, g);
+    }
+    fn expr(e: &Expr, out: &mut Vec<(String, Option<Expr>)>, g: &mut bool) {
+        match e {
+            Expr::Func(f) => func(f, out, g),
+            Expr::Table(fs) => {
+                for f in fs {
+                    match f {
+                        Field::Pos(e) | Field::Named(_, e) => expr(e, out, g),
+                        Field::Keyed(k, v) => {
+                            expr(k, out, g);
+                            expr(v, out, g);
+                        }
+                    }
+                }
+            }
+            Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+                expr(a, out, g);
+                expr(b, out, g);
+            }
+            Expr::Un(_, a) | Expr::Paren(a) => expr(a, out, g),
+            Expr::Call(f, a) | Expr::Method(f, _, a) => {
+                expr(f, out, g);
+                a.iter().for_each(|x| expr(x, out, g));
+            }
+            _ => {}
+        }
+    }
+    for s in b {
+        match s {
+            Stat::Local(names, vals) => {
+                vals.iter().for_each(|v| expr(v, out, any_global));
+                let spread = vals.len() == 1 && names.len() > 1;
+                for (i, n) in names.iter().enumerate() {
+                    out.push((n.clone(), if spread { None } else { Some(vals.get(i).cloned().unwrap_or(Expr::Nil)) }));
+                }
+            }
+            Stat::Assign(targets, vals) => {
+                vals.iter().for_each(|v| expr(v, out, any_global));
+                let spread = vals.len() == 1 && targets.len() > 1;
+                for (i, t) in targets.iter().enumerate() {
+                    match t {
+                        Expr::Name(n) => out.push((n.clone(), if spread { None } else { Some(vals.get(i).cloned().unwrap_or(Expr::Nil)) })),
+                        Expr::Index(t, _) if matches!(&**t, Expr::Name(n) if n == "_G") => *any_global = true,
+                        t => expr(t, out, any_global),
+                    }
+                }
+            }
+            Stat::Call(e) => expr(e, out, any_global),
+            Stat::Do(b) => kind_block(b, out, any_global),
+            Stat::While(c, b) | Stat::Repeat(b, c) => {
+                expr(c, out, any_global);
+                kind_block(b, out, any_global);
+            }
+            Stat::If(arms, other) => {
+                for (c, b) in arms {
+                    expr(c, out, any_global);
+                    kind_block(b, out, any_global);
+                }
+                if let Some(b) = other {
+                    kind_block(b, out, any_global);
+                }
+            }
+            Stat::NumFor(v, a, b, c, body) => {
+                [Some(a), Some(b), c.as_ref()].into_iter().flatten().for_each(|e| expr(e, out, any_global));
+                // It counts from `a` by `c`.
+                out.push((v.clone(), Some(Expr::Bin("+", Box::new(a.clone()), Box::new(c.clone().unwrap_or(Expr::Num(1.0, true)))))));
+                kind_block(body, out, any_global);
+            }
+            Stat::GenFor(vs, es, body) => {
+                es.iter().for_each(|e| expr(e, out, any_global));
+                out.extend(vs.iter().map(|v| (v.clone(), None)));
+                kind_block(body, out, any_global);
+            }
+            Stat::Function(path, f) => {
+                out.push((path[0].clone(), None));
+                func(f, out, any_global);
+            }
+            Stat::LocalFunction(n, f) => {
+                out.push((n.clone(), None));
+                func(f, out, any_global);
+            }
+            Stat::Return(vs) => vs.iter().for_each(|e| expr(e, out, any_global)),
+            Stat::Break => {}
         }
     }
 }
@@ -1888,6 +2529,31 @@ fn fit(mut args: Vec<String>, n: usize) -> Vec<String> {
         args.push("none".into());
     }
     args
+}
+
+/// `a, f(b, c), d` → its top-level arguments.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    if s.trim().is_empty() {
+        return out;
+    }
+    let (mut depth, mut cur, mut in_str) = (0i32, String::new(), false);
+    for c in s.chars() {
+        match c {
+            '"' => in_str = !in_str,
+            '(' | '[' | '{' if !in_str => depth += 1,
+            ')' | ']' | '}' if !in_str => depth -= 1,
+            ',' if depth == 0 && !in_str => {
+                out.push(cur.trim().to_owned());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out.push(cur.trim().to_owned());
+    out
 }
 
 /// Count of each Psych function the script calls, by name (for reports).

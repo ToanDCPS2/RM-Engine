@@ -135,7 +135,6 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
         }
     }
     let (mut back, mut front) = (vec![], vec![]);
-    let mut lua_names: Vec<String> = vec![];
     if let Some(src) = lua {
         // Image sizes, for `getProperty('bg.width')` in the script's arithmetic.
         let lib = directory.clone();
@@ -150,7 +149,6 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
         let (b, f, skipped) = lua_props(src, &size);
         back = b;
         front = f;
-        lua_names = back.iter().chain(front.iter()).map(|p| p.name.clone()).collect();
         if skipped > 0 {
             ctx.note("Stages", format!("{id}.lua: {skipped} calls the converter can't follow (scripts aren't run)"));
         }
@@ -216,9 +214,6 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
     if props.is_empty() && lua.is_none() {
         ctx.note("Stages", format!("{id}: no objects or Lua file, so it has no art (Psych builds it in code)"));
     }
-    if let Some(speed) = j.get("camera_speed").and_then(num).filter(|s| (*s - 1.0).abs() > 1e-6) {
-        ctx.note("Stages", format!("{id}: camera speed {speed} isn't converted"));
-    }
     let mut data = json!({
         "version": "1.0.1",
         "name": id,
@@ -226,15 +221,15 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: Option<&Value>, lua: Option<&str>) ->
         "props": props,
         "characters": chars,
     });
+    if let Some(speed) = j.get("camera_speed").and_then(num).filter(|s| *s > 0.0 && (*s - 1.0).abs() > 1e-6) {
+        data["cameraSpeed"] = json!(speed);
+    }
     if let Some(d) = directory {
         data["directory"] = json!(d);
     }
-    // Psych's camera offsets, for Lua scripts (`boyfriendCameraOffset` etc.).
-    data["psychCameraOffsets"] = json!({ "boyfriend": cam[0], "opponent": cam[1], "girlfriend": cam[2] });
-    // The props the stage's Lua script makes: in Psych they join the stage
-    // only at its `addLuaSprite`, which `setObjectOrder` positions count by.
-    if !lua_names.is_empty() {
-        data["psychLuaProps"] = json!(lua_names);
+    // Its scripts zoom as V-Slice does: a zoom stays until the next one.
+    if ctx.copied_events.contains("ZoomCamera") {
+        data["rmHoldsZoom"] = json!(true);
     }
     super::write_json(&ctx.out.join("data/stages").join(format!("{id}.json")), &data)?;
     Ok(pixel)
@@ -431,6 +426,44 @@ fn strip_comments(src: &str) -> String {
         }
     }
     out
+}
+
+/// The script without its `if`s about the song, the difficulty or a save:
+/// what those make is only there sometimes, so the stage's script makes it.
+fn without_choices(src: &str) -> String {
+    const ASKS: &[&str] = &["songName", "songPath", "curSong", "difficultyName", "difficultyPath", "difficulty", "isStoryMode", "getDataFromSave", "getModSetting"];
+    let words = word_spans(src);
+    let mut out = src.as_bytes().to_vec();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i].1 == "if" {
+            let then = (i..words.len()).find(|&k| words[k].1 == "then").unwrap_or(words.len());
+            if words[i..then].iter().any(|(_, w)| ASKS.contains(w)) {
+                let (mut depth, mut k) = (0, i);
+                while k < words.len() {
+                    match words[k].1 {
+                        "if" | "do" | "function" => depth += 1,
+                        "end" => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                let end = words.get(k).map_or(src.len(), |(at, w)| at + w.len());
+                for b in &mut out[words[i].0..end] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_owned())
 }
 
 /// The code of the main chunk plus the named top-level functions' bodies.
@@ -702,7 +735,7 @@ fn lookup(w: &str, vars: &HashMap<String, f64>, sprites: &HashMap<String, Prop>,
 
 /// Props from a Lua stage: (behind the characters, in front, calls skipped).
 fn lua_props(src: &str, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> (Vec<Prop>, Vec<Prop>, usize) {
-    let src = strip_comments(src);
+    let src = without_choices(&strip_comments(src));
     let (main, funcs) = chunks(&src);
     let mut code = main;
     for f in ["onCreate", "onCreatePost"] {

@@ -395,3 +395,18 @@ fn parenthesized_comparisons_can_be_compared() {
     assert_eq!(run("fn main() { print((1 == 2) == false); }"), "true");
     assert!(error("fn main() { print(1 < 2 < 3); }").message.contains("can't be chained"));
 }
+
+/// An `if` statement followed by a line starting with `(` is two statements,
+/// as in Rust (translated scripts write `(if a { b } else { none })` there).
+#[test]
+fn block_statement_ends_before_paren() {
+    let src = r#"
+        fn main() {
+            let x = 1;
+            if x == 1 { print("one"); }
+            (if x == 1 { print("again") } else { none })
+        }
+    "#;
+    assert_eq!(run(src), "one\nagain");
+    assert_eq!(run("fn main() { let v = if true { 2 } else { 3 } + 1; print(v); }"), "3");
+}

@@ -1,9 +1,14 @@
-//! Port of `OptionsState` and its pages: the options list, the preferences
-//! (`PreferencesMenu`, split into categories: Gameplay, Display, Audio,
-//! System, and RM Engine for the options only this engine has), MODS (each
-//! mod's own options, see `mod_options`), `ControlsMenu` (key rebinding),
-//! `OffsetMenu` (lag adjustment: global offset, calibration and a test
-//! strumline) and the clear-save-data prompt.
+//! The options menu: a bar of categories along the top (left / right moves
+//! between them), the selected category's options down the left side, and a
+//! live preview of the selected option on the right (`options_preview`).
+//!
+//! Categories: the preferences (Gameplay, HUD & Notes, Display, Audio,
+//! System), CONTROLS (`ControlsMenu`'s key rebinding), OFFSETS (`OffsetMenu`:
+//! the global offset, and its calibration and test, which open full screen),
+//! STRUMLINE (`strum_pos`), NOTE SKIN (`note_skin`) and MODS (each mod's own
+//! options, see `mod_options`). Number and choice options are changed by
+//! pressing Enter first: left / right then change the value instead of the
+//! category, until Enter, Escape, up or down.
 
 use std::sync::Arc;
 
@@ -28,12 +33,14 @@ const CHANGE_RATE: f32 = 0.08;
 /// `OffsetMenu.BPM`.
 const OFFSET_BEAT_MS: f64 = 60000.0 / 100.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
-    Main,
     /// One category's preferences.
     Prefs,
     Controls,
+    /// The OFFSETS category's list.
+    OffTab,
+    /// The offset calibration or test, full screen.
     Offsets,
     /// MODS: the mods that add options.
     ModList,
@@ -45,41 +52,67 @@ enum Page {
     NoteSkin,
 }
 
-/// The preference categories (each a page off the main list).
+/// The preference categories.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Cat {
     Gameplay,
+    Hud,
+    Notes,
     Display,
     Audio,
     System,
-    /// Options only RM Engine has.
-    Engine,
 }
 
-const CATS: [(&str, Cat); 5] = [("GAMEPLAY", Cat::Gameplay), ("DISPLAY", Cat::Display), ("AUDIO", Cat::Audio), ("SYSTEM", Cat::System), ("RM ENGINE", Cat::Engine)];
+/// A category on the bar.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Prefs(Cat),
+    Controls,
+    Offsets,
+    Strum,
+    Skin,
+    Mods,
+}
 
 /// Which category a preference is in.
 pub(crate) fn category(name: &str) -> Cat {
     match name {
-        "Naughtyness" | "Downscroll" | "Camera Zooms" | "Subtitles" | "Video Cutscenes" | "Strumline Background" => Cat::Gameplay,
-        "Antialiasing" | "Performance Mode" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
+        "Time Bar" | "Time Bar Length" | "Colored Health Bar" | "Show Score" | "Show Misses" | "Show Accuracy" | "Show Rating" | "Show FC Status" | "Show Combo" | "Show Notes per Second" | "Judgement Counter" => Cat::Hud,
+        "Note Highway" | "Angled Highway Notes" | "Quant Notes" | "Note Splashes" | "Note Splash Opacity" | "Strumline Background" => Cat::Notes,
+        "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA" | "Performance Mode" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
         "Volume" | "Mute" => Cat::Audio,
-        "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" => Cat::System,
-        _ => Cat::Engine,
+        "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" | "Show Launcher" => Cat::System,
+        _ => Cat::Gameplay,
     }
 }
 
-/// A row of a preferences page, as drawn.
+/// The System category's last row, after its preferences.
+const CLEAR_SAVE: &str = "Clear Save Data";
+
+/// A row of the list on the left, as drawn.
 struct Row {
     name: String,
     desc: String,
     val: RowVal,
     blocked: bool,
+    /// A heading drawn above it (the controls' groups).
+    header: Option<String>,
 }
 
 enum RowVal {
     Check(bool),
+    /// A value that left / right change once Enter is pressed.
     Text(String),
+    /// Enter runs it.
+    Action,
+    /// A control's two keys.
+    Keys([String; 2]),
+}
+
+impl Row {
+    fn new(name: impl Into<String>, desc: impl Into<String>, val: RowVal) -> Self {
+        Row { name: name.into(), desc: desc.into(), val, blocked: false, header: None }
+    }
 }
 
 /// `ControlsMenu`'s rebind prompt text (no gamepad connected).
@@ -96,15 +129,8 @@ struct ModCtlRow {
 /// What runs once an accepted item has finished flickering.
 #[derive(Clone, Copy)]
 enum Pending {
-    Main(usize),
-    Pref(usize),
-    Offset(usize),
-    ModList(usize),
     Prompt(bool),
 }
-
-/// The main list after the categories (and MODS).
-const TAIL_ITEMS: [&str; 4] = ["CONTROLS", "LAG ADJUSTMENT", "CLEAR SAVE DATA", "EXIT"];
 
 pub(crate) enum PrefKind {
     Check(fn(&Settings) -> bool, fn(&mut Settings, bool)),
@@ -118,23 +144,82 @@ pub(crate) struct Pref {
     pub(crate) kind: PrefKind,
 }
 
-/// A preference that can't be changed now: the engine HUDs (Psych, Leather,
-/// Forever) shut each other out, Note Highway and Drum Mode do too, and
-/// Angled Highway Notes needs Note Highway.
+/// A preference that can't be changed now: Note Highway and Drum Mode shut
+/// each other out, and Angled Highway Notes needs Note Highway.
 pub(crate) fn pref_blocked(name: &str, s: &Settings) -> bool {
     match name {
-        "Psych Engine HUD" => s.leather_hud || s.forever_hud,
-        "Leather Engine HUD" => s.psych_hud || s.forever_hud,
-        "Forever Engine HUD" => s.psych_hud || s.leather_hud,
         "Note Highway" => s.drum_mode,
         "Angled Highway Notes" => !s.note_highway || s.drum_mode,
         "Drum Mode" => s.note_highway,
         "Note Splash Opacity" => !s.note_splashes,
+        "Time Bar Length" => s.time_bar == 0,
         _ => false,
     }
 }
 
+/// The order options are listed in, within their categories.
+const PREF_ORDER: &[&str] = &[
+    // Gameplay
+    "Downscroll",
+    "Middlescroll",
+    "Hide Opponent Notes",
+    "Ghost Tapping",
+    "Drum Mode",
+    "Camera Zooms",
+    "Subtitles",
+    "Video Cutscenes",
+    "Naughtyness",
+    // HUD
+    "Time Bar",
+    "Time Bar Length",
+    "Colored Health Bar",
+    "Show Score",
+    "Show Misses",
+    "Show Accuracy",
+    "Show Rating",
+    "Show FC Status",
+    "Show Combo",
+    "Show Notes per Second",
+    "Judgement Counter",
+    // Notes
+    "Note Highway",
+    "Angled Highway Notes",
+    "Quant Notes",
+    "Note Splashes",
+    "Note Splash Opacity",
+    "Strumline Background",
+    // Display
+    "Antialiasing",
+    "Mipmaps",
+    "MSAA",
+    "Supersampling",
+    "FXAA",
+    "Flashing Lights",
+    "Performance Mode",
+    "Launch in Fullscreen",
+    "VSync",
+    "Unlocked Framerate",
+    "FPS",
+    "Debug Display",
+    "Debug Display BG",
+    // Audio
+    "Volume",
+    "Mute",
+    // System
+    "Pause on Unfocus",
+    "Hide Mouse",
+    "Fancy Preview",
+    "Preview on Save",
+    "Show Launcher",
+];
+
 pub(crate) fn prefs() -> Vec<Pref> {
+    let mut v = all_prefs();
+    v.sort_by_key(|p| PREF_ORDER.iter().position(|n| *n == p.name).unwrap_or(usize::MAX));
+    v
+}
+
+fn all_prefs() -> Vec<Pref> {
     use PrefKind::*;
     vec![
         Pref { name: "Naughtyness", desc: "When enabled, raunchy content (such as swearing, etc.) is displayed.", kind: Check(|s| s.naughtyness, |s, v| s.naughtyness = v) },
@@ -142,20 +227,37 @@ pub(crate) fn prefs() -> Vec<Pref> {
         Pref { name: "Middlescroll", desc: "When enabled, your notes are centered and the opponent's notes move to the sides.", kind: Check(|s| s.middlescroll, |s, v| s.middlescroll = v) },
         Pref { name: "Hide Opponent Notes", desc: "When enabled, the opponent's strumline and notes are hidden.", kind: Check(|s| s.hide_opponent_notes, |s, v| s.hide_opponent_notes = v) },
         Pref { name: "Ghost Tapping", desc: "When enabled, pressing a key with no note to hit doesn't count as a miss.", kind: Check(|s| s.ghost_tapping, |s, v| s.ghost_tapping = v) },
+        Pref { name: "Disable Reset Key", desc: "When enabled, the reset key doesn't end the song.", kind: Check(|s| s.no_reset, |s, v| s.no_reset = v) },
         Pref {
-            name: "Psych Engine HUD",
-            desc: "Psych Engine's time bar and coloured health bar. Can't be on with another engine's HUD.",
-            kind: Check(|s| s.psych_hud, |s, v| s.psych_hud = v),
+            name: "Time Bar",
+            desc: "A bar at the top of the screen (bottom with downscroll) that fills as the song plays, with the time left or the song's name on it.",
+            kind: Enum { names: &crate::settings::TIME_BAR_NAMES, get: |s| s.time_bar as usize, set: |s, i| s.time_bar = i as u8 },
         },
         Pref {
-            name: "Leather Engine HUD",
-            desc: "Leather Engine's time bar, score line and ratings count. Can't be on with another engine's HUD.",
-            kind: Check(|s| s.leather_hud, |s, v| s.leather_hud = v),
+            name: "Time Bar Length",
+            desc: "How wide the time bar is, as a share of the screen's width.",
+            kind: Num { get: |s| s.time_bar_length, set: |s, v| s.time_bar_length = v, min: 20, max: 100, step: 5, pct: true },
         },
         Pref {
-            name: "Forever Engine HUD",
-            desc: "Forever Engine's score line, song title and note layout. Can't be on with another engine's HUD.",
-            kind: Check(|s| s.forever_hud, |s, v| s.forever_hud = v),
+            name: "Colored Health Bar",
+            desc: "The health bar in the characters' colours, from their character files (or their icons when a file has none).",
+            kind: Check(|s| s.colored_health_bar, |s, v| s.colored_health_bar = v),
+        },
+        Pref { name: "Show Score", desc: "Your score, under the health bar.", kind: Check(|s| s.hud_score, |s, v| s.hud_score = v) },
+        Pref { name: "Show Misses", desc: "How many notes you've missed, under the health bar.", kind: Check(|s| s.hud_misses, |s, v| s.hud_misses = v) },
+        Pref { name: "Show Accuracy", desc: "How accurately you're hitting notes, as a percentage, under the health bar.", kind: Check(|s| s.hud_accuracy, |s, v| s.hud_accuracy = v) },
+        Pref { name: "Show Rating", desc: "A word for how well you're doing (Sick!, Great, Good...), under the health bar.", kind: Check(|s| s.hud_rating, |s, v| s.hud_rating = v) },
+        Pref {
+            name: "Show FC Status",
+            desc: "Your full combo status under the health bar: SFC (all Sicks), GFC (Goods too), FC (no misses), SDCB (under 10 misses) or Clear.",
+            kind: Check(|s| s.hud_fc, |s, v| s.hud_fc = v),
+        },
+        Pref { name: "Show Combo", desc: "Your current combo, under the health bar.", kind: Check(|s| s.hud_combo, |s, v| s.hud_combo = v) },
+        Pref { name: "Show Notes per Second", desc: "How many notes you've hit in the last second, under the health bar.", kind: Check(|s| s.hud_nps, |s, v| s.hud_nps = v) },
+        Pref {
+            name: "Judgement Counter",
+            desc: "How many Sicks, Goods, Bads, Shits and Misses you've had, down the left side of the screen.",
+            kind: Check(|s| s.judgement_counter, |s, v| s.judgement_counter = v),
         },
         Pref {
             name: "Note Highway",
@@ -189,6 +291,31 @@ pub(crate) fn prefs() -> Vec<Pref> {
             kind: Check(|s| s.performance_mode, |s, v| s.performance_mode = v),
         },
         Pref { name: "Antialiasing", desc: "When disabled, graphics are drawn without smoothing. Can look sharper and run faster on slow computers.", kind: Check(|s| s.antialiasing, |s, v| s.antialiasing = v) },
+        Pref {
+            name: "Mipmaps",
+            desc: "Stops shimmer when art is drawn smaller than it was made (zoomed-out stages, small windows). Uses a little more video memory.",
+            kind: Check(|s| s.mipmaps, |s, v| s.mipmaps = v),
+        },
+        Pref {
+            name: "MSAA",
+            desc: "Smooths the edges of rotated and tilted sprites and shapes. Higher is smoother but slower; if your graphics card can't do the level picked, the next lower one is used.",
+            kind: Enum {
+                names: &["Off", "2x", "4x", "8x"],
+                get: |s| match s.msaa {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                },
+                set: |s, i| s.msaa = [0, 2, 4, 8][i],
+            },
+        },
+        Pref {
+            name: "Supersampling",
+            desc: "Draws everything at twice the resolution and shrinks it: the smoothest picture, but about four times the work.",
+            kind: Enum { names: &["Off", "2x"], get: |s| s.supersampling as usize, set: |s, i| s.supersampling = i == 1 },
+        },
+        Pref { name: "FXAA", desc: "A light smoothing filter over the finished picture. Cheap, but can soften text and line art.", kind: Check(|s| s.fxaa, |s, v| s.fxaa = v) },
         Pref { name: "Strumline Background", desc: "Show a semi-transparent background behind the strumline.", kind: Num { get: |s| s.strumline_background, set: |s, v| s.strumline_background = v, min: 0, max: 100, step: 10, pct: true } },
         Pref { name: "Flashing Lights", desc: "When disabled, flashing effects are dampened. Useful for people with photosensitive epilepsy.", kind: Check(|s| s.flashing_lights, |s, v| s.flashing_lights = v) },
         Pref { name: "Camera Zooms", desc: "When enabled, the camera bounces during songs.", kind: Check(|s| s.zoom_camera, |s, v| s.zoom_camera = v) },
@@ -336,17 +463,6 @@ pub fn rebind_on(c: &mut Controls, pad: bool, control: Control, col: usize, key:
     true
 }
 
-/// `FlxCamera` follow with a deadzone: the scroll target that keeps an object
-/// of height `h` at `y` inside `[top, top + height]` of the view.
-fn deadzone_target(scroll: f32, y: f32, h: f32, top: f32, height: f32, min: f32) -> f32 {
-    let mut t = scroll;
-    if y < scroll + top {
-        t = y - top;
-    } else if y + h > scroll + top + height {
-        t = y + h - top - height;
-    }
-    t.max(min)
-}
 
 fn ease_cube_in_out(t: f32) -> f32 {
     funkin_core::camera::ease("cubeInOut", t.clamp(0.0, 1.0) as f64) as f32
@@ -483,6 +599,18 @@ impl Offsets {
     }
 }
 
+/// The list on the left: where it starts and ends, its rows and headings.
+const LIST_X: f32 = 48.0;
+const LIST_W: f32 = 600.0;
+const LIST_TOP: f32 = 96.0;
+const LIST_H: f32 = 520.0;
+const ROW_H: f32 = 62.0;
+/// The values' text size (VCR).
+const VALUE_PX: f32 = 28.0;
+const HEADER_H: f32 = 42.0;
+/// The preview, centred on the right half (16:9).
+const PREVIEW: [f32; 4] = [680.0, 214.5, 560.0, 315.0];
+
 const OFFSET_ITEMS: [&str; 4] = ["Offset (Global)", "Reset Offset", "Offset Calibration", "Test"];
 
 pub struct Options {
@@ -490,7 +618,18 @@ pub struct Options {
     bg_size: (f32, f32),
     page: Page,
     time: f32,
-    main_sel: usize,
+    /// The category selected on the bar (an index into `tabs`).
+    tab: usize,
+    /// Enter was pressed on a number or choice row: left / right change it.
+    editing: bool,
+    /// The bar's scroll, and where it's heading (worked out while drawing).
+    bar_x: f32,
+    bar_target: std::cell::Cell<f32>,
+    /// OFFSETS: the calibration (2) or test (3) to start once the music has
+    /// faded, and whether one ran (back to the list when it's over).
+    off_start: Option<usize>,
+    off_ran: bool,
+    preview: super::options_preview::LivePreview,
     flicker: Option<(f32, usize, Pending)>,
     /// The category the preferences page shows.
     cat: Cat,
@@ -499,15 +638,13 @@ pub struct Options {
     mods: Option<(crate::scripting::Scripts, crate::mod_options::Reg)>,
     mod_sel: usize,
     mod_cat: usize,
-    /// The main list's (or mod list's) scroll.
+    /// The list's scroll (px down from its first row).
     list_scroll: f32,
     pref_sel: usize,
-    pref_scroll: f32,
     /// When each checkbox last turned on (its "selecting" animation).
     checked_at: Vec<f32>,
     hold: Hold,
     ctl_sel: usize,
-    ctl_scroll: f32,
     /// A gamepad is connected (set by the app each frame).
     pub gamepad_present: bool,
     /// The controls page has the Keyboard / Gamepad bar (a gamepad was
@@ -545,12 +682,6 @@ pub struct Options {
     first_time: bool,
 }
 
-/// Where a centred list (`OptionsMenu`'s 100 px rows) scrolls to keep row
-/// `sel` of `n` on screen.
-fn list_scroll_target(sel: usize, n: usize) -> f32 {
-    let max = ((n as f32 - 1.0) * 100.0 - 500.0).max(0.0);
-    (sel as f32 * 100.0 - 250.0).clamp(0.0, max)
-}
 
 /// A mod number item's text, through its `valueFormatter` if it has one.
 fn format_mod_num(scripts: &mut crate::scripting::Scripts, audio: &Audio, p: &mut crate::mod_options::ModPref) {
@@ -609,8 +740,9 @@ impl Options {
             let ch = a.prefix("Check Box selecting animation");
             (a, st, ch)
         });
-        let pref_list = Vec::new();
-        let checked_at = Vec::new();
+        let pref_list: Vec<Pref> = prefs().into_iter().filter(|p| category(p.name) == Cat::Gameplay).collect();
+        let checked_at = vec![-100.0; pref_list.len() + 1];
+        let preview = super::options_preview::LivePreview::new(gfx, assets);
         // The controls page's rows as `ControlsMenu` places them (no device bar).
         let mut rows_y = Vec::new();
         let mut y = if pad { 120.0 } else { 30.0 };
@@ -632,9 +764,15 @@ impl Options {
         Ok(Self {
             bg,
             bg_size,
-            page: Page::Main,
+            page: Page::Prefs,
             time: 0.0,
-            main_sel: 0,
+            tab: 0,
+            editing: false,
+            bar_x: f32::NAN,
+            bar_target: std::cell::Cell::new(0.0),
+            off_start: None,
+            off_ran: false,
+            preview,
             flicker: None,
             cat: Cat::Gameplay,
             pref_list,
@@ -643,11 +781,9 @@ impl Options {
             mod_cat: 0,
             list_scroll: 0.0,
             pref_sel: 0,
-            pref_scroll: 0.0,
             checked_at,
             hold: Hold::default(),
             ctl_sel: 0,
-            ctl_scroll: 0.0,
             gamepad_present: false,
             ctl_devices: false,
             ctl_on_devices: false,
@@ -674,21 +810,459 @@ impl Options {
         })
     }
 
-    /// The main list: the categories, MODS (when a mod adds options), then the rest.
-    fn main_items(&self) -> Vec<&'static str> {
-        // STRUMLINE POSITION leads to its own screen, so it's first.
-        let mut v: Vec<&'static str> = vec!["STRUMLINE POSITION", "NOTE SKIN"];
-        v.extend(CATS.iter().map(|c| c.0));
+    /// The texture scope of the preview's art (the app frees it with the menu).
+    pub fn tex_scope(&self) -> usize {
+        self.preview.scope
+    }
+
+    /// The categories on the bar, left to right.
+    fn tabs(&self) -> Vec<(&'static str, Tab)> {
+        let mut v = vec![
+            ("GAMEPLAY", Tab::Prefs(Cat::Gameplay)),
+            ("HUD", Tab::Prefs(Cat::Hud)),
+            ("NOTES", Tab::Prefs(Cat::Notes)),
+            ("DISPLAY", Tab::Prefs(Cat::Display)),
+            ("AUDIO", Tab::Prefs(Cat::Audio)),
+            ("CONTROLS", Tab::Controls),
+            ("OFFSETS", Tab::Offsets),
+            ("STRUMLINE", Tab::Strum),
+            ("NOTE SKIN", Tab::Skin),
+        ];
         if self.mods.is_some() {
-            v.push("MODS");
+            v.push(("MODS", Tab::Mods));
         }
-        v.extend(TAIL_ITEMS);
+        v.push(("SYSTEM", Tab::Prefs(Cat::System)));
         v
     }
 
-    fn mod_titles(&self) -> Vec<String> {
-        self.mods.as_ref().map_or_else(Vec::new, |(_, r)| r.borrow().categories.iter().map(|c| c.title.clone()).collect())
+    /// Move along the bar (no wrap).
+    fn switch_tab(&mut self, dir: i32, settings: &mut Settings, audio: &Audio, assets: &Assets) {
+        let t = self.tab as i32 + dir;
+        if t < 0 || t >= self.tabs().len() as i32 {
+            return;
+        }
+        self.leave_tab(settings, assets);
+        self.tab = t as usize;
+        self.enter_tab(settings);
+        self.sfx(audio, &self.scroll_sfx, 0.4);
     }
+
+    fn leave_tab(&mut self, settings: &mut Settings, assets: &Assets) {
+        // NOTE SKIN: make the chosen skin now, so the next song has it.
+        if self.page == Page::NoteSkin && self.skin_page.changed {
+            crate::note_skins::prepare_or_warn(assets, settings);
+            self.skin_page.changed = false;
+            self.dirty = true;
+        }
+        self.editing = false;
+        self.hold = Hold::default();
+    }
+
+    fn enter_tab(&mut self, settings: &Settings) {
+        self.editing = false;
+        match self.tabs()[self.tab].1 {
+            Tab::Prefs(cat) => {
+                self.cat = cat;
+                self.pref_list = prefs().into_iter().filter(|p| category(p.name) == cat).collect();
+                self.checked_at = vec![-100.0; self.pref_list.len() + 1];
+                self.page = Page::Prefs;
+                self.pref_sel = self.pref_list.iter().position(|p| !pref_blocked(p.name, settings)).unwrap_or(0);
+            }
+            Tab::Controls => {
+                self.page = Page::Controls;
+                self.ctl_devices = self.gamepad_present;
+                self.ctl_on_devices = false;
+                self.ctl_device = usize::from(self.ctl_pad);
+                self.ctl_device_pick = None;
+            }
+            Tab::Offsets => self.page = Page::OffTab,
+            Tab::Strum => self.page = Page::StrumPos,
+            Tab::Skin => self.page = Page::NoteSkin,
+            Tab::Mods => self.page = Page::ModList,
+        }
+        self.list_scroll = self.scroll_target(settings);
+    }
+
+    /// The rows of the list on the left, for the page shown.
+    fn ui_rows(&self, settings: &Settings) -> Vec<Row> {
+        match self.page {
+            Page::Prefs | Page::ModPrefs => self.rows(settings),
+            Page::Controls => {
+                let mut v: Vec<Row> = CONTROL_ROWS
+                    .iter()
+                    .map(|(header, control)| {
+                        let keys = if self.ctl_pad { settings.controls.pad_keys(*control) } else { settings.controls.keys(*control) };
+                        let k = |c: usize| keys.get(c).map(|&k| crate::settings::key_label(k).to_owned()).unwrap_or_else(|| "---".into());
+                        let mut r = Row::new(control.label(), "Press ENTER, then the key you want. Backspace unbinds it; Escape cancels.", RowVal::Keys([k(0), k(1)]));
+                        r.header = header.map(str::to_owned);
+                        r
+                    })
+                    .collect();
+                for m in self.mod_ctl_rows() {
+                    let mut r = Row::new(m.label, "A control a mod added.", RowVal::Keys(m.keys));
+                    r.header = (!m.headers.is_empty()).then(|| m.headers.join(" / "));
+                    v.push(r);
+                }
+                v
+            }
+            Page::OffTab | Page::Offsets => vec![
+                Row::new("Global Offset", "Shifts the notes against the music. Use it if notes feel early or late to hear.", RowVal::Text(format!("{} ms", settings.global_offset))),
+                Row::new("Reset Offset", "Puts the offset back to 0 ms.", RowVal::Action),
+                Row::new("Calibrate", "Tap along to a beat and the game works out your offset.", RowVal::Action),
+                Row::new("Test Offset", "Hit some notes to try your offset (Escape stops).", RowVal::Action),
+            ],
+            Page::ModList => self
+                .mods
+                .as_ref()
+                .map(|(_, r)| {
+                    r.borrow()
+                        .categories
+                        .iter()
+                        .map(|c| {
+                            let n = c.items.len();
+                            Row::new(c.title.clone(), format!("{n} option{} this mod adds. Press ENTER to open them.", if n == 1 { "" } else { "s" }), RowVal::Action)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Page::StrumPos => self
+                .strum
+                .ui_rows(settings)
+                .into_iter()
+                .map(|(name, value, desc, action)| Row::new(name, desc, if action { RowVal::Action } else { RowVal::Text(value) }))
+                .collect(),
+            Page::NoteSkin => self
+                .skin_page
+                .ui_rows(settings)
+                .into_iter()
+                .map(|(name, value, desc, kind, usable)| {
+                    let val = match kind {
+                        0 => RowVal::Check(value == "On"),
+                        1 => RowVal::Text(value),
+                        _ if value.is_empty() => RowVal::Action,
+                        _ => RowVal::Text(value),
+                    };
+                    Row { blocked: !usable, ..Row::new(name, desc, val) }
+                })
+                .collect(),
+        }
+    }
+
+    /// The selected row of the page shown.
+    fn sel_row(&self) -> usize {
+        match self.page {
+            Page::Prefs | Page::ModPrefs => self.pref_sel,
+            Page::Controls => self.ctl_sel / 2,
+            Page::OffTab | Page::Offsets => self.off.sel,
+            Page::ModList => self.mod_sel,
+            Page::StrumPos => self.strum.sel(),
+            Page::NoteSkin => self.skin_page.sel(),
+        }
+    }
+
+    fn set_sel_row(&mut self, i: usize) {
+        match self.page {
+            Page::Prefs | Page::ModPrefs => self.pref_sel = i,
+            Page::Controls => self.ctl_sel = i * 2 + self.ctl_sel % 2,
+            Page::OffTab | Page::Offsets => self.off.sel = i,
+            Page::ModList => self.mod_sel = i,
+            Page::StrumPos => self.strum.set_sel(i),
+            Page::NoteSkin => self.skin_page.set_sel(i),
+        }
+    }
+
+    /// Up / down: the next row that can be changed (wrapping).
+    fn move_sel(&mut self, dir: i32, settings: &Settings) {
+        let rows = self.ui_rows(settings);
+        let n = rows.len();
+        if n == 0 {
+            return;
+        }
+        let mut i = self.sel_row();
+        for _ in 0..n {
+            i = (i as i32 + dir).rem_euclid(n as i32) as usize;
+            if !rows[i].blocked || self.page == Page::NoteSkin {
+                break;
+            }
+        }
+        self.set_sel_row(i);
+    }
+
+    /// How far down the list row `i` starts (headings take room above their row).
+    fn row_y(rows: &[Row], i: usize) -> f32 {
+        rows.iter().take(i + 1).map(|r| if r.header.is_some() { HEADER_H } else { 0.0 }).sum::<f32>() + i as f32 * ROW_H
+    }
+
+    fn scroll_target(&self, settings: &Settings) -> f32 {
+        let rows = self.ui_rows(settings);
+        if rows.is_empty() {
+            return 0.0;
+        }
+        let total = Self::row_y(&rows, rows.len() - 1) + ROW_H;
+        let y = Self::row_y(&rows, self.sel_row().min(rows.len() - 1));
+        // Keep the selection in the middle of the list area, without scrolling past either end.
+        (y - LIST_H / 2.0 + ROW_H / 2.0).clamp(0.0, (total - LIST_H).max(0.0))
+    }
+
+    /// Enter on the selected row.
+    fn activate(&mut self, raw: KeyCode, settings: &mut Settings, audio: &Audio, music: &mut Music) {
+        use crate::mod_options::ModPrefKind;
+        match self.page {
+            Page::Prefs => {
+                if self.cat == Cat::System && self.pref_sel == self.pref_list.len() {
+                    self.sfx(audio, &self.confirm_sfx, 1.0);
+                    self.prompt = Some(1);
+                    return;
+                }
+                let Some(p) = self.pref_list.get(self.pref_sel) else { return };
+                if pref_blocked(p.name, settings) {
+                    self.back(audio);
+                    return;
+                }
+                match &p.kind {
+                    PrefKind::Check(get, set) => {
+                        let v = !get(settings);
+                        set(settings, v);
+                        if v {
+                            if let Some(t) = self.checked_at.get_mut(self.pref_sel) {
+                                *t = self.time;
+                            }
+                        }
+                        self.dirty = true;
+                        self.sfx(audio, &self.scroll_sfx, 0.6);
+                    }
+                    _ => self.toggle_editing(audio),
+                }
+            }
+            Page::ModPrefs => {
+                let check = self.mods.as_ref().and_then(|(_, r)| r.borrow().categories.get(self.mod_cat).and_then(|c| c.items.get(self.pref_sel)).map(|p| matches!(p.kind, ModPrefKind::Check(_))));
+                match check {
+                    Some(true) => {
+                        self.toggle_mod(audio, self.pref_sel);
+                        self.sfx(audio, &self.scroll_sfx, 0.6);
+                    }
+                    Some(false) => self.toggle_editing(audio),
+                    None => {}
+                }
+            }
+            Page::ModList => {
+                let i = self.mod_sel;
+                let n = self.mods.as_ref().and_then(|(_, r)| r.borrow().categories.get(i).map(|c| c.items.len())).unwrap_or(0);
+                self.mod_cat = i;
+                self.checked_at = vec![-100.0; n];
+                self.pref_sel = 0;
+                self.page = Page::ModPrefs;
+                self.list_scroll = 0.0;
+                self.sfx(audio, &self.confirm_sfx, 1.0);
+            }
+            // A mod's key: its item's callback opens the mod's own prompt.
+            Page::Controls if self.ctl_sel >= CONTROL_ROWS.len() * 2 => self.press_mod_cell(audio),
+            Page::Controls => self.rebinding = Some(Some(raw)),
+            Page::OffTab => match self.off.sel {
+                0 => self.toggle_editing(audio),
+                1 => {
+                    settings.global_offset = 0;
+                    self.dirty = true;
+                    self.sfx(audio, &self.confirm_sfx, 1.0);
+                }
+                k => {
+                    // The calibration and test open full screen, over their own music.
+                    self.sfx(audio, &self.confirm_sfx, 1.0);
+                    let v = music.volume();
+                    music.fade(v, 0.0, 0.5);
+                    self.to_offsets_at = Some(self.time + 0.5);
+                    self.off_start = Some(k);
+                }
+            },
+            Page::Offsets => {}
+            Page::StrumPos => {
+                use super::strum_pos::StrumKey;
+                if !matches!(self.ui_rows(settings).get(self.strum.sel()).map(|r| &r.val), Some(RowVal::Action)) {
+                    self.toggle_editing(audio);
+                } else if let StrumKey::Changed = self.strum.key(KeyCode::Enter, false, settings) {
+                    self.dirty = true;
+                    self.sfx(audio, &self.confirm_sfx, 1.0);
+                }
+            }
+            Page::NoteSkin => {
+                let rows = self.skin_page.ui_rows(settings);
+                let Some(&(_, _, _, kind, usable)) = rows.get(self.skin_page.sel()) else { return };
+                if !usable {
+                    self.back(audio);
+                } else if kind == 1 {
+                    self.toggle_editing(audio);
+                } else {
+                    let k = self.skin_page.key(KeyCode::Enter, Some(KeyCode::Enter), false, settings);
+                    self.skin_result(k, audio);
+                }
+            }
+        }
+    }
+
+    fn toggle_editing(&mut self, audio: &Audio) {
+        self.editing = !self.editing;
+        self.hold = Hold::default();
+        self.sfx(audio, &self.scroll_sfx, 0.6);
+    }
+
+    /// What a NOTE SKIN key did.
+    fn skin_result(&mut self, k: super::note_skin::SkinKey, audio: &Audio) {
+        use super::note_skin::SkinKey;
+        match k {
+            SkinKey::None | SkinKey::Back => {}
+            SkinKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
+            SkinKey::Changed => {
+                self.sfx(audio, &self.scroll_sfx, 0.4);
+                self.dirty = true;
+            }
+            SkinKey::Refused => self.back(audio),
+        }
+    }
+
+    /// Left (-1) or right (+1) while editing a value. `pressed`: not a repeat.
+    fn step_value(&mut self, dir: i32, pressed: bool, settings: &mut Settings, audio: &Audio) {
+        let code = if dir > 0 { KeyCode::ArrowRight } else { KeyCode::ArrowLeft };
+        match self.page {
+            Page::Prefs | Page::ModPrefs => self.step_pref(settings, audio, dir, pressed),
+            Page::OffTab => self.step_offset(settings, dir),
+            Page::StrumPos => {
+                use super::strum_pos::StrumKey;
+                match self.strum.key(code, !pressed, settings) {
+                    StrumKey::Changed => self.dirty = true,
+                    StrumKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
+                    _ => {}
+                }
+            }
+            Page::NoteSkin => {
+                let k = self.skin_page.key(code, Some(code), !pressed, settings);
+                self.skin_result(k, audio);
+            }
+            _ => {}
+        }
+    }
+
+    /// The selected row repeats while left or right is held (numbers).
+    fn on_number_row(&self) -> bool {
+        match self.page {
+            Page::Prefs => self.pref_list.get(self.pref_sel).is_some_and(|p| matches!(p.kind, PrefKind::Num { .. })),
+            Page::ModPrefs => true,
+            Page::OffTab => self.off.sel == 0,
+            Page::StrumPos => self.strum.on_number_row(),
+            Page::NoteSkin => self.skin_page.on_number_row(),
+            _ => false,
+        }
+    }
+
+    /// A key on the list pages: up / down pick a row, left / right change
+    /// the category (or the value being edited, or the controls' column),
+    /// Enter changes the row, Escape closes the menu.
+    #[allow(clippy::too_many_arguments)]
+    fn list_key(&mut self, code: KeyCode, raw: KeyCode, repeat: bool, settings: &mut Settings, audio: &Audio, music: &mut Music, assets: &Assets) -> MenuAction {
+        // CONTROLS with a gamepad: the Keyboard / Gamepad bar above the list.
+        if self.page == Page::Controls && self.ctl_device_pick.is_some() {
+            return MenuAction::None;
+        }
+        if self.page == Page::Controls && self.ctl_on_devices {
+            match code {
+                KeyCode::ArrowLeft if self.ctl_device == 1 => {
+                    self.ctl_device = 0;
+                    self.sfx(audio, &self.scroll_sfx, 0.4);
+                }
+                KeyCode::ArrowRight if self.ctl_device == 0 => {
+                    self.ctl_device = 1;
+                    self.sfx(audio, &self.scroll_sfx, 0.4);
+                }
+                KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat => self.switch_tab(if code == KeyCode::ArrowRight { 1 } else { -1 }, settings, audio, assets),
+                KeyCode::ArrowDown => {
+                    self.ctl_on_devices = false;
+                    self.sfx(audio, &self.scroll_sfx, 0.4);
+                }
+                KeyCode::Enter if !repeat => {
+                    self.sfx(audio, &self.confirm_sfx, 1.0);
+                    self.ctl_device_pick = Some(self.time);
+                }
+                KeyCode::Escape if !repeat => return self.close(settings, audio, assets),
+                _ => {}
+            }
+            return MenuAction::None;
+        }
+        match code {
+            KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                let dir = if code == KeyCode::ArrowUp { -1 } else { 1 };
+                self.editing = false;
+                if self.page == Page::Controls && self.ctl_devices && dir < 0 && self.ctl_sel / 2 == 0 {
+                    self.ctl_on_devices = true;
+                    self.mod_device_list();
+                } else {
+                    self.move_sel(dir, settings);
+                }
+                self.sfx(audio, &self.scroll_sfx, 0.4);
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                let dir = if code == KeyCode::ArrowRight { 1 } else { -1 };
+                if self.editing {
+                    if !repeat && self.on_number_row() {
+                        self.hold.press(dir > 0);
+                    }
+                    if !repeat || !self.on_number_row() {
+                        self.step_value(dir, !repeat, settings, audio);
+                    }
+                } else if self.page == Page::Controls && ((dir < 0 && self.ctl_sel % 2 == 1) || (dir > 0 && self.ctl_sel % 2 == 0)) {
+                    self.ctl_sel = (self.ctl_sel as i32 + dir) as usize;
+                    self.sfx(audio, &self.scroll_sfx, 0.4);
+                } else if !repeat {
+                    self.switch_tab(dir, settings, audio, assets);
+                }
+            }
+            KeyCode::Enter if !repeat => self.activate(raw, settings, audio, music),
+            KeyCode::Escape if !repeat => {
+                if self.editing {
+                    self.editing = false;
+                    self.hold = Hold::default();
+                    self.back(audio);
+                } else if self.page == Page::ModPrefs {
+                    self.back(audio);
+                    self.page = Page::ModList;
+                    self.list_scroll = self.scroll_target(settings);
+                } else {
+                    return self.close(settings, audio, assets);
+                }
+            }
+            _ => {}
+        }
+        MenuAction::None
+    }
+
+    /// Where NOTE SKIN's own preview is drawn on the right ([x, y, w, h]),
+    /// and the part of its page it shows.
+    const SKIN_SRC: [f32; 4] = [680.0, 70.0, 590.0, 600.0];
+    fn skin_box() -> [f32; 4] {
+        let [x, _, w, _] = PREVIEW;
+        [x + (w - 470.0) / 2.0, 120.0, 470.0, 478.0]
+    }
+
+    /// The mouse moved (canvas px), or the left button changed (`Some(pressed)`).
+    /// Only NOTE SKIN's colour picker uses it.
+    pub fn mouse(&mut self, x: f32, y: f32, button: Option<bool>, settings: &mut Settings) {
+        if self.page != Page::NoteSkin || self.busy() || self.prompt.is_some() {
+            return;
+        }
+        let b = Self::skin_box();
+        let k = b[3] / Self::SKIN_SRC[3];
+        let (sx, sy) = ((x - b[0]) / k + Self::SKIN_SRC[0], (y - b[1]) / k + Self::SKIN_SRC[1]);
+        if self.skin_page.mouse(sx, sy, button, settings) {
+            self.dirty = true;
+            self.editing = false;
+        }
+    }
+
+    fn close(&mut self, settings: &mut Settings, audio: &Audio, assets: &Assets) -> MenuAction {
+        self.leave_tab(settings, assets);
+        self.back(audio);
+        self.exiting = true;
+        MenuAction::CloseOptions
+    }
+
 
     /// The rows of the preferences page being shown.
     fn rows(&self, settings: &Settings) -> Vec<Row> {
@@ -709,10 +1283,12 @@ impl Options {
                         ModPrefKind::Enum { keys, cur, .. } => RowVal::Text(keys.get(*cur).cloned().unwrap_or_default()),
                     },
                     blocked: false,
+                    header: None,
                 })
                 .collect();
         }
-        self.pref_list
+        let mut rows: Vec<Row> = self
+            .pref_list
             .iter()
             .map(|p| Row {
                 name: p.name.to_owned(),
@@ -726,8 +1302,13 @@ impl Options {
                     PrefKind::Enum { names, get, .. } => RowVal::Text(names[get(settings)].to_owned()),
                 },
                 blocked: pref_blocked(p.name, settings),
+                header: None,
             })
-            .collect()
+            .collect();
+        if self.cat == Cat::System {
+            rows.push(Row::new(CLEAR_SAVE, "Deletes your scores and settings. This can't be undone.", RowVal::Action));
+        }
+        rows
     }
 
     /// Left/right on a mod's number or choice item: change it and tell the mod.
@@ -861,30 +1442,19 @@ impl Options {
             self.strum.shift = true;
             self.skin_page.shift = true;
         }
-        // NOTE SKIN reads raw keys too (hex digits, Ctrl+C / Ctrl+V).
-        if self.page == Page::NoteSkin && !self.busy() && self.prompt.is_none() {
-            use super::note_skin::SkinKey;
-            if matches!(menu, Some(KeyCode::ArrowLeft | KeyCode::ArrowRight)) && !repeat && self.skin_page.on_number_row() {
-                self.hold.press(menu == Some(KeyCode::ArrowRight));
+        // NOTE SKIN reads raw keys too (hex digits, Ctrl+C / Ctrl+V, R).
+        let nav_key = matches!(menu, Some(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Enter | KeyCode::Escape));
+        if self.page == Page::NoteSkin && !self.busy() && self.prompt.is_none() && (self.skin_page.typing() || !nav_key) {
+            let k = self.skin_page.key(raw, menu, repeat, settings);
+            let used = !matches!(k, super::note_skin::SkinKey::None);
+            self.skin_result(k, audio);
+            if used || self.skin_page.typing() {
+                return MenuAction::None;
             }
-            match self.skin_page.key(raw, menu, repeat, settings) {
-                SkinKey::None => {}
-                SkinKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
-                SkinKey::Changed => {
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
-                    self.dirty = true;
-                }
-                SkinKey::Refused => self.back(audio),
-                SkinKey::Back => {
-                    // Make the chosen skin now, so the next song has it.
-                    if self.skin_page.changed {
-                        crate::note_skins::prepare_or_warn(assets, settings);
-                        self.dirty = true;
-                    }
-                    self.back(audio);
-                    self.page = Page::Main;
-                }
-            }
+        }
+        // Q / E move along the bar too.
+        if matches!(raw, KeyCode::KeyQ | KeyCode::KeyE) && !repeat && !self.editing && !self.busy() && self.prompt.is_none() && self.page != Page::Offsets {
+            self.switch_tab(if raw == KeyCode::KeyE { 1 } else { -1 }, settings, audio, assets);
             return MenuAction::None;
         }
         let Some(code) = menu else { return MenuAction::None };
@@ -903,162 +1473,15 @@ impl Options {
             }
             return MenuAction::None;
         }
-        let nav = |sel: usize, n: usize, by: i32| (sel as i32 + by).rem_euclid(n as i32) as usize;
-        match self.page {
-            Page::Main => match code {
-                KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    self.main_sel = nav(self.main_sel, self.main_items().len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
-                }
-                KeyCode::Enter if !repeat => self.accept(audio, self.main_sel, Pending::Main(self.main_sel)),
-                KeyCode::Escape if !repeat => {
-                    self.back(audio);
-                    self.exiting = true;
-                    return MenuAction::CloseOptions;
-                }
-                _ => {}
-            },
-            Page::Prefs | Page::ModPrefs => match code {
-                KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    let rows = self.rows(settings);
-                    let n = rows.len();
-                    if n > 0 {
-                        let dir = if code == KeyCode::ArrowUp { -1 } else { 1 };
-                        self.pref_sel = nav(self.pref_sel, n, dir);
-                        // Greyed-out options are passed over.
-                        for _ in 0..n {
-                            if !rows[self.pref_sel].blocked {
-                                break;
-                            }
-                            self.pref_sel = nav(self.pref_sel, n, dir);
-                        }
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                }
-                KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat => {
-                    let right = code == KeyCode::ArrowRight;
-                    self.hold.press(right);
-                    self.step_pref(settings, audio, if right { 1 } else { -1 }, true);
-                }
-                KeyCode::Enter if !repeat => {
-                    let rows = self.rows(settings);
-                    if rows.get(self.pref_sel).is_some_and(|r| matches!(r.val, RowVal::Check(_)) && !r.blocked) {
-                        self.accept(audio, self.pref_sel, Pending::Pref(self.pref_sel));
-                    }
-                }
-                KeyCode::Escape if !repeat => {
-                    self.back(audio);
-                    self.pref_scroll = 0.0;
-                    self.page = if self.page == Page::ModPrefs { Page::ModList } else { Page::Main };
-                }
-                _ => {}
-            },
-            Page::ModList => {
-                let n = self.mod_titles().len().max(1);
-                match code {
-                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                        self.mod_sel = nav(self.mod_sel, n, if code == KeyCode::ArrowUp { -1 } else { 1 });
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                    KeyCode::Enter if !repeat => self.accept(audio, self.mod_sel, Pending::ModList(self.mod_sel)),
-                    KeyCode::Escape if !repeat => {
-                        self.back(audio);
-                        self.page = Page::Main;
-                    }
-                    _ => {}
-                }
+        if self.page == Page::Offsets {
+            // The calibration / test page, after a run: back to the list.
+            if code == KeyCode::Escape && !repeat && self.off.should == 0 && !self.first_time {
+                self.back(audio);
+                self.leave_offsets(audio, music, assets);
             }
-            Page::Controls if self.ctl_device_pick.is_some() => {}
-            Page::Controls if self.ctl_on_devices => match code {
-                // `deviceList`: horizontal, no wrap.
-                KeyCode::ArrowLeft if self.ctl_device == 1 => {
-                    self.ctl_device = 0;
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
-                }
-                KeyCode::ArrowRight if self.ctl_device == 0 => {
-                    self.ctl_device = 1;
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
-                }
-                KeyCode::Enter if !repeat => {
-                    self.sfx(audio, &self.confirm_sfx, 1.0);
-                    self.ctl_device_pick = Some(self.time);
-                }
-                KeyCode::Escape if !repeat => {
-                    self.back(audio);
-                    self.page = Page::Main;
-                }
-                _ => {}
-            },
-            Page::Controls => {
-                let n = (CONTROL_ROWS.len() + self.mod_ctl_rows().len()) * 2;
-                match code {
-                    KeyCode::ArrowUp => {
-                        self.ctl_sel = nav(self.ctl_sel, n, -2);
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                    KeyCode::ArrowDown => {
-                        self.ctl_sel = nav(self.ctl_sel, n, 2);
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                    KeyCode::ArrowLeft if self.ctl_sel % 2 == 1 => {
-                        self.ctl_sel -= 1;
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                    KeyCode::ArrowRight if self.ctl_sel.is_multiple_of(2) => {
-                        self.ctl_sel += 1;
-                        self.sfx(audio, &self.scroll_sfx, 0.4);
-                    }
-                    // A mod's key: its item's callback opens the mod's own prompt.
-                    KeyCode::Enter if !repeat && self.ctl_sel >= CONTROL_ROWS.len() * 2 => self.press_mod_cell(audio),
-                    KeyCode::Enter if !repeat => self.rebinding = Some(Some(raw)),
-                    // goToDeviceList
-                    KeyCode::Escape if !repeat && self.ctl_devices => {
-                        self.ctl_on_devices = true;
-                        self.mod_device_list();
-                    }
-                    KeyCode::Escape if !repeat => {
-                        self.back(audio);
-                        self.page = Page::Main;
-                    }
-                    _ => {}
-                }
-            }
-            Page::StrumPos => {
-                use super::strum_pos::StrumKey;
-                if matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight) && !repeat && self.strum.on_number_row() {
-                    self.hold.press(code == KeyCode::ArrowRight);
-                }
-                match self.strum.key(code, repeat, settings) {
-                    StrumKey::None => {}
-                    StrumKey::Scroll => self.sfx(audio, &self.scroll_sfx, 0.4),
-                    StrumKey::Changed => self.dirty = true,
-                    StrumKey::Back => {
-                        self.back(audio);
-                        self.page = Page::Main;
-                    }
-                }
-            }
-            // Handled above, before the UI-key check.
-            Page::NoteSkin => {}
-            Page::Offsets => match code {
-                KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    self.off.sel = nav(self.off.sel, OFFSET_ITEMS.len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
-                    self.sfx(audio, &self.scroll_sfx, 0.4);
-                }
-                KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat && self.off.sel == 0 => {
-                    let right = code == KeyCode::ArrowRight;
-                    self.hold.press(right);
-                    self.step_offset(settings, if right { 1 } else { -1 });
-                }
-                KeyCode::Enter if !repeat && self.off.sel > 0 => self.accept(audio, self.off.sel, Pending::Offset(self.off.sel)),
-                KeyCode::Escape if !repeat && self.off.should == 0 && !self.first_time => {
-                    self.back(audio);
-                    self.leave_offsets(audio, music, assets);
-                }
-                _ => {}
-            },
+            return MenuAction::None;
         }
-        MenuAction::None
+        self.list_key(code, raw, repeat, settings, audio, music, assets)
     }
 
     /// Listening for a key to bind (global hotkeys stay quiet).
@@ -1158,76 +1581,8 @@ impl Options {
         }
     }
 
-    fn run_pending(&mut self, p: Pending, settings: &mut Settings, audio: &Audio, music: &mut Music) -> MenuAction {
+    fn run_pending(&mut self, p: Pending, settings: &mut Settings, _audio: &Audio, _music: &mut Music) -> MenuAction {
         match p {
-            Pending::Main(i) => match self.main_items()[i] {
-                name if CATS.iter().any(|c| c.0 == name) => {
-                    let cat = CATS.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or(Cat::Gameplay);
-                    self.cat = cat;
-                    self.pref_list = prefs().into_iter().filter(|p| category(p.name) == cat).collect();
-                    self.checked_at = vec![-100.0; self.pref_list.len()];
-                    self.pref_sel = 0;
-                    self.pref_scroll = 0.0;
-                    self.page = Page::Prefs;
-                }
-                "MODS" => {
-                    self.mod_sel = 0;
-                    self.page = Page::ModList;
-                }
-                "STRUMLINE POSITION" => {
-                    self.strum = super::strum_pos::StrumPos::new(settings);
-                    self.page = Page::StrumPos;
-                }
-                "NOTE SKIN" => {
-                    self.skin_page = super::note_skin::NoteSkinPage::new(settings);
-                    self.page = Page::NoteSkin;
-                }
-                "CONTROLS" => {
-                    self.page = Page::Controls;
-                    self.ctl_devices = self.gamepad_present;
-                    self.ctl_on_devices = self.ctl_devices;
-                    self.ctl_device = 0;
-                    self.ctl_pad = false;
-                    self.ctl_device_pick = None;
-                    self.ctl_scroll = 0.0;
-                }
-                "LAG ADJUSTMENT" => {
-                    let v = music.volume();
-                    music.fade(v, 0.0, 0.5);
-                    self.to_offsets_at = Some(self.time + 0.5);
-                }
-                "CLEAR SAVE DATA" => self.prompt = Some(0),
-                _ => {
-                    self.exiting = true;
-                    return MenuAction::CloseOptions;
-                }
-            },
-            Pending::Pref(i) if self.page == Page::ModPrefs => self.toggle_mod(audio, i),
-            Pending::ModList(i) => {
-                self.mod_cat = i;
-                let n = self.mods.as_ref().and_then(|(_, r)| r.borrow().categories.get(i).map(|c| c.items.len())).unwrap_or(0);
-                self.checked_at = vec![-100.0; n];
-                self.pref_sel = 0;
-                self.pref_scroll = 0.0;
-                self.page = Page::ModPrefs;
-            }
-            Pending::Pref(i) => {
-                if let (PrefKind::Check(get, set), false) = (&self.pref_list[i].kind, pref_blocked(self.pref_list[i].name, settings)) {
-                    let (get, set) = (*get, *set);
-                    let v = !get(settings);
-                    set(settings, v);
-                    if v {
-                        self.checked_at[i] = self.time;
-                    }
-                    self.dirty = true;
-                }
-            }
-            Pending::Offset(1) => {
-                settings.global_offset = 0;
-                self.dirty = true;
-            }
-            Pending::Offset(2) => self.start_calibration(settings, audio, music),
-            Pending::Offset(_) => self.start_test(settings, audio, music),
             Pending::Prompt(yes) => {
                 self.prompt = None;
                 if yes {
@@ -1389,7 +1744,7 @@ impl Options {
     fn leave_offsets(&mut self, audio: &Audio, music: &mut Music, assets: &Assets) {
         // exitOffsets: drums and music fade out, then freakyMenu restarts.
         self.fade_drums(0.0, 0.5);
-        self.page = Page::Main;
+        self.page = Page::OffTab;
         if music.play_menu(audio, assets, "freakyMenu", true) {
             music.fade(0.0, 1.0, 0.5);
         }
@@ -1430,9 +1785,23 @@ impl Options {
                 if self.first_time {
                     self.off.sel = 2;
                     self.start_calibration(settings, audio, music);
+                } else if let Some(k) = self.off_start.take() {
+                    self.off.sel = k;
+                    self.off_ran = true;
+                    if k == 2 {
+                        self.start_calibration(settings, audio, music);
+                    } else {
+                        self.start_test(settings, audio, music);
+                    }
                 }
             }
         }
+        // OFFSETS: the calibration or test is over (and its closing animation): back to the list.
+        if self.off_ran && self.page == Page::Offsets && self.off.should == 0 && !self.first_time {
+            self.off_ran = false;
+            self.leave_offsets(audio, music, assets);
+        }
+        self.preview.update(dt, settings);
         // First boot: calibrated, and its closing animation done: on to the main menu.
         if self.first_time && settings.offset_calibrated && self.page == Page::Offsets && self.off.should == 0 && !self.exiting {
             self.first_time = false;
@@ -1450,10 +1819,10 @@ impl Options {
         }
         // Held left/right repeats on number items.
         let steps = self.hold.tick(dt);
-        if steps != 0 && !self.busy() && self.prompt.is_none() {
+        if steps != 0 && self.editing && !self.busy() && self.prompt.is_none() {
             match self.page {
                 Page::Prefs | Page::ModPrefs => self.step_pref(settings, audio, steps, false),
-                Page::Offsets if self.off.sel == 0 && self.off.should == 0 => self.step_offset(settings, steps),
+                Page::OffTab if self.off.sel == 0 => self.step_offset(settings, steps),
                 Page::StrumPos => {
                     if self.strum.step(settings, steps) {
                         self.dirty = true;
@@ -1470,12 +1839,12 @@ impl Options {
         if let Some(d) = &self.drums {
             d.set_volume(self.drums_volume());
         }
+        // The bar and the list glide to the selection.
+        let target = self.bar_target.get();
+        self.bar_x = if self.bar_x.is_nan() { target } else { follow_lerp(self.bar_x, target, dt, 0.18) };
+        let target = self.scroll_target(settings);
+        self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.2);
         match self.page {
-            Page::Prefs | Page::ModPrefs => {
-                let y = 120.0 * self.pref_sel as f32 + 30.0;
-                let target = deadzone_target(self.pref_scroll, y, 70.0, 160.0, VIEW_H - 320.0, 0.0);
-                self.pref_scroll = follow_lerp(self.pref_scroll, target, dt, 0.085);
-            }
             Page::Controls => {
                 if let Some(at) = self.ctl_device_pick {
                     // selectDevice, after the 1 s flicker.
@@ -1487,10 +1856,6 @@ impl Options {
                     }
                 }
                 self.sync_mod_grid();
-                // camFollow: the device bar, or the selected row.
-                let y = if self.ctl_on_devices { 0.0 } else { self.control_y(self.ctl_sel / 2) };
-                let target = deadzone_target(self.ctl_scroll, y, 70.0, 100.0, VIEW_H - 200.0, 0.0);
-                self.ctl_scroll = follow_lerp(self.ctl_scroll, target, dt, 0.06);
             }
             Page::Offsets => {
                 let pos = self.offsets_pos(settings, music, audio);
@@ -1498,14 +1863,11 @@ impl Options {
             }
             Page::StrumPos => self.strum.update(dt),
             Page::NoteSkin => self.skin_page.update(dt, assets),
-            Page::Main => {
-                let target = list_scroll_target(self.main_sel, self.main_items().len());
-                self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
-            }
-            Page::ModList => {
-                let target = list_scroll_target(self.mod_sel, self.mod_titles().len());
-                self.list_scroll = follow_lerp(self.list_scroll, target, dt, 0.085);
-            }
+            _ => {}
+        }
+        // NOTE SKIN fills its list from the assets; keep it ready for the tab.
+        if self.page != Page::NoteSkin {
+            self.skin_page.update(0.0, assets);
         }
         action
     }
@@ -1577,26 +1939,6 @@ impl Options {
         let _ = (settings, audio);
     }
 
-    fn control_y(&self, row: usize) -> f32 {
-        let mut y = if self.ctl_devices { 120.0 } else { 30.0 };
-        for (i, (header, _)) in CONTROL_ROWS.iter().enumerate() {
-            if header.is_some() {
-                y += 70.0;
-            }
-            if i == row {
-                return y;
-            }
-            y += 70.0;
-        }
-        for (i, r) in self.mod_ctl_rows().iter().enumerate() {
-            y += 70.0 * r.headers.len() as f32;
-            if CONTROL_ROWS.len() + i == row {
-                return y;
-            }
-            y += 70.0;
-        }
-        y
-    }
 
     /// The controls mods added (their cells show what the mods' scripts wrote).
     fn mod_ctl_rows(&self) -> Vec<ModCtlRow> {
@@ -1693,19 +2035,8 @@ impl Options {
 
     /// Is item `idx` hidden by the accept flicker right now?
     fn flickered(&self, idx: usize, page: Page) -> bool {
-        match self.flicker {
-            Some((start, i, p)) if i == idx => {
-                let same = matches!(
-                    (p, page),
-                    (Pending::Main(_), Page::Main)
-                        | (Pending::Pref(_), Page::Prefs | Page::ModPrefs)
-                        | (Pending::Offset(_), Page::Offsets)
-                        | (Pending::ModList(_), Page::ModList)
-                );
-                same && self.prompt.is_none() && !flicker_visible(self.time - start, 0.06)
-            }
-            _ => false,
-        }
+        let _ = (idx, page);
+        false
     }
 
     pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings) {
@@ -1715,36 +2046,27 @@ impl Options {
         let (w, h) = (self.bg_size.0 * s, self.bg_size.1 * s);
         gfx.sprite(self.bg, (VIEW_W - w) / 2.0, (VIEW_H - h) / 2.0, s, WHITE);
         let bold = &fonts.bold;
-        match self.page {
-            Page::Main => {
-                let items = self.main_items();
-                let (top, gap) = (100.0 - self.list_scroll, 100.0);
-                for (i, name) in items.iter().enumerate() {
-                    if self.flickered(i, Page::Main) {
-                        continue;
-                    }
-                    let a = if i == self.main_sel { 1.0 } else { IDLE_ALPHA };
-                    bold.draw_centered(gfx, name, VIEW_W / 2.0, top + i as f32 * gap, 1.0, [1.0, 1.0, 1.0, a]);
-                }
+        if self.page == Page::Offsets {
+            // The calibration and test take the whole screen.
+            self.draw_offsets(gfx, fonts, skin, settings);
+        } else {
+            // Darker behind the list: solid, then a smooth fade out (2 px steps).
+            let (solid, fade) = (560.0, 200.0);
+            gfx.rect(0.0, 0.0, solid, VIEW_H, [0.0, 0.0, 0.0, 0.5]);
+            let steps = (fade / 2.0) as usize;
+            for k in 0..steps {
+                let t = (k as f32 + 0.5) / steps as f32;
+                let a = 0.5 * (1.0 - t * t * (3.0 - 2.0 * t));
+                gfx.rect(solid + k as f32 * 2.0, 0.0, 2.0, VIEW_H, [0.0, 0.0, 0.0, a]);
             }
-            Page::ModList => {
-                let titles = self.mod_titles();
-                let (top, gap) = (100.0 - self.list_scroll, 100.0);
-                for (i, name) in titles.iter().enumerate() {
-                    if self.flickered(i, Page::ModList) {
-                        continue;
-                    }
-                    let a = if i == self.mod_sel { 1.0 } else { IDLE_ALPHA };
-                    // Long titles shrink to fit.
-                    let sc = (1180.0 / bold.width(name, 1.0).max(1.0)).min(1.0);
-                    bold.draw_centered(gfx, name, VIEW_W / 2.0, top + i as f32 * gap, sc, [1.0, 1.0, 1.0, a]);
-                }
+            self.draw_bar(gfx, fonts);
+            let rows = self.ui_rows(settings);
+            self.draw_list(gfx, fonts, &rows);
+            self.draw_preview(gfx, fonts, skin, settings, &rows);
+            self.draw_desc(gfx, fonts, &rows);
+            if self.page == Page::Controls {
+                self.draw_controls_overlay(gfx, fonts);
             }
-            Page::Prefs | Page::ModPrefs => self.draw_prefs(gfx, fonts, settings),
-            Page::Controls => self.draw_controls(gfx, fonts, settings),
-            Page::Offsets => self.draw_offsets(gfx, fonts, skin, settings),
-            Page::StrumPos => self.strum.draw(gfx, fonts, skin, settings),
-            Page::NoteSkin => self.skin_page.draw(gfx, fonts, settings),
         }
         if let Some(sel) = self.prompt {
             // Prompt: a dimmed screen, the yellow box, the text and two buttons.
@@ -1765,135 +2087,343 @@ impl Options {
         }
     }
 
-    fn draw_prefs(&self, gfx: &mut Gfx, fonts: &Fonts, settings: &Settings) {
-        let scroll = self.pref_scroll;
-        let rows = self.rows(settings);
-        if rows.is_empty() {
-            return;
+    /// The categories along the top. They run off both sides of the screen,
+    /// under the arrows; the bar keeps the selected one in the middle
+    /// (the first ones start at the left).
+    fn draw_bar(&self, gfx: &mut Gfx, fonts: &Fonts) {
+        let bold = &fonts.bold;
+        let tabs = self.tabs();
+        let (band_y, band_h) = (14.0, 64.0);
+        gfx.rect(0.0, band_y, VIEW_W, band_h, [0.0, 0.0, 0.0, 0.55]);
+        gfx.rect(0.0, band_y + band_h, VIEW_W, 2.0, [1.0, 1.0, 1.0, 0.12]);
+        let (gap, small, big) = (46.0, 0.42, 0.52);
+        let mut xs = Vec::with_capacity(tabs.len());
+        let mut x = 0.0;
+        for (i, (name, _)) in tabs.iter().enumerate() {
+            xs.push(x);
+            x += bold.width(name, if i == self.tab { big } else { small }) + gap;
         }
-        for (i, p) in rows.iter().enumerate() {
-            let y = 120.0 * i as f32 + 30.0 - scroll;
-            if !(-150.0..VIEW_H + 50.0).contains(&y) {
+        let sel_w = bold.width(tabs[self.tab].0, big);
+        self.bar_target.set((VIEW_W / 2.0 - 90.0 - (xs[self.tab] + sel_w / 2.0)).min(0.0));
+        let off = if self.bar_x.is_nan() { self.bar_target.get() } else { self.bar_x };
+        for (i, (name, _)) in tabs.iter().enumerate() {
+            let on = i == self.tab;
+            let sc = if on { big } else { small };
+            let bx = 90.0 + off + xs[i];
+            let w = bold.width(name, sc);
+            if bx + w < -20.0 || bx > VIEW_W + 20.0 {
                 continue;
             }
-            let selected = i == self.pref_sel;
-            let dim = if p.blocked { 0.25 } else { 1.0 };
-            let mut x = if selected { 150.0 } else { 120.0 };
-            match &p.val {
-                RowVal::Check(on) => {
-                    if let Some((atlas, st, ch)) = &self.checkbox {
-                        let on = *on;
-                        let (anim, t, off) = if on {
-                            (ch, self.time - self.checked_at.get(i).copied().unwrap_or(-100.0), [17.0, 70.0])
-                        } else {
-                            (st, 0.0, [0.0, 0.0])
-                        };
-                        if let Some(f) = anim.frame_at(t, 24.0, false) {
-                            // setGraphicSize(width * 0.7): scaled about the frame's centre.
-                            let f0 = &atlas.frames[st.frames.first().copied().unwrap_or(0)];
-                            let (ox, oy) = (f0.frame_w * 0.15, f0.frame_h * 0.15);
-                            atlas.draw(gfx, f, ox - off[0], 120.0 * i as f32 - scroll + oy - off[1], 0.7, [1.0, 1.0, 1.0, dim]);
-                        }
-                    }
-                }
-                RowVal::Text(text) => {
-                    let tw = fonts.default.draw(gfx, text, 15.0, y, 1.0, WHITE);
-                    x += tw - 75.0;
-                }
+            if on {
+                gfx.rect(bx - 12.0, band_y + 4.0, w + 24.0, band_h - 8.0, [1.0, 1.0, 1.0, 0.14]);
+                gfx.rect(bx - 12.0, band_y + band_h - 6.0, w + 24.0, 4.0, WHITE);
             }
-            if self.flickered(i, self.page) {
-                continue;
-            }
-            let a = if selected { 1.0 } else { IDLE_ALPHA } * dim;
-            fonts.bold.draw(gfx, &p.name, x, y, 1.0, [1.0, 1.0, 1.0, a]);
+            let y = band_y + (band_h - bold.max_height * sc) / 2.0 - 2.0;
+            bold.draw(gfx, name, bx, y, sc, [1.0, 1.0, 1.0, if on { 1.0 } else { 0.55 }]);
         }
-        // Description: VCR 32 in a 1180-wide centred FlxText. `createPrefDescription`
-        // centres it (and sizes the box) for the first description only; later
-        // descriptions keep that top edge and grow downwards past the box.
-        if let Some(vcr) = &fonts.vcr {
-            let wrap = |gfx: &mut Gfx, desc: &str| -> Vec<String> {
-                let mut lines: Vec<String> = Vec::new();
-                for para in desc.split('\n') {
-                    let mut cur = String::new();
-                    for w in para.split(' ') {
-                        let cand = if cur.is_empty() { w.to_owned() } else { format!("{cur} {w}") };
-                        if !cur.is_empty() && vcr.width(gfx, &cand, 32.0) > 1180.0 {
-                            lines.push(std::mem::replace(&mut cur, w.to_owned()));
-                        } else {
-                            cur = cand;
-                        }
-                    }
-                    lines.push(cur);
-                }
-                lines
-            };
-            let line_h = vcr.line_height(32.0);
-            let first = wrap(gfx, &rows[0].desc);
-            let first_h = vcr.text_height(32.0, first.len());
-            let ty = ((VIEW_H - first_h) / 2.0).floor() + 270.0;
-            gfx.rect(40.0, ty - 10.0, 1200.0, first_h + 25.0, [0.0, 0.0, 0.0, 0.6]);
-            let sel_desc = rows.get(self.pref_sel).map_or("", |r| r.desc.as_str());
-            for (i, l) in wrap(gfx, sel_desc).iter().enumerate() {
-                let lw = vcr.width(gfx, l, 32.0);
-                draw_outlined(gfx, vcr, l, 50.0 + (1176.0 - lw) / 2.0, ty + i as f32 * line_h, 32.0, 3.0);
-            }
+        // Fades under the arrows, then the arrows (white; dim at the ends).
+        for k in 0..9 {
+            let a = 0.75 * (1.0 - k as f32 / 9.0);
+            gfx.rect(k as f32 * 10.0, band_y, 10.0, band_h, [0.0, 0.0, 0.0, a]);
+            gfx.rect(VIEW_W - (k + 1) as f32 * 10.0, band_y, 10.0, band_h, [0.0, 0.0, 0.0, a]);
+        }
+        let cy = band_y + band_h / 2.0;
+        arrow(gfx, 28.0, cy, -1.0, 14.0, if self.tab > 0 { 1.0 } else { 0.35 });
+        arrow(gfx, VIEW_W - 28.0, cy, 1.0, 14.0, if self.tab + 1 < tabs.len() { 1.0 } else { 0.35 });
+        if let Some(f) = &fonts.vcr {
+            let t = format!("{} / {}", self.tab + 1, tabs.len());
+            let w = f.width(gfx, &t, 14.0);
+            f.draw(gfx, &t, VIEW_W - 18.0 - w, band_y + band_h + 6.0, 14.0, [1.0, 1.0, 1.0, 0.65]);
         }
     }
 
-    fn draw_controls(&self, gfx: &mut Gfx, fonts: &Fonts, settings: &Settings) {
-        let scroll = self.ctl_scroll;
-        if self.ctl_devices {
-            // devicesBg: FlxG.width × 100, 0xFFFAFD6D, with the two device items.
-            gfx.rect(0.0, -scroll, VIEW_W, 100.0, [0xFA as f32 / 255.0, 0xFD as f32 / 255.0, 0x6D as f32 / 255.0, 1.0]);
-            let h = fonts.bold.max_height;
+    /// The options down the left side: the selected row bright and bigger.
+    fn draw_list(&self, gfx: &mut Gfx, fonts: &Fonts, rows: &[Row]) {
+        let bold = &fonts.bold;
+        let sel = self.sel_row();
+        let grid = !(self.page == Page::Controls && (self.ctl_on_devices || self.ctl_device_pick.is_some()));
+        let clip = [0.0, LIST_TOP, LIST_X + LIST_W + 24.0, LIST_H];
+        super::options_preview::clip_begin(gfx, clip);
+        // CONTROLS with a gamepad: Keyboard / Gamepad above the list.
+        let mut top = LIST_TOP + 10.0;
+        if self.page == Page::Controls && self.ctl_devices {
             for (i, name) in ["Keyboard", "Gamepad"].iter().enumerate() {
-                let w = fonts.bold.width(name, 1.0);
-                let x = if i == 0 { VIEW_W / 2.0 - w - 30.0 } else { VIEW_W / 2.0 + 30.0 };
                 let picked = self.ctl_device_pick.is_some_and(|at| i == self.ctl_device && !super::flicker_visible(self.time - at, 0.06));
                 if picked {
                     continue;
                 }
-                let a = if i == self.ctl_device { 1.0 } else { IDLE_ALPHA };
-                fonts.bold.draw(gfx, name, x, (100.0 - h) / 2.0 - scroll, 1.0, [1.0, 1.0, 1.0, a]);
+                let on = i == self.ctl_device;
+                let a = if self.ctl_on_devices {
+                    if on {
+                        1.0
+                    } else {
+                        0.45
+                    }
+                } else if on {
+                    0.8
+                } else {
+                    0.3
+                };
+                bold.draw(gfx, name, LIST_X + i as f32 * 280.0, top - self.list_scroll, 0.5, [1.0, 1.0, 1.0, a]);
+            }
+            top += 70.0;
+        }
+        let mut y = top - self.list_scroll;
+        for (i, r) in rows.iter().enumerate() {
+            if let Some(h) = &r.header {
+                if let Some(f) = &fonts.vcr {
+                    f.draw(gfx, &format!("- {h} -"), LIST_X, y + 8.0, 22.0, [1.0, 0.9, 0.5, 1.0]);
+                }
+                y += HEADER_H;
+            }
+            let row_y = y;
+            y += ROW_H;
+            if row_y < LIST_TOP - ROW_H || row_y > LIST_TOP + LIST_H {
+                continue;
+            }
+            if self.flickered(i, self.page) {
+                continue;
+            }
+            let on = i == sel && grid;
+            let dim = if r.blocked { 0.3 } else { 1.0 };
+            let a = if on { 1.0 } else { 0.5 } * dim;
+            let mut tx = LIST_X;
+            if let RowVal::Check(checked) = r.val {
+                self.draw_checkbox(gfx, LIST_X, row_y + 4.0, checked, i, dim);
+                tx += 62.0;
+            }
+            // The value's room on the right, then the name shrunk to fit beside it.
+            let value_room = match &r.val {
+                RowVal::Text(v) => value_width(gfx, fonts, v) + if on && self.editing { 92.0 } else { 0.0 } + 28.0,
+                RowVal::Keys(_) => 280.0,
+                _ => 0.0,
+            };
+            let mut sc = if on { 0.56 } else { 0.5 };
+            let room = LIST_X + LIST_W - value_room - tx;
+            let nw = bold.width(&r.name, sc);
+            if nw > room {
+                sc *= room / nw;
+            }
+            let ny = row_y + (ROW_H - bold.max_height * sc) / 2.0;
+            bold.draw(gfx, &r.name, tx, ny, sc, [1.0, 1.0, 1.0, a]);
+            match &r.val {
+                RowVal::Text(v) => {
+                    // Values in VCR (white; the bold font has no digits).
+                    let vw = value_width(gfx, fonts, v);
+                    let right = LIST_X + LIST_W;
+                    let vx = if on && self.editing { right - vw - 34.0 } else { right - vw };
+                    draw_value(gfx, fonts, v, vx, row_y + ROW_H / 2.0, if on && self.editing { 1.0 } else { a });
+                    if on && self.editing {
+                        arrow(gfx, right - vw - 58.0, row_y + ROW_H / 2.0, -1.0, 11.0, 1.0);
+                        arrow(gfx, right - 12.0, row_y + ROW_H / 2.0, 1.0, 11.0, 1.0);
+                    }
+                }
+                RowVal::Keys(keys) => {
+                    for (col, k) in keys.iter().enumerate() {
+                        let (bw, bh) = (126.0, 42.0);
+                        let bx = LIST_X + LIST_W - bw - (1 - col) as f32 * (bw + 10.0);
+                        let picked = on && self.ctl_sel % 2 == col;
+                        let fill = if picked {
+                            [1.0, 1.0, 1.0, 0.28]
+                        } else if on {
+                            [1.0, 1.0, 1.0, 0.1]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.35]
+                        };
+                        gfx.rect(bx, row_y + 10.0, bw, bh, fill);
+                        if picked {
+                            gfx.rect(bx, row_y + 10.0 + bh - 3.0, bw, 3.0, WHITE);
+                        }
+                        if let Some(f) = &fonts.vcr {
+                            let kw = f.width(gfx, k, 20.0);
+                            let col_a = if k == "---" { 0.45 } else { 1.0 };
+                            f.draw(gfx, k, bx + (bw - kw) / 2.0, row_y + 20.0, 20.0, [1.0, 1.0, 1.0, col_a * if on { 1.0 } else { 0.7 }]);
+                        }
+                    }
+                }
+                RowVal::Action if on => {
+                    let w = bold.width(&r.name, sc);
+                    let col = if r.name == CLEAR_SAVE { [1.0, 0.35, 0.35, 1.0] } else { WHITE };
+                    gfx.rect(tx, ny + bold.max_height * sc + 2.0, w, 4.0, col);
+                }
+                _ => {}
             }
         }
-        let mut y = if self.ctl_devices { 120.0 } else { 30.0 } - scroll;
-        for (row, (header, control)) in CONTROL_ROWS.iter().enumerate() {
-            if let Some(h) = header {
-                fonts.bold.draw_centered(gfx, h, VIEW_W / 2.0, y, 1.0, WHITE);
-                y += 70.0;
+        if rows.is_empty() {
+            if let Some(f) = &fonts.vcr {
+                f.draw(gfx, "Nothing here yet.", LIST_X, LIST_TOP + 20.0, 22.0, [1.0, 1.0, 1.0, 0.7]);
             }
-            if (-100.0..VIEW_H + 50.0).contains(&y) {
-                let grid = !self.ctl_on_devices && self.ctl_device_pick.is_none();
-                let row_sel = grid && self.ctl_sel / 2 == row;
-                let a = if row_sel { 1.0 } else { IDLE_ALPHA };
-                fonts.bold.draw(gfx, control.label(), 50.0, y, 1.0, [1.0, 1.0, 1.0, a]);
-                let keys = if self.ctl_pad { settings.controls.pad_keys(*control) } else { settings.controls.keys(*control) };
-                for col in 0..2 {
-                    let label = keys.get(col).map(|&k| crate::settings::key_label(k)).unwrap_or("---");
-                    let a = if grid && self.ctl_sel == row * 2 + col { 1.0 } else { IDLE_ALPHA };
-                    fonts.default.draw(gfx, label, 750.0 + col as f32 * 300.0, y, 1.0, [1.0, 1.0, 1.0, a]);
+        }
+        super::options_preview::clip_end(gfx, clip);
+    }
+
+    /// A checkbox (`checkboxThingie`) with its top-left at (x, y).
+    fn draw_checkbox(&self, gfx: &mut Gfx, x: f32, y: f32, on: bool, i: usize, dim: f32) {
+        let Some((atlas, st, ch)) = &self.checkbox else { return };
+        let k = 0.42;
+        let (anim, t, off) = if on { (ch, self.time - self.checked_at.get(i).copied().unwrap_or(-100.0), [17.0 * k, 70.0 * k]) } else { (st, 0.0, [0.0, 0.0]) };
+        if let Some(f) = anim.frame_at(t, 24.0, false) {
+            atlas.draw(gfx, f, x - off[0], y - off[1], k, [1.0, 1.0, 1.0, dim]);
+        }
+    }
+
+    /// The selected option's description, and the keys for it.
+    fn draw_desc(&self, gfx: &mut Gfx, fonts: &Fonts, rows: &[Row]) {
+        let Some(f) = &fonts.vcr else { return };
+        let r = rows.get(self.sel_row());
+        let (x, y, w, h) = (LIST_X - 12.0, 626.0, LIST_W + 24.0, 84.0);
+        gfx.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.6]);
+        let desc = r.map_or("", |r| r.desc.as_str());
+        let mut lines: Vec<String> = Vec::new();
+        for para in desc.split('\n') {
+            let mut cur = String::new();
+            for word in para.split(' ') {
+                let cand = if cur.is_empty() { word.to_owned() } else { format!("{cur} {word}") };
+                if !cur.is_empty() && f.width(gfx, &cand, 18.0) > LIST_W {
+                    lines.push(std::mem::replace(&mut cur, word.to_owned()));
+                } else {
+                    cur = cand;
                 }
             }
-            y += 70.0;
+            lines.push(cur);
         }
-        let grid = !self.ctl_on_devices && self.ctl_device_pick.is_none();
-        for (i, r) in self.mod_ctl_rows().iter().enumerate() {
-            for h in &r.headers {
-                fonts.bold.draw_centered(gfx, h, VIEW_W / 2.0, y, 1.0, WHITE);
-                y += 70.0;
+        for (k, l) in lines.iter().take(3).enumerate() {
+            f.draw(gfx, l, LIST_X, y + 8.0 + k as f32 * 21.0, 18.0, WHITE);
+        }
+        let hint = match r.map(|r| &r.val) {
+            _ if self.page == Page::Controls && self.ctl_on_devices => "ENTER: pick",
+            Some(RowVal::Check(_)) => "ENTER: switch",
+            Some(RowVal::Text(_)) if self.editing => "LEFT / RIGHT: change  -  ENTER: done",
+            Some(RowVal::Text(_)) => "ENTER: change",
+            Some(RowVal::Keys(_)) => "ENTER: rebind",
+            Some(RowVal::Action) => "ENTER: go",
+            None => "",
+        };
+        let back = if self.page == Page::ModPrefs { "ESC: back" } else { "ESC: leave" };
+        let hint = if self.editing { hint.to_owned() } else { format!("{hint}  -  LEFT / RIGHT: categories  -  {back}") };
+        let hw = f.width(gfx, &hint, 13.0);
+        f.draw(gfx, &hint, LIST_X + LIST_W - hw, y + h - 20.0, 13.0, [1.0, 1.0, 1.0, 0.65]);
+    }
+
+    /// The preview on the right: the live song with the settings as they are,
+    /// or a card for options it can't show.
+    fn draw_preview(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, rows: &[Row]) {
+        use super::options_preview::{fit, Highlight};
+        use crate::gfx::Affine;
+        // What the preview shows: the song (with a highlight), a card, or the note skin's own picture.
+        enum Show {
+            Song,
+            Card(String),
+            Skin,
+        }
+        let [x, y, w, h] = PREVIEW;
+        let row = rows.get(self.sel_row());
+        let name = row.map_or("", |r| r.name.as_str());
+        let mut hl = Highlight::default();
+        let show = match self.page {
+            Page::Prefs => match name {
+                "Downscroll" | "Middlescroll" | "Hide Opponent Notes" | "Note Highway" | "Note Splashes" | "Note Splash Opacity" | "Strumline Background" | "Camera Zooms" | "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA" | "Performance Mode" => Show::Song,
+                "Subtitles" => {
+                    hl.subtitle = true;
+                    Show::Song
+                }
+                "Flashing Lights" => {
+                    hl.flash = true;
+                    Show::Song
+                }
+                n if category(n) == Cat::Hud => Show::Song,
+                "Quant Notes" | "Angled Highway Notes" | "Drum Mode" | "Ghost Tapping" => Show::Card("You'll see this in songs.".into()),
+                _ => Show::Card(String::new()),
+            },
+            Page::Controls => match self.ctl_sel / 2 {
+                l @ 0..=3 => {
+                    hl.sides = [true, false];
+                    hl.lane = Some(l);
+                    Show::Song
+                }
+                _ => Show::Card(String::new()),
+            },
+            Page::StrumPos => {
+                let (sides, lane) = self.strum.highlight();
+                hl.sides = sides;
+                hl.lane = lane;
+                Show::Song
             }
-            if (-100.0..VIEW_H + 50.0).contains(&y) {
-                let row = CONTROL_ROWS.len() + i;
-                let a = if grid && self.ctl_sel / 2 == row { 1.0 } else { IDLE_ALPHA };
-                fonts.bold.draw(gfx, &r.label, 50.0, y, 1.0, [1.0, 1.0, 1.0, a]);
-                for (col, k) in r.keys.iter().enumerate() {
-                    let a = if grid && self.ctl_sel == row * 2 + col { 1.0 } else { IDLE_ALPHA };
-                    fonts.default.draw(gfx, k, 750.0 + col as f32 * 300.0, y, 1.0, [1.0, 1.0, 1.0, a]);
+            Page::NoteSkin => Show::Skin,
+            Page::OffTab => Show::Card(String::new()),
+            _ => Show::Card(String::new()),
+        };
+        if let Show::Skin = show {
+            // NOTE SKIN draws its own preview on the right half of the screen; fit it in.
+            let src = Self::SKIN_SRC;
+            let big = Self::skin_box();
+            let k = big[3] / src[3];
+            gfx.rect(big[0] - 8.0, big[1] - 8.0, big[2] + 16.0, big[3] + 16.0, [0.0, 0.0, 0.0, 0.55]);
+            gfx.set_transform(Affine::translate(big[0], big[1]).then(&Affine::scale(k, k)).then(&Affine::translate(-src[0], -src[1])));
+            self.skin_page.draw_preview(gfx, fonts, settings);
+            gfx.set_transform(Affine::IDENTITY);
+            return;
+        }
+        if let Some(f) = &fonts.vcr {
+            f.draw(gfx, "PREVIEW", x, y - 26.0, 16.0, [1.0, 1.0, 1.0, 0.8]);
+            let t = name.to_uppercase();
+            let tw = f.width(gfx, &t, 16.0);
+            f.draw(gfx, &t, x + w - tw, y - 26.0, 16.0, [1.0, 0.9, 0.5, 1.0]);
+        }
+        gfx.rect(x + 8.0, y + 10.0, w, h, [0.0, 0.0, 0.0, 0.5]);
+        let rect = [x, y, w, h];
+        self.preview.draw(gfx, fonts, skin, settings, rect, fit(rect), hl);
+        match show {
+            Show::Song => {
+                // The smoothing options: a close-up of a receptor's edge.
+                if matches!(name, "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA") {
+                    let z = 150.0;
+                    let lens = [x + w - z - 12.0, y + h - z - 12.0, z, z];
+                    let [rx, ry] = super::strum_pos::StrumPos::base_pos(0, 1, settings);
+                    let k = w / VIEW_W * 4.0;
+                    let view = Affine::translate(lens[0] + z / 2.0, lens[1] + z / 2.0).then(&Affine::scale(k, k)).then(&Affine::translate(-rx, -ry));
+                    gfx.rect(lens[0] - 3.0, lens[1] - 3.0, z + 6.0, z + 6.0, WHITE);
+                    self.preview.draw(gfx, fonts, skin, settings, lens, view, Highlight::default());
+                    if let Some(f) = &fonts.vcr {
+                        f.draw(gfx, "ZOOM x4", lens[0], lens[1] + z + 6.0, 13.0, WHITE);
+                    }
                 }
             }
-            y += 70.0;
+            Show::Card(note) => {
+                gfx.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.62]);
+                let bold = &fonts.bold;
+                let sc = 0.5f32.min((w - 60.0) / bold.width(name, 1.0).max(1.0));
+                bold.draw_centered(gfx, name, x + w / 2.0, y + 60.0, sc, WHITE);
+                if let (Some(f), Some(r)) = (&fonts.vcr, row) {
+                    let value = match &r.val {
+                        RowVal::Check(on) => (if *on { "ON" } else { "OFF" }).to_owned(),
+                        RowVal::Text(v) => v.clone(),
+                        RowVal::Keys(k) => format!("{}   {}", k[0], k[1]),
+                        RowVal::Action => String::new(),
+                    };
+                    let col = match &r.val {
+                        RowVal::Check(true) => [0.5, 1.0, 0.5, 1.0],
+                        RowVal::Check(false) => [1.0, 0.45, 0.45, 1.0],
+                        _ => WHITE,
+                    };
+                    let vw = f.width(gfx, &value, 30.0);
+                    f.draw(gfx, &value, x + (w - vw) / 2.0, y + h / 2.0 + 10.0, 30.0, col);
+                    if !note.is_empty() {
+                        let nw = f.width(gfx, &note, 17.0);
+                        f.draw(gfx, &note, x + (w - nw) / 2.0, y + h - 48.0, 17.0, [1.0, 1.0, 1.0, 0.75]);
+                    }
+                }
+            }
+            Show::Skin => {}
         }
+        // The frame.
+        for r in [[x - 4.0, y - 4.0, w + 8.0, 4.0], [x - 4.0, y + h, w + 8.0, 4.0], [x - 4.0, y, 4.0, h], [x + w, y, 4.0, h]] {
+            gfx.rect(r[0], r[1], r[2], r[3], WHITE);
+        }
+    }
+
+    /// CONTROLS' prompts over the page: a mod's own, "press a key", or "can't unbind".
+    fn draw_controls_overlay(&self, gfx: &mut Gfx, fonts: &Fonts) {
         // A mod's own rebind prompt.
         let mod_prompt = self.mods.as_ref().and_then(|(_, r)| r.borrow().open_prompt()).and_then(|p| p.field("field")).and_then(|f| f.field("text")).map(|t| t.to_string());
         if let Some(text) = mod_prompt {
@@ -1998,6 +2528,38 @@ impl Options {
 }
 
 /// An `AtlasText` block: left-aligned lines, the block centred on screen.
+/// A row's value: VCR in capitals with a shadow, centred on `cy`.
+fn draw_value(gfx: &mut Gfx, fonts: &Fonts, v: &str, x: f32, cy: f32, alpha: f32) {
+    let v = v.to_uppercase();
+    match &fonts.vcr {
+        Some(f) => {
+            let y = cy - f.line_height(VALUE_PX) / 2.0;
+            f.draw(gfx, &v, x + 2.0, y + 2.0, VALUE_PX, [0.0, 0.0, 0.0, 0.6 * alpha]);
+            f.draw(gfx, &v, x, y, VALUE_PX, [1.0, 1.0, 1.0, alpha]);
+        }
+        None => {
+            fonts.bold.draw(gfx, &v, x, cy - fonts.bold.max_height * 0.2, 0.4, [1.0, 1.0, 1.0, alpha]);
+        }
+    }
+}
+
+fn value_width(gfx: &mut Gfx, fonts: &Fonts, v: &str) -> f32 {
+    let v = v.to_uppercase();
+    match &fonts.vcr {
+        Some(f) => f.width(gfx, &v, VALUE_PX) + 2.0,
+        None => fonts.bold.width(&v, 0.4),
+    }
+}
+
+/// A white arrow head centred on (cx, cy), pointing left (dir -1) or right (1).
+fn arrow(gfx: &mut Gfx, cx: f32, cy: f32, dir: f32, size: f32, alpha: f32) {
+    let tip = [cx + dir * size * 0.6, cy];
+    let back = cx - dir * size * 0.6;
+    let col = [1.0, 1.0, 1.0, alpha];
+    let tex = gfx.white();
+    gfx.quad(tex, [0.0, 0.0, 1.0, 1.0], [[back, cy - size], tip, tip, [back, cy + size]], col);
+}
+
 fn draw_block(gfx: &mut Gfx, font: &crate::gfx::text::Font, text: &str, y: f32) {
     let w = font.width(text, 1.0);
     let x = (VIEW_W - w) / 2.0;
@@ -2006,9 +2568,6 @@ fn draw_block(gfx: &mut Gfx, font: &crate::gfx::text::Font, text: &str, y: f32) 
     }
 }
 
-fn draw_outlined(gfx: &mut Gfx, font: &TtfFont, text: &str, x: f32, y: f32, size: f32, border: f32) {
-    draw_outlined_alpha(gfx, font, text, x, y, size, border, 1.0);
-}
 
 /// `FlxTextBorderStyle.OUTLINE` in black.
 #[allow(clippy::too_many_arguments)]
@@ -2050,10 +2609,4 @@ mod tests {
         assert_eq!(c.keys(Control::Reset), &[KeyCode::KeyT]);
     }
 
-    #[test]
-    fn deadzone() {
-        assert_eq!(deadzone_target(0.0, 300.0, 70.0, 160.0, 400.0, 0.0), 0.0);
-        assert_eq!(deadzone_target(0.0, 600.0, 70.0, 160.0, 400.0, 0.0), 110.0);
-        assert_eq!(deadzone_target(500.0, 100.0, 70.0, 160.0, 400.0, 0.0), 0.0);
-    }
 }

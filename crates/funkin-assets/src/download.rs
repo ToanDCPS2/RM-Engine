@@ -14,24 +14,25 @@
 //! web build, and no Spaghetti, which RM Engine leaves out), about 800 MB.
 //! Files are checked against the repository's checksums and kept in a staging
 //! folder until everything is there, so an interrupted download picks up
-//! where it stopped. Then they're packed into `assets.pak`, like an import.
+//! where it stopped. Then they're converted into `game/`
+//! next to the executable, like an import.
 //!
 //! With them come Psych Engine's dialogue box files ([`PSYCH_FILES`]), from
 //! its public repository, for the dialogue of converted Psych mods.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha1::{Digest, Sha1};
 
-use crate::import::{install_pack, is_text, ImportMode};
-use crate::marker::{write_marker, InstallMarker, MARKER_SCHEMA};
+use crate::convert::ConvertReport;
+use crate::marker::{game_dir, InstallMarker};
 use crate::paths;
 
 /// The repository the files come from.
@@ -50,7 +51,7 @@ pub const PSYCH_COMMIT: &str = "2dfa27773a3668e0c1b043a3fb4348942c8a6fb3";
 /// Psych Engine's dialogue box (`DialogueBoxPsych`): the speech bubble, its
 /// sounds and the default portraits, its chart editor's event icon, and the
 /// note sheet its Hurt Notes are recoloured from. (repository path, size, git checksum);
-/// they go in the pack's `psych/` library. The setup screen lists what's
+/// they go in the `psych/` library. The setup screen lists what's
 /// downloaded before the player agrees (`PSYCH_ROW` in `setup_screen.rs`):
 /// add anything new from Psych Engine to that row's text too.
 pub const PSYCH_FILES: &[(&str, u64, &str)] = &[
@@ -90,7 +91,7 @@ const ATTEMPTS: u32 = 4;
 pub struct RemoteFile {
     /// Path in the repository.
     pub path: String,
-    /// Path in the pack (under the game's `assets/`).
+    /// Path under the game's `assets/`.
     pub key: String,
     pub size: u64,
     /// Git's blob checksum.
@@ -104,8 +105,8 @@ pub enum Stage {
     /// Getting the file list.
     Listing,
     Downloading,
-    /// Writing `assets.pak`.
-    Packing,
+    /// Making the `game/` folder.
+    Converting,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -189,7 +190,7 @@ pub fn fetch_license() -> Result<String, DownloadError> {
     get_text(&raw_url("LICENSE.md"), "the licence")
 }
 
-/// Where a repository file goes in the pack, or `None` to leave it out.
+/// Where a repository file goes under `assets/`, or `None` to leave it out.
 ///
 /// `preload/` is the root of a desktop build's `assets/`; every other library
 /// folder keeps its name. Left out: repository files, docs, the web build's
@@ -244,7 +245,44 @@ pub fn list_files() -> Result<Vec<RemoteFile>, DownloadError> {
     Ok(out)
 }
 
-/// Psych Engine's dialogue box files, as downloads into the pack's `psych/` library.
+/// The game's own scripts from the pinned commit, as (path under `assets/`,
+/// source): a game set up before its scripts were converted to the Mixtape
+/// API gets them again (see [`crate::game_scripts`]).
+pub fn fetch_scripts() -> Result<Vec<(String, String)>, DownloadError> {
+    let files: Vec<RemoteFile> = list_files()?.into_iter().filter(|f| f.key.starts_with("scripts/") && f.key.ends_with(".hxc")).collect();
+    let queue = Mutex::new(VecDeque::from(files));
+    let out = Mutex::new(vec![]);
+    let failure = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS {
+            s.spawn(|| loop {
+                if failure.lock().unwrap().is_some() {
+                    break;
+                }
+                let Some(f) = queue.lock().unwrap().pop_front() else { break };
+                let got = get_text(&f.url, &f.path).and_then(|t| {
+                    let mut h = blob_hasher(t.len() as u64);
+                    h.update(t.as_bytes());
+                    if hex(&h.finalize()) == f.sha { Ok(t) } else { Err(DownloadError::Unexpected(format!("{} arrived damaged", f.path))) }
+                });
+                match got {
+                    Ok(t) => out.lock().unwrap().push((f.key, t)),
+                    Err(e) => {
+                        failure.lock().unwrap().get_or_insert(e);
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = failure.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut out = out.into_inner().unwrap();
+    out.sort();
+    Ok(out)
+}
+
+/// Psych Engine's dialogue box files, as downloads into the `psych/` library.
 pub fn psych_files() -> Vec<RemoteFile> {
     PSYCH_FILES
         .iter()
@@ -263,8 +301,18 @@ pub fn staging_dir() -> PathBuf {
     paths::data_dir().join("download").join(&COMMIT[..12])
 }
 
+/// Where the fonts wait: beside the rest, as the converter gets them by name.
+fn staged_fonts(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_owned();
+    name.push("-fonts");
+    dir.with_file_name(name)
+}
+
 fn staged_path(dir: &Path, f: &RemoteFile) -> PathBuf {
-    f.key.split('/').fold(dir.to_owned(), |p, s| p.join(s))
+    match f.key.strip_prefix("fonts/") {
+        Some(name) => staged_fonts(dir).join(name),
+        None => f.key.split('/').fold(dir.to_owned(), |p, s| p.join(s)),
+    }
 }
 
 /// Git's checksum of a file's bytes: SHA-1 of `blob <len>\0<bytes>`.
@@ -298,7 +346,10 @@ enum Msg {
 
 /// Fetch one file into `to`, checking its size and checksum.
 fn fetch(f: &RemoteFile, to: &Path, tx: &std::sync::mpsc::Sender<Msg>, abort: &AtomicBool) -> Result<(), DownloadError> {
-    let tmp = to.with_extension("part");
+    // (The whole name: `x.png` and `x.xml` may arrive at the same time.)
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
     let mut resp = agent().get(&f.url).call().map_err(net_err(&f.path))?;
     let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
     let mut out = io::BufWriter::new(fs::File::create(&tmp).map_err(io_err(&tmp))?);
@@ -338,8 +389,8 @@ fn fetch(f: &RemoteFile, to: &Path, tx: &std::sync::mpsc::Sender<Msg>, abort: &A
     result
 }
 
-/// Download the files (resuming an earlier try), pack them into
-/// `assets.pak`, and write the first-boot marker. Call only after the player
+/// Download the files (resuming an earlier try), convert them into
+/// `game/`, and write the first-boot marker. Call only after the player
 /// has agreed to the licence ([`fetch_license`]).
 pub fn download_assets(mut progress: impl FnMut(DownloadProgress)) -> Result<InstallMarker, DownloadError> {
     let mut p = DownloadProgress { stage: Stage::Listing, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0 };
@@ -441,75 +492,56 @@ pub fn download_assets(mut progress: impl FnMut(DownloadProgress)) -> Result<Ins
         }
     }
 
-    p.stage = Stage::Packing;
+    p.stage = Stage::Converting;
     p.files_done = 0;
     p.bytes_done = 0;
     progress(p);
-    let pack = paths::pack_path();
-    let tmp = pack.with_extension("pak.tmp");
-    let mut w = funkin_core::vfs::PackWriter::create(&tmp).map_err(io_err(&tmp))?;
-    for f in &files {
-        let from = staged_path(&dir, f);
-        let data = fs::read(&from).map_err(io_err(&from))?;
-        let key = if f.key.starts_with("fonts/") {
-            // Fonts go in under the names the executable's copies get.
-            match crate::fonts::font_file_name_of(&data) {
-                Some(name) => format!("fonts/{name}"),
-                None => {
-                    log::warn!("{}: not a font this engine reads", f.path);
-                    continue;
-                }
-            }
-        } else {
-            f.key.clone()
-        };
-        match crate::import::translate_script(&key, &data) {
-            // The game's scripts go in as Mixtape, in the same place.
-            Some((tape_key, tape)) => w.add(&tape_key, tape.as_bytes(), true).map_err(io_err(&tmp))?,
-            None => w.add(&key, &data, is_text(Path::new(&key))).map_err(io_err(&tmp))?,
-        }
-        p.files_done += 1;
-        p.bytes_done += data.len() as u64;
+    let game = game_dir();
+    let report = convert_staged(&dir, &files, &game, |done, total| {
+        p.files_done = done;
+        p.files_total = total;
         progress(p);
-    }
-    w.finish().map_err(io_err(&tmp))?;
-    let pack = install_pack(&tmp, &pack).map_err(io_err(&pack))?;
-
-    // The pack must hold playable songs.
-    let registry = funkin_core::song::SongRegistry::new(&pack);
-    let song_count = registry.list_song_ids().len();
-    let meta = registry
-        .load_metadata("tutorial", funkin_core::constants::DEFAULT_VARIATION)
-        .map_err(|e| DownloadError::Check(e.to_string()))?;
-    if !funkin_core::vfs::is_file(&registry.inst_path("tutorial", &meta.play_data.characters.instrumental)) {
-        return Err(DownloadError::Check("Tutorial has no music".into()));
-    }
-
-    // Leftovers from an earlier import of an installed game.
-    for old in [paths::imported_assets_dir(), paths::fonts_dir(), crate::embedded::embedded_dir()] {
-        if old.is_dir() {
-            if let Err(e) = fs::remove_dir_all(&old) {
-                log::warn!("could not remove {}: {e}", old.display());
-            }
-        }
-    }
+    })?;
     if let Err(e) = fs::remove_dir_all(paths::data_dir().join("download")) {
         log::warn!("could not remove the download folder: {e}");
     }
+    crate::import::finish(game, &report, PathBuf::new(), Some(format!("Funkin' {ASSETS_VERSION} files from {REPO}"))).map_err(io_err(&paths::marker_path()))
+}
 
-    let marker = InstallMarker {
-        schema: MARKER_SCHEMA,
-        mode: ImportMode::Pack,
-        source_install_dir: PathBuf::new(),
-        asset_root: pack,
-        imported_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        file_count: p.files_done,
-        total_bytes: p.bytes_done,
-        song_count,
-        version_hint: Some(format!("Funkin' {ASSETS_VERSION} files from {REPO}")),
-    };
-    write_marker(&marker).map_err(io_err(&paths::marker_path()))?;
-    Ok(marker)
+/// Remove what isn't in the download (half files of a try that was cut off),
+/// so it doesn't end up in the game.
+fn clear_strays(dir: &Path, wanted: &HashSet<PathBuf>) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            clear_strays(&p, wanted);
+        } else if !wanted.contains(&p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Convert the complete download in `dir` into the game folder `game`.
+fn convert_staged(dir: &Path, files: &[RemoteFile], game: &Path, mut progress: impl FnMut(u64, u64)) -> Result<ConvertReport, DownloadError> {
+    clear_strays(dir, &files.iter().map(|f| staged_path(dir, f)).collect());
+    // Only playable songs may replace a game folder.
+    let registry = funkin_core::song::SongRegistry::new(dir);
+    let meta = registry
+        .load_metadata("tutorial", funkin_core::constants::DEFAULT_VARIATION)
+        .map_err(|e| DownloadError::Check(e.to_string()))?;
+    if !registry.inst_path("tutorial", &meta.play_data.characters.instrumental).is_file() {
+        return Err(DownloadError::Check("Tutorial has no music".into()));
+    }
+    // Fonts go in under the names the executable's copies get.
+    let mut fonts = vec![];
+    for f in files.iter().filter(|f| f.key.starts_with("fonts/")) {
+        let from = staged_path(dir, f);
+        match crate::fonts::font_file_name_of(&fs::read(&from).map_err(io_err(&from))?) {
+            Some(name) => fonts.push((format!("shared/fonts/{name}"), from)),
+            None => log::warn!("{}: not a font this engine reads", f.path),
+        }
+    }
+    crate::convert::convert_base(dir, None, game, &fonts, |c| progress(c.done as u64, c.total as u64)).map_err(io_err(game))
 }
 
 #[cfg(test)]
@@ -549,5 +581,40 @@ mod tests {
         let mut h = blob_hasher(6);
         h.update(b"hello\n");
         assert_eq!(hex(&h.finalize()), "ce013625030ba8dba906f756967f9e9ca394464a");
+    }
+
+    /// Needs a V-Slice `assets/` tree laid out like a finished download:
+    /// `RM_TEST_STAGED=<folder>` (fonts in `<folder>-fonts`), `RM_TEST_GAME=<new folder>`.
+    #[test]
+    #[ignore]
+    fn converts_a_finished_download() {
+        let (Some(dir), Some(game)) = (std::env::var_os("RM_TEST_STAGED"), std::env::var_os("RM_TEST_GAME")) else { return };
+        let (dir, game) = (PathBuf::from(dir), PathBuf::from(game));
+        let mut files = vec![];
+        let mut stack = vec![(dir.clone(), String::new()), (staged_fonts(&dir), "fonts/".to_owned())];
+        while let Some((d, at)) = stack.pop() {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                let key = format!("{at}{}", e.file_name().to_string_lossy());
+                if e.path().is_dir() {
+                    stack.push((e.path(), format!("{key}/")));
+                } else {
+                    files.push(RemoteFile { path: key.clone(), key, size: 0, sha: String::new(), url: String::new() });
+                }
+            }
+        }
+        // Left by a try that was cut off.
+        let stray = dir.join("images").join("half.png.part");
+        fs::write(&stray, b"x").unwrap();
+        let t = std::time::Instant::now();
+        let mut last = (0, 0);
+        let r = convert_staged(&dir, &files, &game, |a, b| {
+            if last.1 == 0 {
+                println!("first progress after {:?}", t.elapsed());
+            }
+            last = (a, b)
+        })
+        .unwrap();
+        println!("{} songs, {} files, {} notes, {:?}", r.songs, r.files, r.notes.len(), t.elapsed());
+        assert!(crate::convert::is_game_dir(&game) && !stray.exists() && last.0 == last.1);
     }
 }

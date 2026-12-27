@@ -57,6 +57,8 @@ pub struct FreeplayDjHost {
     /// `onIntroDone.dispatch()` / `onIdleEasterEgg.dispatch()` / `onCharSelectComplete()`.
     pub intro_done: bool,
     pub char_select_done: bool,
+    /// How loud a plain script wants the song previews (`dj.preview_volume`).
+    pub preview_volume: Option<f64>,
     pub(crate) signals: [Vec<Value>; 5],
 }
 
@@ -84,7 +86,7 @@ impl FreeplayDjHost {
         self.signals[if looped { 2 } else { 1 }].clone()
     }
 
-    fn play(&mut self, key: &str, frame: i64, looped: bool) {
+    pub(crate) fn play(&mut self, key: &str, frame: i64, looped: bool) {
         if let Some(p) = self.prefix(key).map(str::to_owned) {
             self.cur_anim = p.clone();
             self.cur_frame = frame;
@@ -100,7 +102,7 @@ fn label_obj(name: &str, index: u32, duration: u32) -> Value {
 
 impl Ctx<'_> {
     /// `signal.dispatch()` on one of the DJ's own signals.
-    fn fdj_dispatch(&mut self, interp: &mut Interp, which: usize) -> Result<(), String> {
+    pub(crate) fn fdj_dispatch(&mut self, interp: &mut Interp, which: usize) -> Result<(), String> {
         match which {
             3 => self.state.fdj.intro_done = true,
             _ => {}
@@ -145,7 +147,7 @@ impl Ctx<'_> {
             }
             (K_FDJDATA, "useAnimatePosition") => Value::Bool(false),
             (K_FLXSOUND, "music") => Value::Host(HostRef { kind: K_FLXSOUND, id: 1 }),
-            (K_FLXSOUND, "volume") => Value::Float(1.0),
+            (K_FLXSOUND, "volume") => Value::Float(if obj.id == 1 { self.state.music_volume_set.or(self.state.music_volume).unwrap_or(1.0) as f64 } else { 1.0 }),
             // `FlxG.sound.list`: script sounds already pause and stop with the game.
             (K_FLXSOUND, "list") => Value::Host(HostRef { kind: K_FLXSOUND, id: 2 }),
             // During a song, the music is the instrumental.
@@ -157,6 +159,11 @@ impl Ctx<'_> {
     }
 
     pub(crate) fn fdj_set(&mut self, obj: HostRef, field: &str, v: &Value) -> bool {
+        if (obj.kind, obj.id, field) == (K_FLXSOUND, 1, "volume") {
+            self.state.music_volume_set = Some(v.f().clamp(0.0, 1.0) as f32);
+            self.state.music_fade = None;
+            return true;
+        }
         let d = &mut self.state.fdj;
         match (obj.kind, field) {
             (K_FDJ, "currentState") => d.state = v.to_string(),
@@ -210,7 +217,7 @@ impl Ctx<'_> {
                 self.state.fdj.seen_egg = false;
                 Value::Null
             }
-            (K_FDJ, "getMusicPreviewMult") => Value::Float(1.0),
+            (K_FDJ, "getMusicPreviewMult") => Value::Float(self.state.fdj.preview_volume.unwrap_or(1.0)),
             (K_FDJ, "onConfirm") => {
                 self.state.fdj.state = if has_new { "NewUnlock" } else { "Confirm" }.into();
                 Value::Null

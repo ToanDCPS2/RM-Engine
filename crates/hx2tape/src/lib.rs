@@ -232,8 +232,71 @@ struct Translator {
     // Per function.
     scopes: Vec<HashSet<String>>,
     in_static: bool,
+    /// Names stand for themselves: no classes, `self` or `use` (see [`Printer`]).
+    plain: bool,
+    plain_ends: bool,
     tmp: usize,
     indent: usize,
+}
+
+/// Starts an identifier that's Mixtape code already, printed as it is.
+const RAW: char = '\u{1}';
+
+/// Mixtape code as an expression of a Haxe tree (for [`Printer`]).
+pub fn raw(code: &str) -> Expr {
+    Expr { kind: ExprKind::Ident(format!("{RAW}{code}").into()), line: 0 }
+}
+
+/// Prints Haxe trees as plain Mixtape functions and statements, for a caller
+/// that has already put the Mixtape API's names in them.
+pub struct Printer(Translator);
+
+impl Default for Printer {
+    fn default() -> Self {
+        let mut t = Translator::new(&Module::default());
+        t.plain = true;
+        t.scopes = vec![HashSet::new()];
+        Printer(t)
+    }
+}
+
+impl Printer {
+    /// A function gives back only what it says `return` for, not its last value.
+    pub fn plain_ends(mut self) -> Self {
+        self.0.plain_ends = true;
+        self
+    }
+
+    /// `fn name(...) { ... }`.
+    pub fn function(&mut self, name: &str, def: &FuncDef) -> Result<String, String> {
+        self.0.tmp = 0;
+        self.0.scopes = vec![HashSet::new()];
+        let (params, defaults) = self.0.params(&def.args)?;
+        let mut out = format!("fn {name}({params}) {{\n");
+        self.0.indent = 1;
+        for d in defaults {
+            let _ = writeln!(out, "    {d}");
+        }
+        // `function f(x) if (x) ...;`: one statement, no braces.
+        match &def.body.kind {
+            ExprKind::If(..) | ExprKind::For(..) | ExprKind::While(..) | ExprKind::Switch(..) | ExprKind::Return(_) => self.0.stmt(&def.body, &mut out)?,
+            _ => self.0.body(&def.body, &mut out)?,
+        }
+        self.0.indent = 0;
+        out.push_str("}\n");
+        Ok(out)
+    }
+
+    /// Statements, one step in.
+    pub fn statements(&mut self, items: &[Expr]) -> Result<String, String> {
+        let mut out = String::new();
+        self.0.indent = 1;
+        for s in items {
+            self.0.stmt(s, &mut out)?;
+        }
+        self.0.indent = 0;
+        Ok(out)
+    }
 }
 
 type R<T> = Result<T, String>;
@@ -257,6 +320,8 @@ impl Translator {
             members: HashSet::new(),
             scopes: Vec::new(),
             in_static: false,
+            plain: false,
+            plain_ends: false,
             tmp: 0,
             indent: 0,
         }
@@ -448,7 +513,7 @@ impl Translator {
                 for (i, s) in items.iter().enumerate() {
                     // HScript gives back a function's last value even without
                     // `return` (`function exists() { x != null; }`).
-                    if i + 1 == items.len() && gives_value(s) {
+                    if !self.plain_ends && i + 1 == items.len() && gives_value(s) {
                         let v = self.expr(s)?;
                         let _ = writeln!(out, "{}return {v};", self.pad());
                     } else {
@@ -771,6 +836,12 @@ impl Translator {
     /// What a bare name means: a local, a field of `self`, a static, an
     /// enum value, or something the engine provides.
     fn name(&mut self, n: &str) -> String {
+        if let Some(code) = n.strip_prefix(RAW) {
+            return code.to_owned();
+        }
+        if self.plain {
+            return local_name(n);
+        }
         if self.is_local(n) {
             return local_name(n);
         }
@@ -800,7 +871,7 @@ impl Translator {
     /// Is this expression a type-like name (`FlxG`, an enum, a class)?
     fn type_like(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Ident(n) => !self.is_local(n) && is_upper(n) && !self.statics.contains(&**n) && !self.members.contains(&**n),
+            ExprKind::Ident(n) => !self.plain && !self.is_local(n) && is_upper(n) && !self.statics.contains(&**n) && !self.members.contains(&**n),
             _ => false,
         }
     }
@@ -1088,6 +1159,8 @@ impl Translator {
                     let o = self.expr(o)?;
                     return Ok(format!("{o}::{f}({a})"));
                 }
+                // Mixtape's lists remove by position, Haxe's by value.
+                let f = if !self.plain && &**f == "remove" && args.len() == 1 { "remove_value" } else { &**f };
                 if *safe {
                     let t = self.temp();
                     let o = self.expr(o)?;
@@ -1426,6 +1499,32 @@ mod parse_tests {
         assert!(a.same_function(&b));
         assert_eq!(i.call(&mut NoHost, &a, vec![Value::Int(2)]).unwrap().to_string(), "7");
         assert!(!a.same_function(&i.get(&mut NoHost, &v, "moody").unwrap()));
+    }
+
+    /// A list a class keeps does what Mixtape's lists do; Haxe's `remove`
+    /// still goes by value.
+    #[test]
+    fn lists_in_classes() {
+        let mut i = Interp::new();
+        let src = r#"
+            class Bag {
+                let mut l = [5, 0, 7];
+                fn take(&mut self) { return self.l.remove(0); }
+                fn more(&mut self) { self.l.extend([1, 2]); self.l.sort(); return self.l.sum(); }
+                fn odd(&mut self) { return self.l.any(|x| x == 7); }
+                fn show(&mut self) { return self.l.join(","); }
+            }
+        "#;
+        i.load_tape(src, "bag.tape").unwrap();
+        i.load_tape(&crate::translate("class Old { var l = [5, 0, 7]; function new() {} function drop() { l.remove(0); return l.join(','); } }", "old.hxc").unwrap(), "old.tape").unwrap();
+        i.link(&mut NoHost);
+        let mut ask = |class: &str, calls: &[&str]| {
+            let c = i.class(class).unwrap();
+            let v = Value::Instance(i.instantiate(&mut NoHost, &c, vec![]).unwrap());
+            calls.iter().map(|m| i.call_method(&mut NoHost, &v, m, vec![]).unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(ask("Bag", &["take", "more", "odd", "show"]), ["5", "10", "true", "0,1,2,7"]);
+        assert_eq!(ask("Old", &["drop"]), ["5,7"]);
     }
 
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

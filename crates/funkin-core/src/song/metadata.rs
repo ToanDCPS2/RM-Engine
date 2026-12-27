@@ -160,6 +160,10 @@ pub struct SongPlayData {
     pub discord_rpc_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker_pack: Option<String>,
+    /// The playable character whose Freeplay lists it; none: whoever owns the
+    /// chart's player (V-Slice's rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeplay_player: Option<String>,
     #[serde(default)]
     pub preview_start: f64,
     #[serde(default = "preview_end")]

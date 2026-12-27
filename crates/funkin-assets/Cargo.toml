@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 hx2tape = { path = "../hx2tape" }
+lua2tape = { path = "../lua2tape" }
 funkin-core = { path = "../funkin-core" }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,22 @@
+{
+  "namespace": "stats",
+  "doc": "Health, score, misses and combo.",
+  "items": [
+    {"name": "health", "kind": "field", "type": "float", "status": "native", "doc": "0 to 2; 0 is game over.", "from": {"psych": ["getHealth()", "setHealth(v)", "health"], "vslice": ["PlayState.instance.health"], "codename": ["health"]}},
+    {"name": "score", "kind": "field", "type": "int", "status": "native", "doc": "The score.", "from": {"psych": ["score", "setScore(v)"], "vslice": ["PlayState.instance.songScore"], "codename": ["songScore"]}},
+    {"name": "misses", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "Misses so far.", "from": {"psych": ["misses"], "codename": ["misses"]}},
+    {"name": "combo", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "The current combo.", "from": {"psych": ["combo"], "codename": ["combo"]}},
+    {"name": "botplay", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Botplay is on.", "from": {"psych": ["botPlay"], "vslice": ["isBotPlayMode"]}},
+    {"name": "practice", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Practice mode is on.", "from": {"psych": ["practice"], "vslice": ["isPracticeMode"]}},
+    {"name": "accuracy", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "Hit accuracy, 0 to 1.", "from": {"psych": ["rating"], "codename": ["accuracy"]}},
+    {"name": "rank", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "The rank word for the accuracy so far (Perfect, Excellent, Great, Good, Loss), as the results screen shows it.", "from": {"psych": ["ratingName"]}},
+    {"name": "fc", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "Full combo status: SFC, GFC, FC, SDCB or Clear.", "from": {"psych": ["ratingFC"]}},
+    {"name": "sicks", "kind": "field", "type": "int", "status": "native", "doc": "Notes hit with a sick rating so far.", "from": {"psych": ["sicks"]}},
+    {"name": "goods", "kind": "field", "type": "int", "status": "native", "doc": "Notes hit with a good rating so far.", "from": {"psych": ["goods"]}},
+    {"name": "bads", "kind": "field", "type": "int", "status": "native", "doc": "Notes hit with a bad rating so far.", "from": {"psych": ["bads"]}},
+    {"name": "shits", "kind": "field", "type": "int", "status": "native", "doc": "Notes hit with a shit rating so far.", "from": {"psych": ["shits"]}},
+    {"name": "hits", "kind": "field", "type": "int", "status": "native", "doc": "Notes hit so far.", "from": {"psych": ["hits"]}},
+    {"name": "notes", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "Notes judged so far (hit or missed).", "from": {"psych": ["totalPlayed"]}},
+    {"name": "deaths", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "Times you've died on this song in a row.", "from": {"psych": ["deaths"]}}
+  ]
+}

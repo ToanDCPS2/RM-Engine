@@ -58,7 +58,161 @@ fn recolor(img: &mut image::RgbaImage, pal: [u32; 3]) {
 /// Which direction a frame belongs to, by its name (`purple...`, `left press`).
 fn dir_of(name: &str) -> Option<usize> {
     let n = name.to_lowercase();
-    (0..4).find(|&i| n.starts_with(COLOURS[i]) || n.starts_with(DIRS[i]) || (i == 0 && n.starts_with("pruple")))
+    (0..4)
+        .find(|&i| n.starts_with(COLOURS[i]) || n.starts_with(DIRS[i]) || (i == 0 && n.starts_with("pruple")))
+        // A splash: `note splash purple 1`.
+        .or_else(|| (0..4).find(|&i| n.contains(&format!(" {} ", COLOURS[i]))))
+}
+
+/// Psych's `arrowRGBPixel`.
+const PSYCH_RGB_PIXEL: [[u32; 3]; 4] = [[0xE276FF, 0xFFF9FF, 0x60008D], [0x3DCAFF, 0xF4FFFF, 0x003060], [0x71E300, 0xF6FFE6, 0x003100], [0xFF884E, 0xFFFAF5, 0x6C0000]];
+
+/// A pixel song's `arrowSkin`: Psych's grids `images/pixelUI/<key>.png` (4
+/// across, 5 down: receptors, notes, two pressed rows' and two confirm rows'
+/// frames) and `<key>ENDS.png` (hold pieces over their ends), as a note style
+/// over `pixel`. The grids get a frame list beside them.
+pub fn pixel_style(out: &Path, id: &str, key: &str, rgb: bool) -> Result<String, String> {
+    use serde_json::json;
+    let sheet = |k: &str, rows: u32, name: &dyn Fn(usize, usize) -> Vec<String>| -> Result<(String, f32, f32), String> {
+        let k = format!("pixelUI/{k}");
+        let png = out.join("images").join(format!("{k}.png"));
+        let (w, h) = image::image_dimensions(&png).map_err(|e| format!("{k}.png: {e}"))?;
+        let (fw, fh) = (w / 4, h / rows);
+        let mut xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<TextureAtlas imagePath=\"{}.png\">\n", k.rsplit('/').next().unwrap_or(&k));
+        for row in 0..rows as usize {
+            for col in 0..4 {
+                for n in name(row, col) {
+                    xml.push_str(&format!("\t<SubTexture name=\"{n}\" x=\"{}\" y=\"{}\" width=\"{fw}\" height=\"{fh}\"/>\n", col as u32 * fw, row as u32 * fh));
+                }
+            }
+        }
+        xml.push_str("</TextureAtlas>\n");
+        std::fs::write(png.with_extension("xml"), xml).map_err(|e| e.to_string())?;
+        Ok((k, fw as f32, fh as f32))
+    };
+    // Pressed plays the note's row then the third; confirm the last two.
+    let (notes, fw, _) = sheet(key, 5, &|row, i| {
+        let (c, d) = (COLOURS[i], DIRS[i]);
+        match row {
+            0 => vec![format!("arrow{}0000", d.to_uppercase())],
+            1 => vec![format!("{c}0000"), format!("{d} press0000")],
+            2 => vec![format!("{d} press0001")],
+            3 => vec![format!("{d} confirm0000")],
+            _ => vec![format!("{d} confirm0001")],
+        }
+    })?;
+    let (ends, ..) = sheet(&format!("{key}ENDS"), 2, &|row, i| vec![format!("{} hold {}0000", COLOURS[i], if row == 0 { "piece" } else { "end" })])?;
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
+    let style = format!("rm-skin-{safe}");
+    let (mut note, mut strums, mut hold) = (json!({}), json!({}), json!({}));
+    for i in 0..4 {
+        let (c, d) = (COLOURS[i], DIRS[i]);
+        note[d] = json!({ "prefix": format!("{c}0") });
+        hold[d] = json!({ "piece": format!("{c} hold piece"), "end": format!("{c} hold end") });
+        strums[format!("{d}Static")] = json!({ "prefix": format!("arrow{}", d.to_uppercase()) });
+        strums[format!("{d}Press")] = json!({ "prefix": format!("{d} press") });
+        for k in ["Confirm", "ConfirmHold"] {
+            strums[format!("{d}{k}")] = json!({ "prefix": format!("{d} confirm") });
+        }
+    }
+    // As in `write_style`: the receptor right under its notes, 6 times as big.
+    let off = [(78.6 - fw * 6.0 / 2.0).round(), 29.0];
+    let mut note = json!({ "assetPath": notes, "scale": 6.0, "isPixel": true, "data": note });
+    if rgb {
+        note["rgb"] = json!(PSYCH_RGB_PIXEL);
+    }
+    let whole = json!({
+        "version": "1.1.0",
+        "name": id,
+        "author": "RM Engine",
+        "fallback": "pixel",
+        "assets": {
+            "note": note,
+            "noteStrumline": { "assetPath": notes, "scale": 6.0, "isPixel": true, "offsets": off, "data": strums },
+            "holdNote": { "assetPath": ends, "scale": 6.0, "isPixel": true, "sparrow": true, "data": hold }
+        }
+    });
+    let path = out.join("data/notestyles").join(format!("{style}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&whole).unwrap()).map_err(|e| e.to_string())?;
+    Ok(style)
+}
+
+/// A Psych chart's `splashSkin` (`images/<key>.png`/`.xml`, with its `.json`
+/// or `.txt`) as the note splashes of a note style: added to `style` if the
+/// song has one already, else to a new one over `fallback`. Returns the style.
+pub fn splash_style(out: &Path, style: Option<&str>, fallback: &str, key: &str, rgb: bool) -> Result<String, String> {
+    use serde_json::{json, Value};
+    let file = |ext: &str| std::fs::read_to_string(out.join("images").join(format!("{key}.{ext}")));
+    let frames = parse_sparrow(&file("xml").map_err(|e| format!("{key}.xml: {e}"))?);
+    let num = |v: Option<&Value>, d: f64| v.and_then(Value::as_f64).unwrap_or(d);
+    // Per lane: each variant's frame prefix and offset.
+    let mut lanes: [Vec<(String, [f64; 2])>; 4] = Default::default();
+    let (mut fps, mut scale, mut rgb) = ([22.0, 26.0], 1.0, rgb);
+    if let Some(cfg) = file("json").ok().and_then(|t| crate::psych::parse_json(&t).ok()) {
+        scale = num(cfg.get("scale"), 1.0);
+        rgb &= cfg.get("allowRGB").and_then(Value::as_bool).unwrap_or(true);
+        let mut anims: Vec<&Value> = cfg.get("animations").and_then(Value::as_object).into_iter().flat_map(|m| m.values()).collect();
+        anims.sort_by_key(|a| num(a.get("noteData"), 0.0) as i64);
+        for a in anims {
+            let lane = (num(a.get("noteData"), 0.0) as i64).rem_euclid(4) as usize;
+            let at = |k: &str, i: usize, d: f64| num(a.get(k).and_then(|o| o.get(i)), d);
+            fps = [at("fps", 0, 22.0), at("fps", 1, 26.0)];
+            if let Some(p) = a.get("prefix").and_then(Value::as_str) {
+                lanes[lane].push((p.to_owned(), [at("offsets", 0, 0.0), at("offsets", 1, 0.0)]));
+            }
+        }
+    } else {
+        // 0.7's `.txt`: the animations' name, the frame rates, then an offset for each.
+        let txt = file("txt").unwrap_or_default();
+        let mut lines = txt.lines().map(str::trim);
+        let name = lines.next().filter(|n| !n.is_empty()).unwrap_or("note splash").to_owned();
+        let two = |l: &str, d: [f64; 2]| {
+            let mut v = l.split_whitespace().map(|x| x.parse().ok());
+            [v.next().flatten().unwrap_or(d[0]), v.next().flatten().unwrap_or(d[1])]
+        };
+        if let Some(l) = lines.next() {
+            fps = two(l, fps);
+        }
+        let mut offs: Vec<[f64; 2]> = lines.filter(|l| !l.is_empty()).map(|l| two(l, [0.0; 2])).collect();
+        if offs.is_empty() {
+            offs.push([0.0; 2]);
+        }
+        for n in 0.. {
+            let want = COLOURS.map(|c| format!("{name} {c} {}", n + 1));
+            if !want.iter().all(|w| frames.iter().any(|f| f.name.starts_with(w.as_str()))) {
+                break;
+            }
+            for (i, w) in want.into_iter().enumerate() {
+                lanes[i].push((w, offs[(n * 4 + i) % offs.len()]));
+            }
+        }
+    }
+    if lanes.iter().any(Vec::is_empty) {
+        return Err(format!("{key}: no splash for some directions"));
+    }
+    // Psych puts the picture's corner 0.95 and 1 note widths (112) up and
+    // left of the receptor's (110 px across), less 10 px and its own offset.
+    let corner = |o: [f64; 2]| json!([-55.0 - 112.0 * 0.95 - 10.0 - o[0], -55.0 - 112.0 - 10.0 - o[1]]);
+    let mut data = json!({ "enabled": true, "framerateDefault": (fps[0] + fps[1]) / 2.0, "framerateVariance": ((fps[1] - fps[0]) / 2.0).round() });
+    for (d, v) in DIRS.iter().zip(&lanes) {
+        data[format!("{d}Splashes")] = v.iter().map(|(p, o)| json!({ "prefix": p, "corner": corner(*o) })).collect();
+    }
+    // Psych's Splash Opacity is 60% unless the player changes it.
+    let mut splash = json!({ "assetPath": key, "scale": scale, "alpha": 0.6, "data": data });
+    if rgb {
+        splash["rgb"] = json!(PSYCH_RGB);
+    }
+    let id = style.map(str::to_owned).unwrap_or_else(|| {
+        let safe: String = key.rsplit('/').next().unwrap_or(key).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
+        format!("rm-splash-{safe}")
+    });
+    let path = out.join("data/notestyles").join(format!("{id}.json"));
+    let mut whole = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({ "version": "1.1.0", "name": key, "author": "RM Engine", "fallback": fallback, "assets": {} }));
+    whole["assets"]["noteSplash"] = splash;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string_pretty(&whole).unwrap()).map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 /// Make note style `id` from the converted mod's sheet `images/<key>.png`/`.xml`

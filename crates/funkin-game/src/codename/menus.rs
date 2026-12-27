@@ -207,7 +207,7 @@ fn music(ctx: &mut Ctx) {
     // Codename `music/<name>.ogg`, ours `music/<name>/<name>.ogg` (for the base game's names).
     for f in walk(&ctx.out.join("music")) {
         let Some(name) = f.strip_suffix(".ogg").filter(|n| !n.contains('/')) else { continue };
-        let base = ctx.base.join("music").join(name).join(format!("{name}.ogg"));
+        let base = ctx.base.join("shared/music").join(name).join(format!("{name}.ogg"));
         if !base.is_file() && !funkin_core::vfs::is_file(&base) {
             continue;
         }

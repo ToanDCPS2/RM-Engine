@@ -8,6 +8,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+/// The module global a host defines so `self` outside methods means its
+/// object (see `ExprKind::SelfValue`).
+pub const SELF_GLOBAL: &str = "__self";
+
 use crate::ast::*;
 use crate::error::{closest, Error, Span};
 use crate::value::{TypeDef, TypeKind, Value, VariantValue};
@@ -37,9 +41,9 @@ pub struct ModuleData {
     pub classes: Vec<ClassInfo>,
     /// Conditions take any value, as in Haxe (`//! haxe-conditions`).
     pub loose: bool,
-    /// Conditions take any value, as in Lua (`//! lua-conditions`): only
+    /// Conditions take any value, (`//! loose-conditions`): only
     /// `none` and `false` are false. Implies `loose`.
-    pub lua: bool,
+    pub strict_none: bool,
 }
 
 /// A compiled `class`: what the engine needs to make it a class of its own.
@@ -384,7 +388,7 @@ impl<'a> Compiler<'a> {
             Op::Pop | Op::SetLocal(_) | Op::SetUp(_) | Op::SetGlobal(_) | Op::JumpIfFalse(_) => -1,
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::GetIndex | Op::Range(_) => -1,
             Op::Call(n) | Op::Method(_, n) => -(n as i32),
-            Op::SetField(_) => -2,
+            Op::SetField(_) | Op::SetFieldEngine(..) => -2,
             Op::SetIndex => -3,
             Op::List(n) | Op::Concat(n) => 1 - n as i32,
             Op::Map(n) => 1 - 2 * n as i32,
@@ -953,6 +957,11 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Name(n) => self.load_name(n, span)?,
             ExprKind::SelfValue => {
+                // A host that runs a script for one object (an RM character
+                // script) names that object `self` with a `__self` global.
+                if self.fns.iter().all(|f| f.self_kind == SelfKind::None) && self.module.names.contains_key(SELF_GLOBAL) {
+                    return self.load_name(SELF_GLOBAL, span);
+                }
                 if self.fns.iter().all(|f| f.self_kind == SelfKind::None) {
                     return Err(Error::new(span, "`self` only exists in methods").help("methods are functions in an `impl` block that take `&self` or `&mut self` first"));
                 }
@@ -1406,7 +1415,15 @@ impl<'a> Compiler<'a> {
                 if matches!(obj.kind, ExprKind::SelfValue) && self.cur().self_kind == SelfKind::Shared {
                     return Err(Error::new(target.span, format!("can't change `self.{name}`: this method takes `&self`")).help("change it to `&mut self` to let the method change fields"));
                 }
-                self.check_assign_root(obj)?;
+                // A root that isn't `mut` may still change an engine
+                // object's fields (checked when it runs).
+                let engine_only = match self.check_assign_root(obj) {
+                    Ok(()) => None,
+                    Err(e) => match Self::assign_root_name(obj) {
+                        Some(n) => Some(n.to_owned()),
+                        None => return Err(e),
+                    },
+                };
                 self.expr(obj)?;
                 let k = self.str_const(name);
                 if let Some(o) = arith {
@@ -1417,7 +1434,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.expr(value)?;
                 }
-                self.emit(Op::SetField(k), *nspan);
+                match engine_only {
+                    Some(root) => {
+                        let r = self.str_const(&root);
+                        self.emit(Op::SetFieldEngine(k, r), *nspan);
+                    }
+                    None => {
+                        self.emit(Op::SetField(k), *nspan);
+                    }
+                }
                 Ok(())
             }
             ExprKind::Path(ty_name, item, ispan) if self.is_value_namespace(ty_name) => {
@@ -1454,6 +1479,18 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             _ => Err(Error::new(target.span, "can't assign to this")),
+        }
+    }
+
+    /// The variable an assignment target starts from (`a` in `a.b.c`).
+    fn assign_root_name(obj: &Expr) -> Option<&str> {
+        let mut root = obj;
+        loop {
+            match &root.kind {
+                ExprKind::Field(o, ..) | ExprKind::Index(o, _) => root = o,
+                ExprKind::Name(n) => return Some(n),
+                _ => return None,
+            }
         }
     }
 

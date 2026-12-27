@@ -21,12 +21,12 @@ mod builtins;
 pub mod compiler;
 pub mod error;
 pub mod lexer;
-pub mod luapat;
+pub mod textpat;
 pub mod parser;
 pub mod value;
 pub mod vm;
 
-pub use builtins::{next_random, seed_random};
+pub use builtins::{list_method, next_random, seed_random};
 pub use error::{Error, Span};
 pub use value::{HostRef, Map, MapKey, Value};
 pub use vm::{Ctx, Host, NoHost, ScriptId, Vm};

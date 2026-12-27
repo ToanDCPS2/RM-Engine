@@ -90,7 +90,7 @@ enum LoopMode {
     Single,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Element {
     Symbol {
         name: String,
@@ -112,7 +112,7 @@ enum Element {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct KeyFrame {
     index: u32,
     duration: u32,
@@ -120,7 +120,7 @@ struct KeyFrame {
     elements: Vec<Element>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Layer {
     name: String,
     /// A mask layer ("Clp"): not drawn itself, only clips others.
@@ -141,13 +141,14 @@ impl Layer {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Timeline {
     /// Bottom layer first (draw order).
     layers: Vec<Layer>,
     pub len: u32,
 }
 
+#[derive(Clone)]
 struct Sprite {
     tex: TexId,
     frame: Frame,
@@ -173,6 +174,7 @@ pub struct AnimRange {
 /// Axis-aligned bounds `[min_x, min_y, max_x, max_y]`.
 pub type Bounds = [f32; 4];
 
+#[derive(Clone)]
 pub struct AnimateAtlas {
     sprites: Vec<Sprite>,
     symbols: Vec<Timeline>,
@@ -368,6 +370,23 @@ impl AnimateAtlas {
     pub fn whole_bounds(dir: &Path) -> Result<Bounds, String> {
         let a = Self::load_with(dir, &mut |_: &Path| Ok(TexId::from_index(0)))?;
         Ok(a.bounds(TimelineRef::Main))
+    }
+
+    /// For a converter, with no GPU: the whole main timeline's bounds, and each
+    /// named animation's (a symbol's own, or the main timeline's) with where the
+    /// stage puts it.
+    #[allow(clippy::type_complexity)]
+    pub fn art_bounds(dir: &Path, names: &[String]) -> Result<(Bounds, HashMap<String, (Bounds, [f32; 2])>), String> {
+        let a = Self::load_with(dir, &mut |_: &Path| Ok(TexId::from_index(0)))?;
+        let whole = a.bounds(TimelineRef::Main);
+        let mut out = HashMap::new();
+        for n in names {
+            // (As the character is loaded: see `Actor::animated`.)
+            let Some(r) = a.label(n).or_else(|| a.anim(n)).or_else(|| a.symbol(n)) else { continue };
+            let v = if matches!(r.tl, TimelineRef::Main) { (whole, [a.stage.0[4], a.stage.0[5]]) } else { (a.bounds(r.tl), [0.0; 2]) };
+            out.insert(n.clone(), v);
+        }
+        Ok((whole, out))
     }
 
     fn load_with(dir: &Path, texture: &mut dyn FnMut(&Path) -> Result<TexId, String>) -> Result<Self, String> {
@@ -845,6 +864,92 @@ impl AnimateAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where another engine's sparrow export of an atlas sits on its canvas:
+    /// `CANVAS_ATLAS` (folder) and `CANVAS_XML`, pose by pose.
+    #[test]
+    #[ignore]
+    fn canvas_shift() {
+        let (Ok(dir), Ok(xml)) = (std::env::var("CANVAS_ATLAS"), std::env::var("CANVAS_XML")) else { return };
+        let a = AnimateAtlas::load_with(Path::new(&dir), &mut |_: &Path| Ok(TexId::from_index(0))).unwrap();
+        println!("whole {:?}", a.bounds(TimelineRef::Main));
+        let frames = crate::gfx::atlas::parse_sparrow(&std::fs::read_to_string(xml).unwrap());
+        println!("canvas {} x {}", frames[0].frame_w, frames[0].frame_h);
+        // `CANVAS_MAP`: "sheet prefix=atlas label;..." where the names differ.
+        let map = std::env::var("CANVAS_MAP").unwrap_or_default();
+        let map: HashMap<&str, &str> = map.split(';').filter_map(|p| p.split_once('=')).collect();
+        let mut names: Vec<String> = frames.iter().map(|f| f.name.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()).collect();
+        names.dedup();
+        for n in names {
+            let label = map.get(n.trim()).copied().unwrap_or(&n);
+            let Some(r) = a.label(label).or_else(|| a.anim(label)) else {
+                println!("{n}: not in the atlas");
+                continue;
+            };
+            // Every frame's middle, so that empty edges cancel out.
+            let (mut xs, mut ys) = (vec![], vec![]);
+            let poses = frames.iter().filter(|f| f.name.trim_end_matches(|c: char| c.is_ascii_digit()) == n);
+            for (i, f) in poses.clone().enumerate().take(r.len as usize) {
+                let b = a.frame_bounds(r.tl, r.start + i as u32);
+                xs.push(-f.frame_x + f.w / 2.0 - (b[0] + b[2]) / 2.0);
+                ys.push(-f.frame_y + f.h / 2.0 - (b[1] + b[3]) / 2.0);
+            }
+            xs.sort_by(f32::total_cmp);
+            ys.sort_by(f32::total_cmp);
+            println!("{n}: {} frames, {} in the atlas; middle {:.1},{:.1}  spread {:.0},{:.0}", poses.clone().count(), r.len, xs[xs.len() / 2], ys[ys.len() / 2], xs[xs.len() - 1] - xs[0], ys[ys.len() - 1] - ys[0]);
+            let f = poses.clone().next().unwrap();
+            println!("ROW (\"{}\", \"{label}\", [{:.1}, {:.1}], [{:.1}, {:.1}]),", n.trim_end(), f.frame_w, f.frame_h, xs[xs.len() / 2], ys[ys.len() / 2]);
+            let b = a.frame_bounds(r.tl, r.start);
+            println!("{n}: sparrow {:.0},{:.0} {:.0}x{:.0}  atlas {:.1},{:.1} {:.0}x{:.0}  shift {:.1},{:.1}", -f.frame_x, -f.frame_y, f.w, f.h, b[0], b[1], b[2] - b[0], b[3] - b[1], -f.frame_x - b[0], -f.frame_y - b[1]);
+        }
+    }
+
+    /// Every picture piece of `tl` at `frame`: its place in the sheet and its matrix.
+    fn pieces(a: &AnimateAtlas, tl: &Timeline, frame: u32, m: &Affine, out: &mut Vec<String>) {
+        for layer in tl.layers.iter().filter(|l| !l.is_mask && !l.hidden) {
+            let Some(k) = layer.at(frame) else { continue };
+            for e in &k.elements {
+                match e {
+                    Element::Sprite { idx: Some(i), m: em, .. } => {
+                        let f = &a.sprites[*i].frame;
+                        let q = m.then(em).0;
+                        out.push(format!("{},{},{},{},{},{},{},{},{},{},{}", f.x, f.y, f.w, f.h, f.rotated as u8, q[0], q[1], q[2], q[3], q[4], q[5]));
+                    }
+                    Element::Symbol { idx: Some(si), first, mode, mc, m: em, .. } => {
+                        let sym = &a.symbols[*si];
+                        let len = sym.len.max(1);
+                        let f = match mode {
+                            _ if *mc && !a.swf_mode => 0,
+                            LoopMode::Single => *first,
+                            LoopMode::Loop => (first + frame - k.index) % len,
+                            LoopMode::PlayOnce => (first + frame - k.index).min(len - 1),
+                        };
+                        pieces(a, sym, f, &m.then(em), out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The pieces of every labelled frame of `CANVAS_ATLAS`, for comparing
+    /// its drawings with a sheet's.
+    #[test]
+    #[ignore]
+    fn canvas_pieces() {
+        let Ok(dir) = std::env::var("CANVAS_ATLAS") else { return };
+        let a = AnimateAtlas::load_with(Path::new(&dir), &mut |_: &Path| Ok(TexId::from_index(0))).unwrap();
+        for (_, labels) in a.all_labels() {
+            for (name, _, _) in labels {
+                let Some(r) = a.label(&name).or_else(|| a.anim(&name)) else { continue };
+                for i in 0..r.len {
+                    let mut out = vec![];
+                    pieces(&a, a.timeline(r.tl), r.start + i, &Affine::IDENTITY, &mut out);
+                    println!("PIECE|{name}|{i}|{}", out.join(";"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn matrix_forms() {

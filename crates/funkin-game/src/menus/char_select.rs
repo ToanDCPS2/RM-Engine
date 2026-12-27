@@ -341,7 +341,7 @@ impl CharSelect {
             None
         } else {
             music.stop(audio);
-            let path = assets.root().join("videos").join("videos").join("introSelect.mp4");
+            let path = assets.shared("videos").join("videos").join("introSelect.mp4");
             match funkin_core::vfs::read(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(Video::open) {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -364,7 +364,7 @@ impl CharSelect {
             gradient: tex(gfx, assets, "freeplay/transitionGradient"),
             selector: tex(gfx, assets, "charSelect/charSelector"),
             nametags,
-            mosaic: funkin_core::vfs::read_to_string(&assets.root().join("shaders").join("mosaic.frag")).map_err(|e| log::warn!("mosaic shader: {e}")).ok(),
+            mosaic: funkin_core::vfs::read_to_string(&assets.shared("shaders").join("mosaic.frag")).map_err(|e| log::warn!("mosaic shader: {e}")).ok(),
             mosaic_at: None,
             crowd: load_whole(gfx, assets, "charSelect/crowd"),
             stage: load_whole(gfx, assets, "charSelect/charSelectStage"),

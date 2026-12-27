@@ -136,6 +136,12 @@ pub struct FreeplaySong {
 }
 
 impl FreeplaySong {
+    /// Every chart is on a difficulty of its own (many Psych mods): it's listed
+    /// whatever the difficulty, as Psych lists it, and shows its own when picked.
+    fn own_diffs(&self) -> bool {
+        self.charts.iter().all(|(d, _)| !DIFFICULTIES.contains(&d.as_str()))
+    }
+
     fn variation(&self, diff: &str) -> Option<&str> {
         self.charts.iter().find(|(d, _)| d == diff).map(|(_, v)| v.as_str())
     }
@@ -154,8 +160,10 @@ impl FreeplaySong {
 
 /// Every song `character` can play, in level order (`FreeplayState.generateSongList`
 /// with `Song.getVariationsByCharacter`).
-pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str) -> Vec<FreeplaySong> {
+/// `scores`: the saved week bests, for weeks that open after another one.
+pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str, scores: &HashMap<String, i64>) -> Vec<FreeplaySong> {
     let mut levels = registry.load_levels();
+    levels.retain(|l| l.freeplay && !l.locked(scores));
     levels.sort_by_key(|l| (BASE_LEVELS.iter().position(|b| *b == l.id).unwrap_or(BASE_LEVELS.len()), l.id.clone()));
     let mut order: Vec<String> = Vec::new();
     for l in &levels {
@@ -168,7 +176,13 @@ pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str) -
     let mut out = Vec::new();
     for id in order {
         let Ok(song) = registry.load_song(&id) else { continue };
-        let shown = |v: &funkin_core::song::SongVariation| players.shows(character, &v.metadata.play_data.characters.player);
+        let shown = |v: &funkin_core::song::SongVariation| {
+            let pd = &v.metadata.play_data;
+            match pd.freeplay_player.as_deref().filter(|p| players.get(p).is_some()) {
+                Some(p) => p == character,
+                None => players.shows(character, &pd.characters.player),
+            }
+        };
         let Some(default) = song.variations.get("default").filter(|v| shown(v)).or_else(|| song.variations.values().find(|v| shown(v))) else {
             continue;
         };
@@ -192,7 +206,8 @@ pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str) -
                 continue;
             }
             let pd = &v.metadata.play_data;
-            for d in &pd.difficulties {
+            // (`picospeaker` is what Pico shoots in Stress, not a chart to play.)
+            for d in pd.difficulties.iter().filter(|d| *d != "picospeaker") {
                 if v.chart.notes(d).is_some() && !charts.iter().any(|(cd, _)| cd == d) {
                     charts.push((d.clone(), var_id.clone()));
                     ratings.insert(d.clone(), pd.ratings.get(d).copied().unwrap_or(0));
@@ -214,10 +229,14 @@ pub fn list_songs(registry: &SongRegistry, players: &Players, character: &str) -
         if charts.is_empty() {
             continue;
         }
+        let level = levels.iter().find(|l| l.songs.contains(&id));
+        if let Some(icon) = level.and_then(|l| l.icons.get(&id)) {
+            opponents.values_mut().for_each(|o| o.clone_from(icon));
+        }
         out.push(FreeplaySong {
             name: default.metadata.song_name.clone(),
             bpm: default.metadata.time_changes.first().map(|t| t.bpm).unwrap_or(100.0),
-            level: levels.iter().find(|l| l.songs.contains(&id)).map(|l| l.id.clone()),
+            level: level.map(|l| l.id.clone()),
             id,
             charts,
             ratings,
@@ -394,6 +413,10 @@ pub struct Freeplay {
     diffs: Vec<usize>,
     /// Every difficulty on offer, in order (`listAllDifficulties`).
     diff_ids: Vec<String>,
+    /// Which of them the list goes by (not one only an `own_diffs` song has).
+    diff_shared: Vec<bool>,
+    /// The one the list goes by now; `diff` is the selected song's.
+    list_diff: usize,
     capsules: Vec<Capsule>,
     selected: usize,
     /// When the selection last changed (`CapsuleText.initMove` restarts).
@@ -597,6 +620,9 @@ impl Freeplay {
                 }
             }
             let spec = format!("default:freeplay/freeplay{asset}");
+            // A Psych mod's own difficulty has its picture for the story menu.
+            let own = format!("shared:menudifficulties/{d}");
+            let spec = if funkin_core::vfs::exists(&assets.image_path(&spec)) || !funkin_core::vfs::exists(&assets.image_path(&own)) { spec } else { own };
             let sprite = match load_tex(gfx, assets, &spec) {
                 Ok(t) => {
                     let sparrow = assets.atlas(gfx, &spec).ok().map(|a| {
@@ -616,11 +642,17 @@ impl Freeplay {
         let album = AlbumRoll::new(gfx, assets, &album_ids)?;
         let card = BackingCard::load(gfx, assets, audio, &player.id, from_char_select);
         let diffs: Vec<usize> = (0..diff_ids.len()).collect();
+        let mut diff_shared: Vec<bool> = diff_ids.iter().map(|d| songs.iter().any(|s| !s.own_diffs() && s.variation(d).is_some())).collect();
+        if !diff_shared.contains(&true) {
+            diff_shared.fill(true);
+        }
         let mut fp = Self {
             flashing_lights: true,
             character: player.id.clone(),
             diffs,
             diff_ids,
+            diff_shared,
+            list_diff: 0,
             songs,
             capsules: Vec::new(),
             selected: 0,
@@ -756,10 +788,10 @@ impl Freeplay {
             }
         }
         // Start on "normal" if this character has it.
-        fp.diff = fp.diff_ids.iter().position(|d| d == "normal").unwrap_or(0);
+        fp.set_diff(fp.diff_ids.iter().position(|d| d == "normal").unwrap_or(0));
         if let Some((song, diff)) = remembered {
             if let Some(d) = fp.diff_ids.iter().position(|x| *x == diff) {
-                fp.diff = d;
+                fp.set_diff(d);
             }
             fp.rebuild(Some(song));
         } else {
@@ -791,7 +823,7 @@ impl Freeplay {
     pub fn from_results(&mut self, r: FromResults) {
         // rankAnimStart: `rememberedSongId` / `rememberedDifficulty`.
         if let Some(d) = self.diff_ids.iter().position(|x| *x == r.difficulty) {
-            self.diff = d;
+            self.set_diff(d);
             self.dot_prev = d;
         }
         self.rebuild(Some(&r.song_id));
@@ -806,13 +838,13 @@ impl Freeplay {
     /// `song:variation` for the favourites.
     fn fav_key(&self, s: usize) -> String {
         let song = &self.songs[s];
-        format!("{}:{}", song.id, song.variation(self.diff_id()).unwrap_or("default"))
+        format!("{}:{}", song.id, song.variation(&self.song_diff(s)).unwrap_or("default"))
     }
 
     /// `FreeplaySongData.scoringRank` on this difficulty.
     fn song_rank(&self, s: usize) -> Option<ScoringRank> {
         let song = &self.songs[s];
-        let diff = self.diff_id().to_owned();
+        let diff = self.song_diff(s);
         let diff = diff.as_str();
         self.ranks.get(&format!("{}:{}:{}", song.id, diff, song.variation(diff).unwrap_or("default"))).copied()
     }
@@ -820,7 +852,7 @@ impl Freeplay {
     /// `FreeplaySongData.isNew` on this difficulty.
     fn song_new(&self, s: usize) -> bool {
         let song = &self.songs[s];
-        let diff = self.diff_id().to_owned();
+        let diff = self.song_diff(s);
         let diff = diff.as_str();
         self.new_songs.contains(&format!("{}:{}:{}", song.id, song.variation(diff).unwrap_or("default"), diff))
     }
@@ -852,6 +884,45 @@ impl Freeplay {
         &self.diff_ids[self.diffs[self.diff]]
     }
 
+    /// Show difficulty `d`, and list by it (or by Normal, if only one song has it).
+    fn set_diff(&mut self, d: usize) {
+        self.diff = d;
+        self.list_diff = if self.diff_shared[d] {
+            d
+        } else {
+            let shared = |i: &usize| self.diff_shared[*i];
+            self.diff_ids.iter().position(|x| x == "normal").filter(shared).or_else(|| (0..self.diff_ids.len()).find(shared)).unwrap_or(d)
+        };
+    }
+
+    /// The difficulty song `s` is on: the one showing, else the list's, else its own.
+    fn song_diff(&self, s: usize) -> String {
+        let song = &self.songs[s];
+        [self.diff_id(), &self.diff_ids[self.list_diff]]
+            .into_iter()
+            .find(|d| song.variation(d).is_some())
+            .or_else(|| song.charts.first().map(|(d, _)| d.as_str()))
+            .unwrap_or("normal")
+            .to_owned()
+    }
+
+    /// The difficulty showing follows the selected song.
+    fn follow_song(&mut self) {
+        let want = match self.capsules.get(self.selected).and_then(|c| c.song) {
+            Some(s) => {
+                let d = self.song_diff(s);
+                self.diff_ids.iter().position(|x| *x == d).unwrap_or(self.list_diff)
+            }
+            None => self.list_diff,
+        };
+        if want != self.diff {
+            self.dot_prev = self.diff;
+            self.dot_changed_at = self.time;
+            self.diff_changed_at = self.time;
+            self.diff = want;
+        }
+    }
+
     /// The selected song id and difficulty, for coming back to freeplay.
     pub fn remembered(&self) -> Option<(String, String)> {
         let song = self.capsules.get(self.selected)?.song?;
@@ -861,9 +932,8 @@ impl Freeplay {
     /// `sortSongs` with the letter sort's filter, then the songs with a chart
     /// on this difficulty.
     fn filtered(&self) -> Vec<usize> {
-        let diff = self.diff_id().to_owned();
-        let diff = diff.as_str();
-        let mut list: Vec<usize> = (0..self.songs.len()).filter(|&i| self.songs[i].variation(diff).is_some()).collect();
+        let diff = self.diff_ids[self.list_diff].as_str();
+        let mut list: Vec<usize> = (0..self.songs.len()).filter(|&i| self.songs[i].variation(diff).is_some() || self.songs[i].own_diffs()).collect();
         match LETTERS[self.letter_sel] {
             "ALL" => {}
             // Favourites keep the week order.
@@ -896,6 +966,7 @@ impl Freeplay {
             .and_then(|id| self.capsules.iter().position(|c| c.song.is_some_and(|s| self.songs[s].id == id)))
             .unwrap_or(0)
             .min(self.capsules.len() - 1);
+        self.follow_song();
         self.refresh_capsules();
         self.retarget();
     }
@@ -993,6 +1064,7 @@ impl Freeplay {
     fn close_scripts(&mut self, audio: &Audio) {
         if let (Some(s), Some(dj)) = (&mut self.scripts, &self.dj_script) {
             s.call_audio(audio, dj, "destroy", vec![]);
+            s.dispatch_audio(audio, "rmUnload", crate::scripting::event(vec![]));
         }
         if let Some(s) = &mut self.scripts {
             s.stop_sounds(audio);
@@ -1103,7 +1175,7 @@ impl Freeplay {
         let Some(dj) = self.dj_script.clone() else { return (Value::Null, false) };
         self.dj_push();
         let v = match &mut self.scripts {
-            Some(s) => s.call_audio(audio, &dj, method, args),
+            Some(s) => s.dj_call(audio, &dj, method, args),
             None => Value::Null,
         };
         let intro = self.dj_pull();
@@ -1212,6 +1284,10 @@ impl Freeplay {
                 if let Some(s) = &mut self.scripts {
                     s.state.step = step;
                     s.state.beat = step.div_euclid(4);
+                    s.state.bpm = bpm;
+                }
+                if let Some(c) = &mut self.card {
+                    c.set_clock(bpm, step);
                 }
                 let f = vec![("step", Value::Int(step)), ("beat", Value::Int(step.div_euclid(4)))];
                 self.script_event(audio, "onStepHit", f.clone());
@@ -1437,6 +1513,7 @@ impl Freeplay {
         if self.selected != prev && self.rank_anim.is_none() {
             self.sfx(audio, &self.sfx_scroll, 0.4);
         }
+        self.follow_song();
         self.retarget();
         // `prepForNewRank`: no preview until the rank animation is done.
         if self.rank_anim.is_none() && self.pending_rank.is_none() {
@@ -1471,11 +1548,26 @@ impl Freeplay {
 
     fn change_diff(&mut self, audio: &Audio, music: &mut Music, by: i32) {
         let keep = self.remembered().map(|(s, _)| s);
+        let song = self.capsules.get(self.selected).and_then(|c| c.song).map(|s| &self.songs[s]).filter(|s| s.own_diffs()).map(|s| s.charts.clone());
         self.player_action();
         self.dot_prev = self.diff;
         self.dot_changed_at = self.time;
         self.diff_changed_at = self.time;
-        self.diff = (self.diff as i32 + by).rem_euclid(self.diffs.len() as i32) as usize;
+        // A song with only difficulties of its own goes through those.
+        let n = self.diffs.len() as i32;
+        for _ in 0..n {
+            self.diff = (self.diff as i32 + by).rem_euclid(n) as usize;
+            let fits = match &song {
+                Some(charts) => charts.iter().any(|(d, _)| *d == self.diff_ids[self.diff]),
+                None => self.diff_shared[self.diff],
+            };
+            if fits {
+                break;
+            }
+        }
+        if song.is_none() {
+            self.list_diff = self.diff;
+        }
         self.rebuild(keep.as_deref());
         let from = if by > 0 { 500.0 } else { -320.0 };
         self.diff_slide = Tween::new(from, 90.0, self.time, 0.2, "circInOut");
@@ -1572,9 +1664,8 @@ impl Freeplay {
                 let random = self.capsules[self.selected].song.is_none();
                 if let Some(s) = song {
                     // capsuleOnOpenDefault: songs with alternate instrumentals ask which.
-                    let diff = self.diff_id().to_owned();
-        let diff = diff.as_str();
-                    let var = self.songs[s].variation(diff).unwrap_or("default").to_owned();
+                    let diff = self.song_diff(s);
+                    let var = self.songs[s].variation(&diff).unwrap_or("default").to_owned();
                     match self.songs[s].insts.get(&var).filter(|(_, alts)| !alts.is_empty() && !random) {
                         Some((base, alts)) => {
                             let mut ids = vec![base.clone()];
@@ -1605,7 +1696,7 @@ impl Freeplay {
     /// `capsuleOnConfirmDefault`: play `s` (with `inst`, an alternate instrumental).
     fn confirm_song(&mut self, s: usize, inst: Option<String>, audio: &Audio, music: &mut Music) {
         let song = &self.songs[s];
-        let diff = self.diff_id().to_owned();
+        let diff = self.song_diff(s);
         let diff = diff.as_str();
         let variation = song.variation(diff).unwrap_or("default").to_owned();
         self.pending_play = Some(PlayRequest {
@@ -2209,8 +2300,24 @@ impl Freeplay {
                             a.draw(gfx, f, diff_x, 80.0 + up270 + dy, 1.0, col);
                         }
                     }
-                    _ => gfx.sprite(*tex, diff_x, 80.0 + up270 + dy, 1.0, col),
+                    _ => {
+                        // (A mod's own picture is fitted between the arrows.)
+                        let (w, h) = gfx.texture_size(*tex);
+                        let k = (232.0 / w).min(90.0 / h).min(1.0);
+                        let (px, py) = if k < 1.0 || !DIFFICULTIES.contains(&self.diff_id()) { ((232.0 - w * k) / 2.0, 36.0 - h * k / 2.0) } else { (0.0, 0.0) };
+                        gfx.sprite(*tex, diff_x + px, 80.0 + py + up270 + dy, k, col);
+                    }
                 }
+            } else if let Some(vcr) = &fonts.vcr {
+                // No picture: its name.
+                let name = self.diff_id().to_uppercase();
+                let size = (60.0 * 220.0 / vcr.measure(&name, 60.0).max(1.0)).min(60.0);
+                let (w, h) = (vcr.measure(&name, size), vcr.text_height(size, 1));
+                let (x, y) = (diff_x + (232.0 - w) / 2.0, 116.0 - h / 2.0 + up270 + dy);
+                for (ox, oy) in [(-3.0, 0.0), (3.0, 0.0), (0.0, -3.0), (0.0, 3.0), (-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0)] {
+                    vcr.draw(gfx, &name, x + ox, y + oy, size, [0.0, 0.0, 0.0, col[3]]);
+                }
+                vcr.draw(gfx, &name, x, y, size, col);
             }
         }
         self.draw_dots(gfx);
@@ -2411,18 +2518,21 @@ impl Freeplay {
     fn draw_dots(&self, gfx: &mut Gfx) {
         let (Some(dot), Some(fade_in)) = (self.separator, self.dots_in_at) else { return };
         let t = self.time;
-        let n = self.diffs.len();
-        let base_x = 260.0 - 14.7 * (n.min(8) as f32 - 1.0);
         let song = self.capsules.get(self.selected).and_then(|c| c.song).map(|s| &self.songs[s]);
+        // The list's difficulties, or those of a song that only has its own.
+        let own = song.filter(|s| s.own_diffs());
+        let shown: Vec<usize> = (0..self.diffs.len()).filter(|&i| own.map_or(self.diff_shared[i], |s| s.variation(&self.diff_ids[i]).is_some())).collect();
+        let n = shown.len();
+        let base_x = 260.0 - 14.7 * (n.min(8) as f32 - 1.0);
         let fade = ease_k("quartOut", (t - fade_in) / 0.5);
         let out = match (self.exit_at, self.to_char_select_at) {
             (Some(at), _) | (None, Some(at)) => 1.0 - ease_k("quartOut", (t - at) / 0.25),
             _ => 1.0,
         };
         let (dw, dh) = gfx.texture_size(dot);
-        for (i, &d) in self.diffs.iter().enumerate() {
-            let id = self.diff_ids[d].as_str();
-            let (x, y) = (base_x + 30.0 * (i % 8) as f32 - 75.0, 170.0 + 30.0 * (i / 8) as f32);
+        for (at, &i) in shown.iter().enumerate() {
+            let id = self.diff_ids[self.diffs[i]].as_str();
+            let (x, y) = (base_x + 30.0 * (at % 8) as f32 - 75.0, 170.0 + 30.0 * (at / 8) as f32);
             let night = id == "erect" || id == "nightmare";
             let colors = if night { DOT_NIGHT } else { DOT_NORMAL };
             let inactive = song.is_some_and(|s| s.variation(id).is_none());
@@ -2565,7 +2675,8 @@ impl Freeplay {
         // BPM and difficulty rating.
         let Some(s) = c.song else { return };
         let song = &self.songs[s];
-        if let Some(Some(icon)) = song.opponent(self.diff_id()).and_then(|o| self.icons.get(o)) {
+        let diff = self.song_diff(s);
+        if let Some(Some(icon)) = song.opponent(&diff).and_then(|o| self.icons.get(o)) {
             let confirm = self.confirm_at.filter(|_| selected).map(|at| self.time - at);
             icon.draw(gfx, x + 160.0, y + 35.0, self.time, confirm);
         }
@@ -2588,7 +2699,7 @@ impl Freeplay {
             }
             self.small_nums.draw(gfx, *d as usize, 99.0, x + shift + i as f32 * 11.0 + temp, y + 88.5, 0.9);
         }
-        let rating = song.ratings.get(self.diff_id()).copied().unwrap_or(0).max(0) as usize;
+        let rating = song.ratings.get(&diff).copied().unwrap_or(0).max(0) as usize;
         let rd = [if rating < 10 { 0 } else { rating / 10 }, rating % 10];
         for (i, d) in rd.iter().enumerate() {
             self.big_nums.draw(gfx, *d, 99.0, x + 466.0 + i as f32 * 30.0, y + 32.0, 0.9);
@@ -2728,7 +2839,7 @@ mod tests {
         assert!(players.unlocked_count() >= 2);
         let registry = SongRegistry::new(&root);
         for c in ["bf", "pico"] {
-            let songs = list_songs(&registry, &players, c);
+            let songs = list_songs(&registry, &players, c, &HashMap::new());
             let names: Vec<String> = songs.iter().map(|s| format!("{}{:?}", s.id, s.charts)).collect();
             println!("{c}: {} songs: {}", songs.len(), names.join(", "));
             assert!(!songs.is_empty());

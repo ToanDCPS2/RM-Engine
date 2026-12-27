@@ -22,7 +22,7 @@ use crate::play::format_thousands;
 use funkin_script::Value;
 
 use super::freeplay::BASE_LEVELS;
-use super::title::MENU_BPM;
+use super::title::{TitleLayout, MENU_BPM};
 use super::{anim, screen_camera, smooth_lerp, MenuAction, Music};
 
 /// `StoryMenuState.DEFAULT_BACKGROUND_COLOR`.
@@ -131,6 +131,9 @@ pub struct StoryMenu {
     bg_images: HashMap<String, Actor>,
     bg_fade: Option<(usize, f32)>,
     arrows: [Actor; 2],
+    lock: Option<Actor>,
+    /// The menu music's tempo.
+    bpm: f64,
     held: [bool; 2],
     diff_sprites: HashMap<String, Actor>,
     /// When the difficulty sprite was rebuilt (its 0.07 s drop-in).
@@ -172,6 +175,10 @@ impl StoryMenu {
         let mut levels = Vec::new();
         for data in datas {
             let Some(inst) = insts.get(&data.id).cloned() else { continue };
+            let locked = data.locked(&scores);
+            if locked && data.hidden_until_unlocked {
+                continue;
+            }
             // No `titleAsset`: the level's name is drawn as text instead.
             let title = match Actor::image(gfx, assets, &data.id, &format!("default:{}", data.title_asset), None, true) {
                 _ if data.title_asset.is_empty() => None,
@@ -229,21 +236,30 @@ impl StoryMenu {
                     _ => Vec::new(),
                 }
             };
-            if !scripts.call_in(None, None, audio, &inst, "isVisible", vec![]).truthy() {
-                continue;
-            }
+            let visible = scripts.call_in(None, None, audio, &inst, "isVisible", vec![]).truthy();
             // "For now, NO erect in story mode": the default difficulties only,
             // unless the level names its own (RM Engine's `difficulties`).
             let offered = list(scripts.call_in(None, None, audio, &inst, "getDifficulties", vec![]));
             let diffs: Vec<String> = match &data.difficulties {
-                Some(own) => own.iter().filter(|d| offered.contains(d)).cloned().collect(),
-                None => offered.into_iter().filter(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str())).collect(),
+                Some(own) if own.iter().any(|d| offered.contains(d)) => own.iter().filter(|d| offered.contains(d)).cloned().collect(),
+                _ => offered.into_iter().filter(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str())).collect(),
             };
-            let names: HashMap<String, Vec<String>> =
-                diffs.iter().map(|d| (d.clone(), list(scripts.call_in(None, None, audio, &inst, "getSongDisplayNames", vec![Value::str(d)])))).collect();
             let songs = list(scripts.call_in(None, None, audio, &inst, "getSongs", vec![]));
-            let title_text = scripts.call_in(None, None, audio, &inst, "getTitle", vec![]).to_string();
-            let unlocked = scripts.call_in(None, None, audio, &inst, "isUnlocked", vec![]).truthy();
+            let mut title_text = scripts.call_in(None, None, audio, &inst, "getTitle", vec![]).to_string();
+            let mut unlocked = scripts.call_in(None, None, audio, &inst, "isUnlocked", vec![]).truthy();
+            let mut visible = visible;
+            let mut names: HashMap<String, Vec<String>> = HashMap::new();
+            // (The week's plain script has the last word.)
+            for d in &diffs {
+                let songs = list(scripts.call_in(None, None, audio, &inst, "getSongDisplayNames", vec![Value::str(d)]));
+                let i = scripts.week_info(audio, &data.id, d, crate::scripting::api_menu::WeekInfo { songs, title: title_text, unlocked, visible });
+                (title_text, unlocked, visible) = (i.title, i.unlocked, i.visible);
+                names.insert(d.clone(), i.songs);
+            }
+            if !visible {
+                continue;
+            }
+            let unlocked = unlocked && !locked;
             let props = match &data.props {
                 serde_json::Value::Array(a) => a
                     .iter()
@@ -347,6 +363,8 @@ impl StoryMenu {
             bg_images,
             bg_fade: None,
             arrows,
+            bpm: TitleLayout::load(assets).bpm.unwrap_or(MENU_BPM),
+            lock: Actor::image(gfx, assets, "lock", "default:storymenu/ui/lock", None, true).ok(),
             held: [false; 2],
             diff_sprites,
             diff_at: 0.0,
@@ -599,7 +617,7 @@ impl StoryMenu {
             a.update(dt);
         }
         // The props bop to freakyMenu (Conductor at the menu BPM).
-        let step = (music_ms / (60_000.0 / MENU_BPM / 4.0)).floor() as i64;
+        let step = (music_ms / (60_000.0 / self.bpm / 4.0)).floor() as i64;
         if let Some(last) = self.last_step {
             if step > last {
                 for s in (last + 1)..=step.min(last + 4) {
@@ -667,13 +685,13 @@ impl StoryMenu {
         let level = &self.levels[self.selected];
 
         // Difficulty arrows (hidden with a single difficulty) and the difficulty sprite.
-        let many = level.diffs.len() > 1;
+        let many = level.diffs.len() > 1 && level.unlocked;
         if many {
             for a in &self.arrows {
                 a.draw(gfx, &cam);
             }
         }
-        if let (Some(spr), Some(normal)) = (self.diff_sprites.get(&self.diff), self.diff_sprites.get(DEFAULT_DIFFICULTY)) {
+        if let (true, Some(spr), Some(normal)) = (level.unlocked, self.diff_sprites.get(&self.diff), self.diff_sprites.get(DEFAULT_DIFFICULTY)) {
             let _ = normal;
             let k = ((self.time - self.diff_at) / 0.07).clamp(0.0, 1.0);
             spr.draw_alpha(gfx, &cam, k);
@@ -699,7 +717,14 @@ impl StoryMenu {
             if l.y > 720.0 || l.y + l.title_h() < BG_Y + BG_H {
                 continue;
             }
-            let alpha = if i == self.selected { 1.0 } else { 0.6 };
+            let alpha = if i == self.selected && l.unlocked { 1.0 } else { 0.6 };
+            // `LevelTitle.lock`: beside a level that isn't open yet.
+            if let (false, Some(lock)) = (l.unlocked, &self.lock) {
+                let w = l.title.as_ref().map_or(480.0, |t| t.size()[0]);
+                let mut at = cam.clone();
+                at.scroll = [-((VIEW_W + w) / 2.0 + 10.0) as f64, -l.y as f64];
+                lock.draw(gfx, &at);
+            }
             match (&l.title, vcr) {
                 (Some(t), _) => t.draw_alpha(gfx, &cam, alpha),
                 // No title image: the level's name, as big as a title.

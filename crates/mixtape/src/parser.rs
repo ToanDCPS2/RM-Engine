@@ -7,7 +7,7 @@ use crate::lexer::{foreign_hint, Lexer, Spanned, StrPiece, Tok};
 
 pub fn parse_module(src: &str) -> Result<Module, Error> {
     let toks = Lexer::new(src, 0, src.len()).tokenize()?;
-    let mut p = Parser { src, toks, pos: 0, no_struct: false };
+    let mut p = Parser { src, toks, pos: 0, no_struct: false, handlers: 0 };
     let mut stmts = Vec::new();
     while !p.at(&Tok::Eof) {
         let s = p.stmt(true)?;
@@ -22,6 +22,18 @@ pub fn parse_module(src: &str) -> Result<Module, Error> {
     Ok(Module { stmts })
 }
 
+/// The function name an `on`/`after` block compiles to: `"on beat#0"`.
+pub fn handler_name(phase: &str, event: &str, n: usize) -> String {
+    format!("{phase} {event}#{n}")
+}
+
+/// Reads a handler function's name back: (phase, event, order).
+pub fn parse_handler_name(name: &str) -> Option<(&str, &str, usize)> {
+    let (phase, rest) = name.split_once(' ')?;
+    let (event, n) = rest.rsplit_once('#')?;
+    Some((phase, event, n.parse().ok()?))
+}
+
 fn block_like(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Block(_) | ExprKind::If(..) | ExprKind::While(..) | ExprKind::Loop(_) | ExprKind::For(..) | ExprKind::Match(..))
 }
@@ -33,6 +45,9 @@ struct Parser<'a> {
     /// In an `if` / `while` / `match` / `for` head, `Name {` starts the body,
     /// not a struct literal (as in Rust).
     no_struct: bool,
+    /// `on`/`after` blocks seen so far (they become functions named
+    /// `on beat#0`, `after note_hit#1`, ...: names no script can write).
+    handlers: usize,
 }
 
 type R<T> = Result<T, Error>;
@@ -130,6 +145,14 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------- statements
 
     fn stmt(&mut self, top: bool) -> R<Stmt> {
+        if let Tok::Ident(w) = self.peek() {
+            if (w == "on" || w == "after") && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::LParen | Tok::LBrace) {
+                if !top {
+                    return Err(Error::new(self.span(), format!("`{w}` blocks go at the top level of a script")).help("move this block out of the function or block it's in"));
+                }
+                return Ok(Stmt::Item(Item::Fn(self.handler_decl()?)));
+            }
+        }
         match self.peek() {
             Tok::Fn if matches!(self.peek_at(1), Tok::Ident(_)) => Ok(Stmt::Item(Item::Fn(self.fn_decl(false)?))),
             Tok::Struct => Ok(Stmt::Item(self.struct_decl()?)),
@@ -141,6 +164,18 @@ impl<'a> Parser<'a> {
             Tok::Ident(w) if foreign_hint(w).is_some() && matches!(w.as_str(), "var" | "const" | "function" | "func" | "def") && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 let h = foreign_hint(w).unwrap_or_default();
                 Err(Error::new(self.span(), format!("`{w}` isn't a Mixtape keyword")).help(h))
+            }
+            // As in Rust, an `if` / `match` / loop statement ends at its
+            // closing brace when a `(` or `[` follows: the next line's
+            // `(a)` isn't a call of the block's value.
+            Tok::If | Tok::While | Tok::Loop | Tok::For | Tok::Match => {
+                let start = self.pos;
+                let e = self.primary()?;
+                if matches!(self.peek(), Tok::LParen | Tok::LBracket) {
+                    return Ok(Stmt::Expr(e));
+                }
+                self.pos = start;
+                Ok(Stmt::Expr(self.expr()?))
             }
             _ => {
                 let _ = top;
@@ -208,6 +243,38 @@ impl<'a> Parser<'a> {
         let body = self.block()?;
         let span = start.to(body.span);
         Ok(FnDecl { name, name_span, params, self_kind, ret, body, span })
+    }
+
+    /// `on beat(e) { ... }` / `after note_hit(e) { ... }` / `on ready { ... }`:
+    /// an event handler, compiled as a top-level function the engine finds
+    /// by its name (see [`handler_name`]).
+    fn handler_decl(&mut self) -> R<FnDecl> {
+        let (phase, start) = self.ident("`on` or `after`")?;
+        let (event, name_span) = self.ident("an event name")?;
+        let mut params = Vec::new();
+        if self.eat(&Tok::LParen) {
+            while !self.at(&Tok::RParen) {
+                let mutable = self.eat(&Tok::Mut);
+                let (pname, span) = self.ident("a parameter name")?;
+                let ty = if self.eat(&Tok::Colon) { Some(self.type_name()?) } else { None };
+                params.push(Param { name: pname, mutable, ty, span });
+                if !self.at(&Tok::RParen) {
+                    self.expect(&Tok::Comma, "`,` or `)`")?;
+                }
+            }
+            self.bump();
+            if params.len() > 1 {
+                return Err(Error::new(name_span, format!("`{phase} {event}` takes one value, the event")).help(format!("write `{phase} {event}(e) {{ ... }}` and read the rest from `e`")));
+            }
+        }
+        if !self.at(&Tok::LBrace) {
+            return Err(self.unexpected("`{` to start the block"));
+        }
+        let body = self.block()?;
+        let span = start.to(body.span);
+        let name = handler_name(&phase, &event, self.handlers);
+        self.handlers += 1;
+        Ok(FnDecl { name, name_span, params, self_kind: SelfKind::None, ret: None, body, span })
     }
 
     fn struct_decl(&mut self) -> R<Item> {
@@ -606,6 +673,11 @@ impl<'a> Parser<'a> {
                             let sp = self.bump().1;
                             Expr { kind: ExprKind::Str(vec![StrPart::Text(k)]), span: sp }
                         }
+                        // Keys may be named like keywords (`#{ loop: true }`).
+                        t if t.is_keyword() && matches!(self.peek_at(1), Tok::Colon) => {
+                            let sp = self.bump().1;
+                            Expr { kind: ExprKind::Str(vec![StrPart::Text(t.text().to_owned())]), span: sp }
+                        }
                         _ => self.expr()?,
                     };
                     self.expect(&Tok::Colon, "`:` between a key and its value")?;
@@ -893,7 +965,7 @@ impl<'a> Parser<'a> {
                 StrPiece::Text(t) => out.push(StrPart::Text(t)),
                 StrPiece::Code(s, e) => {
                     let toks = Lexer::new(self.src, s as usize, e as usize).tokenize()?;
-                    let mut sub = Parser { src: self.src, toks, pos: 0, no_struct: false };
+                    let mut sub = Parser { src: self.src, toks, pos: 0, no_struct: false, handlers: 0 };
                     let expr = sub.expr()?;
                     if !sub.at(&Tok::Eof) {
                         return Err(sub.unexpected("`}` to end the value in the string"));

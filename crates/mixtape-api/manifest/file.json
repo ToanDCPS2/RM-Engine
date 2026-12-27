@@ -1,0 +1,9 @@
+{
+  "namespace": "file",
+  "doc": "Reading the mod's own files.",
+  "items": [
+    {"name": "exists", "kind": "fn", "args": [{"name": "path", "type": "string"}], "type": "bool", "status": "native", "doc": "True if the mod has this file.", "from": {"psych": ["checkFileExists(path)"]}},
+    {"name": "read", "kind": "fn", "args": [{"name": "path", "type": "string"}], "type": "string", "status": "native", "doc": "A text file's contents.", "from": {"psych": ["getTextFromFile(path)"]}},
+    {"name": "list", "kind": "fn", "args": [{"name": "path", "type": "string"}], "type": "list", "status": "native", "doc": "The files in a folder of the mod.", "from": {"psych": ["directoryFileList(path)"]}}
+  ]
+}

@@ -3,7 +3,8 @@
 //!
 //! - containers: MP4 (`mp4`) and Matroska (`matroska-demuxer`);
 //! - video: H.264 (OpenH264, built from source), H.265 (libde265, built from
-//!   source by `de265-sys`) and VP9 (`rusty_vp9`, pure Rust);
+//!   source by `de265-sys`), VP9 (`rusty_vp9`, pure Rust) and AV1 (`rav1d`,
+//!   the Rust port of dav1d);
 //! - audio: AAC (Symphonia) and Vorbis (lewton).
 //!
 //! The file is demuxed up front; the video decodes on a background thread a
@@ -57,12 +58,14 @@ enum Codec {
     H264,
     Hevc,
     Vp9,
+    Av1,
 }
 
 /// A demuxed video track.
 struct Track {
     codec: Codec,
-    /// Parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS), without start codes.
+    /// Parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS), without start codes;
+    /// for AV1, the sequence header.
     params: Vec<Vec<u8>>,
     /// Bytes in each NAL length prefix (H.264 / H.265).
     nal_len: usize,
@@ -109,6 +112,11 @@ fn parse_hvcc(b: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
         i = read_sets(b, i + 3, n, &mut sets)?;
     }
     Some((nal_len, sets))
+}
+
+/// `AV1CodecConfigurationRecord` → its sequence header, if it carries one.
+fn parse_av1c(b: &[u8]) -> Vec<Vec<u8>> {
+    b.get(4..).filter(|o| !o.is_empty()).map(|o| vec![o.to_vec()]).unwrap_or_default()
 }
 
 /// The payload of the first `kind` box inside the top-level `moov` box
@@ -163,9 +171,10 @@ fn demux_mp4(bytes: &[u8]) -> Result<(Track, Option<Pcm>), String> {
             (Codec::H264, nal_len, sets)
         }
         Ok(mp4::MediaType::VP9) => (Codec::Vp9, 0, Vec::new()),
-        _ => match find_in_moov(bytes, b"hvcC").and_then(parse_hvcc) {
-            Some((n, sets)) => (Codec::Hevc, n, sets),
-            None => return Err("video: unsupported video codec".into()),
+        _ => match (find_in_moov(bytes, b"hvcC").and_then(parse_hvcc), find_in_moov(bytes, b"av1C")) {
+            (Some((n, sets)), _) => (Codec::Hevc, n, sets),
+            (None, Some(b)) => (Codec::Av1, 0, parse_av1c(b)),
+            (None, None) => return Err("video: unsupported video codec".into()),
         },
     };
     let count = track.sample_count();
@@ -200,6 +209,7 @@ fn demux_mkv(bytes: &[u8]) -> Result<(Track, Option<Pcm>), String> {
             (Codec::Hevc, n, sets)
         }
         "V_VP9" => (Codec::Vp9, 0, Vec::new()),
+        "V_AV1" => (Codec::Av1, 0, parse_av1c(private)),
         other => return Err(format!("video: unsupported video codec {other}")),
     };
     let video_no = video.track_number().get();
@@ -368,6 +378,7 @@ fn decode(track: Track, tx: SyncSender<Frame>) {
         Codec::H264 => decode_h264(&track, &tx),
         Codec::Hevc => decode_hevc(&track, &tx),
         Codec::Vp9 => decode_vp9(&track, &tx),
+        Codec::Av1 => decode_av1(&track, &tx),
     };
     if let Err(e) = result {
         log::warn!("{e}");
@@ -417,6 +428,114 @@ fn decode_h264(track: &Track, tx: &SyncSender<Frame>) -> DecodeResult {
     }
     Ok(())
 }
+
+fn decode_av1(track: &Track, tx: &SyncSender<Frame>) -> DecodeResult {
+    use rav1d::include::dav1d::{data::Dav1dData, dav1d::Dav1dContext, dav1d::Dav1dSettings, picture::Dav1dPicture};
+    use rav1d::src::lib::*;
+    use std::ptr::NonNull;
+
+    struct Ctx(Option<Dav1dContext>);
+    impl Drop for Ctx {
+        fn drop(&mut self) {
+            // SAFETY: opened below, closed once.
+            unsafe { dav1d_close(Some(NonNull::from(&mut self.0))) };
+        }
+    }
+
+    /// Send every finished picture; `false` once the player is gone.
+    fn drain(ctx: &Ctx, tx: &SyncSender<Frame>) -> bool {
+        loop {
+            let mut pic = Dav1dPicture::default();
+            // SAFETY: `ctx` is open and `pic` is ours to write.
+            if unsafe { dav1d_get_picture(ctx.0, Some(NonNull::from(&mut pic))) }.0 != 0 {
+                return true;
+            }
+            // SAFETY: a picture the decoder just gave us, released right after.
+            let frame = unsafe { picture(&pic) };
+            unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
+            if let Some(f) = frame {
+                if tx.send(f).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    unsafe fn picture(pic: &Dav1dPicture) -> Option<Frame> {
+        let (w, h) = (pic.p.w.max(0) as usize, pic.p.h.max(0) as usize);
+        // Layouts: 0 grey, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+        let (sx, sy) = match pic.p.layout {
+            0 | 1 => (1, 1),
+            2 => (1, 0),
+            _ => (0, 0),
+        };
+        let luma = pic.data[0]?.as_ptr() as *const u8;
+        let chroma = [pic.data[1], pic.data[2]].map(|p| p.map(|p| p.as_ptr() as *const u8));
+        let bits = pic.p.bpc.max(8) as u32;
+        let rgba = yuv_to_rgba(w, h, (sx, sy), |c, x, y| {
+            let (ptr, stride) = match c {
+                0 => (luma, pic.stride[0]),
+                _ => match chroma[c - 1] {
+                    Some(p) => (p, pic.stride[1]),
+                    None => return 128,
+                },
+            };
+            let row = ptr.offset(y as isize * stride);
+            if bits > 8 {
+                ((row as *const u16).add(x).read_unaligned() >> (bits - 8)) as u8
+            } else {
+                *row.add(x)
+            }
+        });
+        Some(Frame { w: w as u32, h: h as u32, rgba })
+    }
+
+    let mut settings = std::mem::MaybeUninit::<Dav1dSettings>::uninit();
+    // SAFETY: `dav1d_default_settings` fills all of it.
+    let mut settings = unsafe {
+        dav1d_default_settings(NonNull::from(&mut settings).cast());
+        settings.assume_init()
+    };
+    settings.n_threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4) as _;
+    let mut ctx = Ctx(None);
+    // SAFETY: both point at live values.
+    if unsafe { dav1d_open(Some(NonNull::from(&mut ctx.0)), Some(NonNull::from(&mut settings))) }.0 != 0 {
+        return Err("video: the AV1 decoder failed to start".into());
+    }
+    for (s, sample) in track.params.iter().chain(&track.samples).enumerate() {
+        let mut data = Dav1dData::default();
+        // SAFETY: `dav1d_data_create` gives a buffer of `sample.len()` bytes, or null.
+        unsafe {
+            let buf = dav1d_data_create(Some(NonNull::from(&mut data)), sample.len());
+            if buf.is_null() {
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len());
+        }
+        while data.sz > 0 {
+            // SAFETY: `data` holds the buffer above until the decoder takes it.
+            let sent = unsafe { dav1d_send_data(ctx.0, Some(NonNull::from(&mut data))) }.0;
+            let left = data.sz;
+            if !drain(&ctx, tx) {
+                unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+                return Ok(());
+            }
+            // Full (EAGAIN) is over once its pictures are out; anything else is a bad frame.
+            if sent != 0 && sent != -EAGAIN {
+                log::debug!("video: AV1 frame {s}: error {sent}");
+                if left > 0 {
+                    unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+                }
+                break;
+            }
+        }
+    }
+    drain(&ctx, tx);
+    Ok(())
+}
+
+/// `EAGAIN` as dav1d gives it, on Windows and Linux alike.
+const EAGAIN: i32 = 11;
 
 fn decode_hevc(track: &Track, tx: &SyncSender<Frame>) -> DecodeResult {
     use de265_sys::*;
@@ -736,6 +855,22 @@ mod tests {
     #[ignore]
     fn decodes_vp9_mp4() {
         decodes("darnellCutscene.mp4");
+    }
+
+    /// The base game has no AV1 video: `RUSTED_MIC_TEST_AV1=<file>` names one.
+    #[test]
+    #[ignore]
+    fn decodes_av1() {
+        let Some(path) = std::env::var_os("RUSTED_MIC_TEST_AV1") else { return };
+        let v = Video::open(std::fs::read(path).unwrap()).unwrap();
+        let (mut n, mut first) = (0, None);
+        while let Ok(f) = v.rx.recv() {
+            assert_eq!(f.rgba.len(), (f.w * f.h * 4) as usize);
+            first.get_or_insert((f.w, f.h));
+            n += 1;
+        }
+        println!("{first:?}, {n} frames at {:.2} fps", v.fps);
+        assert!(n as f64 >= v.duration * v.fps - 5.0, "only {n} frames");
     }
 }
 

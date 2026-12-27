@@ -15,6 +15,7 @@ use crate::audio::Audio;
 use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Gfx, VIEW_H, VIEW_W};
 
+use super::mod_credits::{Did, ModCredits};
 use super::{MenuAction, Music};
 
 const SCREEN_PAD: f32 = 24.0;
@@ -84,6 +85,8 @@ pub struct Credits {
     held_fast: [bool; 2],
     held_pause: bool,
     exiting: bool,
+    /// The mods' people, first.
+    mods: Option<ModCredits>,
 }
 
 /// The system monospace font the original asks for: `Consolas` on Windows,
@@ -136,7 +139,7 @@ fn find_file(dir: &std::path::Path, name: &str, depth: u32) -> Option<std::path:
 }
 
 /// Greedy word wrap to `width` px (`FlxText.fieldWidth` minus its gutters).
-fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec<String> {
+pub(super) fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut cur = String::new();
@@ -156,7 +159,7 @@ fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec
 
 /// `CreditsDataHandler.CREDITS_DATA` as JSON: `data/credits.json`, or the fallback.
 pub fn credits_json(assets: &Assets) -> serde_json::Value {
-    let path = assets.root().join("data").join("credits.json");
+    let path = assets.data_dir().join("credits.json");
     let data = funkin_core::vfs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<CreditsData>(&s).map_err(|e| log::warn!("credits.json: {e}")).ok())
@@ -205,11 +208,20 @@ impl Credits {
                 y += FONT_SIZE * 2.5;
             }
         }
-        Self { regular, bold, lines, scroll: VIEW_H, held_fast: [false; 2], held_pause: false, exiting: false }
+        Self { regular, bold, lines, scroll: VIEW_H, held_fast: [false; 2], held_pause: false, exiting: false, mods: ModCredits::new(gfx, assets) }
     }
 
-    /// `FunkinSound.playMusic('freeplayRandom')`, faded in over 6 s to 0.8.
-    pub fn start_music(audio: &Audio, assets: &Assets, music: &mut Music) {
+    /// The first texture that goes when the credits close.
+    pub fn tex_mark(&self) -> Option<usize> {
+        self.mods.as_ref().map(|m| m.tex_mark)
+    }
+
+    /// `FunkinSound.playMusic('freeplayRandom')`, faded in over 6 s to 0.8
+    /// (the menu's own music stays for the mods' list).
+    pub fn start_music(&self, audio: &Audio, assets: &Assets, music: &mut Music) {
+        if self.mods.is_some() {
+            return;
+        }
         if music.play_menu(audio, assets, "freeplayRandom", true) {
             music.fade(0.0, 0.8, 6.0);
         }
@@ -221,7 +233,17 @@ impl Credits {
 
     /// Key presses and releases: Enter/Space speed up, Shift or Pause stop it,
     /// Back leaves.
-    pub fn key(&mut self, code: KeyCode, menu: Option<KeyCode>, is_pause: bool, pressed: bool) -> MenuAction {
+    pub fn key(&mut self, code: KeyCode, menu: Option<KeyCode>, is_pause: bool, pressed: bool, shift: bool, audio: &Audio) -> MenuAction {
+        if pressed && matches!(menu, Some(KeyCode::Escape | KeyCode::Backspace)) {
+            return self.exit();
+        }
+        if let Some(m) = self.mods.as_mut() {
+            if pressed && matches!(m.key(menu, audio, shift), Did::Game) {
+                self.mods = None;
+                return MenuAction::CreditsScroll;
+            }
+            return MenuAction::None;
+        }
         match code {
             KeyCode::Enter | KeyCode::NumpadEnter => self.held_fast[0] = pressed,
             KeyCode::Space => self.held_fast[1] = pressed,
@@ -229,9 +251,6 @@ impl Credits {
         }
         if is_pause {
             self.held_pause = pressed;
-        }
-        if pressed && matches!(menu, Some(KeyCode::Escape | KeyCode::Backspace)) {
-            return self.exit();
         }
         MenuAction::None
     }
@@ -244,6 +263,10 @@ impl Credits {
     }
 
     pub fn update(&mut self, dt: f32, shift: bool) -> MenuAction {
+        if let Some(m) = &mut self.mods {
+            m.update(dt);
+            return MenuAction::None;
+        }
         let speed = if self.held_fast.iter().any(|&h| h) {
             SCROLL_FAST_SPEED
         } else if self.held_pause || shift {
@@ -266,6 +289,9 @@ impl Credits {
     }
 
     pub fn draw(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>) {
+        if let Some(m) = &self.mods {
+            return m.draw(gfx, vcr);
+        }
         gfx.begin([0.0, 0.0, 0.0, 1.0]);
         for l in &self.lines {
             let y = self.scroll + l.y;

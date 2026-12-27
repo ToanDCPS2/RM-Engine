@@ -23,6 +23,7 @@ pub struct Frame {
     pub rotated: bool,
 }
 
+#[derive(Clone)]
 pub struct Atlas {
     pub texture: TexId,
     pub frames: Vec<Frame>,
@@ -100,14 +101,14 @@ impl Atlas {
         let mut idx: Vec<usize> = (0..self.frames.len())
             .filter(|&i| self.frames[i].name.starts_with(prefix))
             .collect();
-        // Numeric order when every match is `prefix` + a number (packer names
-        // like `idle spirit_10` aren't zero-padded); otherwise name order.
-        let number = |i: usize| self.frames[i].name[prefix.len()..].parse::<u64>().ok();
-        if idx.iter().all(|&i| number(i).is_some()) {
-            idx.sort_by_key(|&i| number(i));
-        } else {
-            idx.sort_by(|&a, &b| self.frames[a].name.cmp(&self.frames[b].name));
-        }
+        // `FlxFrame.sort`: by the number right after the prefix. Names with
+        // something else there (`car_frame_10` for `car_`) all count as 0, and
+        // stay in the order the file lists them.
+        idx.sort_by_key(|&i| {
+            let rest = self.frames[i].name[prefix.len()..].trim_start();
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..digits].parse::<u64>().unwrap_or(0)
+        });
         Anim { frames: idx }
     }
 

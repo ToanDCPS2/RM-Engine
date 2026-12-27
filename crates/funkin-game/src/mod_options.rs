@@ -428,3 +428,104 @@ pub fn num_text(v: f64, decimals: usize, pct: bool) -> String {
         s
     }
 }
+
+/// The mods' `settings.json` files: a list of options, each
+/// `{ "id", "name", "description", "type", "default", ... }`, with `type`
+/// one of `bool`, `int`, `float` (with `min`, `max`, `step`, `decimals`,
+/// `format`: `%v` is the number), `percent` (0 to 1) and `choice` (with
+/// `options`). They're on the options screen, and scripts read them with
+/// `mod.setting(id)`.
+fn settings_files() -> Vec<(std::path::PathBuf, Vec<serde_json::Value>)> {
+    funkin_core::vfs::mods()
+        .into_iter()
+        .filter_map(|m| {
+            let t = std::fs::read_to_string(m.join("settings.json")).ok()?;
+            match serde_json::from_str::<Vec<serde_json::Value>>(&t) {
+                Ok(l) => Some((m.to_path_buf(), l)),
+                Err(e) => {
+                    log::warn!("{}: {e}", m.join("settings.json").display());
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+fn setting_key(dir: &std::path::Path, id: &str) -> Value {
+    Value::from(format!("setting:{}:{id}", dir.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
+}
+
+fn saved(key: &Value) -> Option<Value> {
+    match crate::scripting::save_instance().field("modOptions") {
+        Some(Value::Map(m)) => m.borrow().get(key).cloned(),
+        _ => None,
+    }
+}
+
+/// `mod.setting(id)`: what the player chose, else the option's default.
+pub fn setting(id: &str) -> Option<Value> {
+    settings_files().into_iter().find_map(|(dir, list)| {
+        let o = list.into_iter().find(|o| o["id"] == id)?;
+        Some(saved(&setting_key(&dir, id)).unwrap_or_else(|| crate::scripting::json_to_value(&o["default"])))
+    })
+}
+
+/// Put the mods' `settings.json` options on the options screen.
+pub fn add_settings(reg: &Reg) {
+    for (dir, list) in settings_files() {
+        reg.borrow_mut().current = crate::scripting::mod_title(&dir).unwrap_or_default();
+        for o in list {
+            let Some(id) = o["id"].as_str() else { continue };
+            let key = setting_key(&dir, id);
+            let now = saved(&key).unwrap_or_else(|| crate::scripting::json_to_value(&o["default"]));
+            let num = |k: &str, d: f64| o[k].as_f64().unwrap_or(d);
+            let ty = o["type"].as_str().unwrap_or("bool").to_owned();
+            let (kind, format) = match ty.as_str() {
+                "bool" => (ModPrefKind::Check(now.truthy()), None),
+                "int" | "float" | "percent" => {
+                    let pct = ty == "percent";
+                    let k = if pct { 100.0 } else { 1.0 };
+                    let (min, max) = (num("min", 0.0) * k, num("max", 1.0) * k);
+                    let step = if pct { num("step", 0.05) * 100.0 } else { num("step", if ty == "int" { 1.0 } else { 0.1 }) };
+                    let decimals = if ty == "float" { num("decimals", 1.0).clamp(0.0, 6.0) as usize } else { 0 };
+                    let format = o["format"].as_str().filter(|f| f.contains("%v")).map(str::to_owned);
+                    (ModPrefKind::Num { v: (now.f() * k).clamp(min.min(max), max.max(min)), min, max, step, decimals, pct, format: Value::Null }, format)
+                }
+                "choice" => {
+                    let keys: Vec<String> = o["options"].as_array().map(|a| a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect()).unwrap_or_default();
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let cur = keys.iter().position(|k| *k == now.to_string()).unwrap_or(0);
+                    (ModPrefKind::Enum { values: keys.iter().map(|k| Value::str(k)).collect(), keys, cur }, None)
+                }
+                _ => continue,
+            };
+            let kind = match (kind, format) {
+                (ModPrefKind::Num { v, min, max, step, decimals, pct, .. }, Some(f)) => {
+                    let show = Value::native(move |_, _, _, a| Ok(Value::from(f.replace("%v", &num_text(arg(&a, 0).f(), decimals, false)))));
+                    ModPrefKind::Num { v, min, max, step, decimals, pct, format: show }
+                }
+                (k, _) => k,
+            };
+            let change = Value::native(move |interp, host, _, a| {
+                let v = match (ty.as_str(), a.last()) {
+                    (_, None) => return Ok(Value::Null),
+                    ("percent", Some(v)) => Value::Float(v.f() / 100.0),
+                    ("int", Some(v)) => Value::Int(v.f().round() as i64),
+                    (_, Some(v)) => v.clone(),
+                };
+                let save = crate::scripting::save_instance();
+                if let Some(Value::Map(m)) = save.field("modOptions") {
+                    m.borrow_mut().set(key.clone(), v);
+                }
+                if let Some(flush) = save.field("flush") {
+                    interp.call(host, &flush, vec![])?;
+                }
+                Ok(Value::Null)
+            });
+            reg.borrow_mut().push(ModPref { name: o["name"].as_str().unwrap_or(id).to_owned(), desc: o["description"].as_str().unwrap_or_default().to_owned(), kind, callback: change, shown: None });
+        }
+    }
+    reg.borrow_mut().current.clear();
+}

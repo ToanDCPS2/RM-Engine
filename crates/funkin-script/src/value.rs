@@ -158,7 +158,11 @@ impl Value {
         }
     }
     pub fn f(&self) -> f64 {
-        self.as_f64().unwrap_or(0.0)
+        match self {
+            // Text with a number in it (an event's value) counts as the number.
+            Value::Str(s) => s.trim().parse().unwrap_or(0.0),
+            v => v.as_f64().unwrap_or(0.0),
+        }
     }
     pub fn i(&self) -> i64 {
         match self {

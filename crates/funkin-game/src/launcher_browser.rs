@@ -2,7 +2,8 @@
 //! Codename Engine mod sections, searchable, with a details pop-up (screenshots, description,
 //! credits, files, an "Open on GameBanana" button) and Install, which
 //! downloads, converts and installs the mod (see [`crate::install`]).
-//! A Favourites tab keeps the mods the player starred (saved in the data
+//! Recommended Mods lists the ones checked against their original engine
+//! (`recommended_mods.json`). A Favourites tab keeps the mods the player starred (saved in the data
 //! folder), and a link box opens a mod straight from its GameBanana link.
 //!
 //! Network work runs on threads; results come back through channels polled
@@ -24,11 +25,15 @@ use crate::install::{self, Install, Installed, Outcome};
 
 /// The sections: (GameBanana category, tab name).
 const SECTIONS: [(u32, &str); 3] = [(gb::PSYCH_CATEGORY, "Psych Engine"), (gb::VSLICE_CATEGORY, "V-Slice"), (gb::CODENAME_CATEGORY, "Codename")];
-/// The tabs: the sections, then the player's favourites.
-const TABS: [&str; 5] = [SECTIONS[0].1, SECTIONS[1].1, SECTIONS[2].1, "Favourites", "Installed"];
-const FAVS: usize = 3;
+/// The tabs: the sections, the recommended mods, then the player's favourites.
+const TABS: [&str; 6] = [SECTIONS[0].1, SECTIONS[1].1, SECTIONS[2].1, "Recommended Mods", "Favourites", "Installed"];
+/// Each tab's left edge and width.
+const TAB_X: [(f32, f32); 6] = [(0.0, 98.0), (102.0, 66.0), (172.0, 84.0), (260.0, 148.0), (412.0, 100.0), (516.0, 88.0)];
+/// Mods tested and found to work fully, or nearly so with minor issues (`recommended_mods.json`).
+const RECS: usize = 3;
+const FAVS: usize = 4;
 /// The mods installed from GameBanana (from their install records).
-const INST: usize = 4;
+const INST: usize = 5;
 /// Where the favourites are kept, in the data folder.
 pub(super) const FAV_FILE: &str = "gamebanana_favourites.json";
 /// New: the browser's own choices (columns, hidden words), in the data folder.
@@ -76,6 +81,20 @@ fn save_prefs(words: &str) {
         log::warn!("{}: {e}", p.display());
     }
 }
+/// The banner over the recommended mods.
+const BANNER_H: f32 = 66.0;
+
+/// The recommended mods as listed here (their cards fill in from GameBanana).
+fn recommended() -> Vec<ModSummary> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("recommended_mods.json")).unwrap_or_default();
+    list.iter()
+        .filter_map(|m| {
+            let text = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            Some(ModSummary { id: m.get("id")?.as_u64()?, name: text("name"), submitter: text("submitter"), category: text("engine"), has_files: true, ..ModSummary::default() })
+        })
+        .collect()
+}
+
 /// The footer: a line of text, then the link box.
 const FOOT_H: f32 = 84.0;
 const GOLD: Color = [0.96, 0.78, 0.30, 1.0];
@@ -225,6 +244,24 @@ impl Section {
         Section { local: true, all, ..Section::new(0, TABS[FAVS]) }
     }
 
+    fn recommended() -> Self {
+        Section { local: true, all: recommended(), ..Section::new(0, TABS[RECS]) }
+    }
+
+    /// Fetch the recommended mods' cards (pictures, likes, versions), once.
+    fn fetch_cards(&mut self) {
+        let (tx, rx) = channel();
+        let list = self.all.clone();
+        let spawned = std::thread::Builder::new().name("gb-recommended".into()).spawn(move || {
+            // A mod that can't be reached keeps the name it's listed under.
+            let mods = list.into_iter().map(|m| gb::profile(m.id).map_or(m, |p| card_of(&p))).collect::<Vec<_>>();
+            let _ = tx.send(Ok(Page { total: mods.len() as u64, complete: true, mods }));
+        });
+        if spawned.is_ok() {
+            self.loading = Some(rx);
+        }
+    }
+
     fn installed(all: Vec<ModSummary>) -> Self {
         Section { local: true, all, ..Section::new(0, TABS[INST]) }
     }
@@ -266,7 +303,9 @@ impl Section {
         self.error = None;
         self.scroll = 0.0;
         self.applied = self.query.trim().to_owned();
-        self.loading = None;
+        if !self.local {
+            self.loading = None;
+        }
         if self.local {
             let q = self.applied.to_lowercase();
             self.mods = self.all.iter().filter(|m| (q.is_empty() || m.name.to_lowercase().contains(&q)) && !hidden_by_words(m)).cloned().collect();
@@ -302,6 +341,13 @@ impl Section {
     fn poll(&mut self) {
         if let Some(rx) = &self.loading {
             match rx.try_recv() {
+                Ok(Ok(page)) if self.local => {
+                    self.loading = None;
+                    self.all = page.mods;
+                    let scroll = self.scroll;
+                    self.reload();
+                    self.scroll = scroll;
+                }
                 Ok(Ok(page)) => {
                     for m in page.mods {
                         if !hidden_by_words(&m) && !self.mods.iter().any(|x| x.id == m.id) {
@@ -396,6 +442,12 @@ struct Detail {
     lists: HashMap<u64, ListState>,
     run: Option<Run>,
     done: Option<Done>,
+    /// Off-site files being asked about: (row's id, what it turned out to be).
+    offsite: Option<Receiver<(u64, Vec<gb::GbFile>)>>,
+    /// Rows still being asked about.
+    asking: HashSet<u64>,
+    /// Showing the disclaimer for an off-site file.
+    warn: bool,
 }
 
 impl Detail {
@@ -421,6 +473,95 @@ impl Detail {
             lists: HashMap::new(),
             run: None,
             done: None,
+            offsite: None,
+            asking: HashSet::new(),
+            warn: false,
+        }
+    }
+
+    /// What the "Open on..." button says and opens: the mod's page, or the
+    /// off-site file being asked about or that couldn't be had.
+    fn page(&self) -> (String, String) {
+        let stuck = self.warn || matches!(self.done, Some(Done::Failed(_))) || self.file().is_some_and(|f| !f.problem.is_empty());
+        match self.file().and_then(|f| f.offsite.as_ref()).filter(|_| stuck) {
+            Some(l) => (format!("Open on {}", l.host.label()), l.page()),
+            None => ("Open on GameBanana".to_owned(), gb::mod_page(self.summary.id)),
+        }
+    }
+
+    /// Look up the MediaFire and Google Drive rows (names, sizes, what's in
+    /// a folder), a few at a time.
+    fn ask_offsite(&mut self, rows: Vec<gb::GbFile>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.asking.extend(rows.iter().map(|f| f.id));
+        let (tx, rx) = channel();
+        let queue = Arc::new(std::sync::Mutex::new(VecDeque::from(rows)));
+        for _ in 0..4 {
+            let (tx, queue) = (tx.clone(), queue.clone());
+            let _ = std::thread::Builder::new().name("gb-offsite".into()).spawn(move || loop {
+                let Some(row) = queue.lock().unwrap().pop_front() else { return };
+                if tx.send((row.id, gb::offsite::look_up(&row))).is_err() {
+                    return;
+                }
+            });
+        }
+        self.offsite = Some(rx);
+    }
+
+    /// Links found inside a download: list the ones that can be installed.
+    fn add_offsite(&mut self, links: &[String]) -> bool {
+        let Some(p) = self.profile.as_mut() else { return false };
+        let mut rows = gb::offsite::rows(links.iter().map(|l| (l.clone(), "linked inside the download".to_owned())));
+        rows.retain(|r| !p.files.iter().any(|f| f.id == r.id));
+        if rows.is_empty() {
+            return false;
+        }
+        p.files.extend(rows.iter().cloned());
+        // (An earlier look-up still going would be dropped with its channel.)
+        let mut ask = rows;
+        ask.extend(p.files.iter().filter(|f| self.asking.contains(&f.id)).cloned());
+        self.ask_offsite(ask);
+        true
+    }
+
+    fn poll_offsite(&mut self) {
+        let Some(rx) = &self.offsite else { return };
+        let mut got = Vec::new();
+        let ended = loop {
+            match rx.try_recv() {
+                Ok(x) => got.push(x),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        if ended {
+            self.offsite = None;
+            self.asking.clear();
+        }
+        let picked = self.file().map(|f| f.id);
+        let Some(p) = self.profile.as_mut() else { return };
+        for (id, files) in got {
+            self.asking.remove(&id);
+            let Some(at) = p.files.iter().position(|f| f.id == id) else { continue };
+            // (A folder's file may also be linked by itself.)
+            let first = files.first().map(|f| f.id);
+            let fresh: Vec<gb::GbFile> = files.into_iter().filter(|f| f.id == id || !p.files.iter().any(|g| g.id == f.id)).collect();
+            p.files.splice(at..=at, fresh);
+            let want = if picked == Some(id) { first } else { picked };
+            self.file = p.files.iter().position(|f| Some(f.id) == want).unwrap_or(self.file).min(p.files.len().saturating_sub(1));
+        }
+        // The picked one can't be installed: start on one that can.
+        let good = |f: &gb::GbFile| f.offsite.as_ref().is_none_or(|l| !l.folder && f.problem.is_empty() && gb::offsite::is_archive(&f.name));
+        if ended && !self.warn && self.run.is_none() && !p.files.get(self.file).is_some_and(good) {
+            if let Some(i) = p.files.iter().position(good) {
+                self.file = i;
+            }
+        }
+        self.files_scroll = self.files_scroll.min(p.files.len().saturating_sub(FILE_ROWS));
+        if ended && !self.warn && self.run.is_none() {
+            self.leave_note();
         }
     }
 
@@ -463,7 +604,7 @@ impl Detail {
                     body.push((group.clone(), Style::Dim));
                 }
                 for (name, role) in people {
-                    body.push((if role.is_empty() { name.clone() } else { format!("{name} — {role}") }, Style::Text));
+                    body.push((if role.is_empty() { name.clone() } else { format!("{name} - {role}") }, Style::Text));
                 }
             }
         }
@@ -480,7 +621,7 @@ impl Detail {
             }
         }
         if !p.mirrors.is_empty() {
-            body.push(("Other download links (RM Engine doesn't use these)".to_owned(), Style::Head));
+            body.push(("Other download links".to_owned(), Style::Head));
             for (url, desc) in &p.mirrors {
                 body.push((if desc.is_empty() { url.clone() } else { format!("{desc}: {url}") }, Style::Dim));
             }
@@ -491,14 +632,16 @@ impl Detail {
         self.body = body;
         self.file = p.default_file().unwrap_or(0);
         self.files_scroll = self.file.saturating_sub(FILE_ROWS - 1);
+        let offsite = p.files.iter().filter(|f| f.offsite.is_some()).cloned().collect();
         self.profile = Some(p);
+        self.ask_offsite(offsite);
         self.check_file();
     }
 
     /// Ask GameBanana what's inside the picked file (once per file).
     fn check_file(&mut self) {
         let Some(f) = self.profile.as_ref().and_then(|p| p.files.get(self.file)) else { return };
-        if self.lists.contains_key(&f.id) {
+        if f.offsite.is_some() || self.lists.contains_key(&f.id) {
             return;
         }
         if !f.has_contents {
@@ -526,6 +669,22 @@ impl Detail {
             return (format!("This mod is for {game}, not Friday Night Funkin'."), BAD, false);
         }
         let Some(f) = self.file() else { return ("This mod has no files to download on GameBanana.".into(), WARN, false) };
+        if let Some(l) = &f.offsite {
+            let host = l.host.label();
+            if self.asking.contains(&f.id) {
+                return (format!("Asking {host} about this file…"), DIM, false);
+            }
+            if !f.problem.is_empty() {
+                return (format!("Can't download this from {host}: {}.", f.problem.trim_end_matches('.')), WARN, false);
+            }
+            if l.folder {
+                return (format!("This {host} folder has nothing to install."), WARN, false);
+            }
+            if !gb::offsite::is_archive(&f.name) {
+                return ("This isn't a mod's zip, rar or 7z, so there's nothing to install.".into(), WARN, false);
+            }
+            return (format!("Hosted on {host}, not GameBanana: not moderated by GameBanana staff or checked for viruses or malware."), WARN, true);
+        }
         if f.flagged() {
             return (format!("GameBanana's virus scan flagged this file ({}).", f.analysis_text), BAD, false);
         }
@@ -564,6 +723,8 @@ impl Detail {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        self.poll_offsite();
+        let waiting = matches!(self.file().and_then(|f| self.lists.get(&f.id)), Some(ListState::Loading(_)));
         for state in self.lists.values_mut() {
             if let ListState::Loading(rx) = state {
                 match rx.try_recv() {
@@ -573,12 +734,32 @@ impl Detail {
                 }
             }
         }
+        // The upload turned out to be only a note saying where the mod is.
+        if waiting && !self.warn && self.run.is_none() {
+            self.leave_note();
+        }
+    }
+
+    /// Something here can be installed from MediaFire or Google Drive, as
+    /// far as is known.
+    fn installable_offsite(&self) -> Option<usize> {
+        let p = self.profile.as_ref()?;
+        p.files.iter().position(|f| f.offsite.as_ref().is_some_and(|l| !l.folder) && f.problem.is_empty() && !self.asking.contains(&f.id) && gb::offsite::is_archive(&f.name))
+    }
+
+    /// The picked upload is only a note: pick the file it's about.
+    fn leave_note(&mut self) {
+        let note = self.file().and_then(|f| self.lists.get(&f.id)).is_some_and(|l| matches!(l, ListState::Ready(Verdict::Elsewhere)));
+        if let (true, Some(i)) = (note, self.installable_offsite()) {
+            self.file = i;
+            self.files_scroll = self.files_scroll.clamp((i + 1).saturating_sub(FILE_ROWS), i);
+        }
     }
 }
 
 pub(super) struct Browser {
     section: usize,
-    sections: [Section; 5],
+    sections: [Section; 6],
     /// The open mod whose Uninstall was clicked once (a second click uninstalls it).
     uninstall_armed: Option<u64>,
     /// Typing goes to the link box (else to the search).
@@ -620,6 +801,7 @@ impl Browser {
                 Section::new(SECTIONS[0].0, SECTIONS[0].1),
                 Section::new(SECTIONS[1].0, SECTIONS[1].1),
                 Section::new(SECTIONS[2].0, SECTIONS[2].1),
+                Section::recommended(),
                 Section::favourites(load_favourites()),
                 Section::installed(installed_list(&install::installed())),
             ],
@@ -666,23 +848,29 @@ impl Browser {
     // --- Layout. ---
 
     fn section_rect(i: usize) -> [f32; 4] {
-        [PANEL_X + 12.0 + i as f32 * 99.0, TOP + 10.0, 95.0, 32.0]
+        [PANEL_X + 12.0 + TAB_X[i].0, TOP + 10.0, TAB_X[i].1, 32.0]
     }
 
     fn search_rect() -> [f32; 4] {
-        [PANEL_X + 512.0, TOP + 10.0, 240.0, 32.0]
+        [PANEL_X + 626.0, TOP + 10.0, 190.0, 32.0]
     }
 
     fn sort_rect() -> [f32; 4] {
-        [PANEL_X + 764.0, TOP + 10.0, 160.0, 32.0]
+        [PANEL_X + 826.0, TOP + 10.0, 150.0, 32.0]
     }
 
     fn kind_rect() -> [f32; 4] {
-        [PANEL_X + 936.0, TOP + 10.0, 268.0, 32.0]
+        [PANEL_X + 986.0, TOP + 10.0, PANEL_W - 986.0 - 12.0, 32.0]
     }
 
-    fn list_rect() -> [f32; 4] {
-        [PANEL_X + 8.0, TOP + HEAD, PANEL_W - 16.0, PANEL_H - HEAD - FOOT_H]
+    /// Where a tab's cards go (the recommended ones have a banner over them).
+    fn list_rect(section: usize) -> [f32; 4] {
+        let top = if section == RECS { BANNER_H + 8.0 } else { 0.0 };
+        [PANEL_X + 8.0, TOP + HEAD + top, PANEL_W - 16.0, PANEL_H - HEAD - FOOT_H - top]
+    }
+
+    fn banner_rect() -> [f32; 4] {
+        [PANEL_X + 8.0, TOP + HEAD + 4.0, PANEL_W - 16.0, BANNER_H]
     }
 
     /// The footer's link box and its Open button.
@@ -717,17 +905,17 @@ impl Browser {
 
     fn card_w() -> f32 {
         let n = cols() as f32;
-        (Self::list_rect()[2] - GAP * (n - 1.0)) / n
+        (Self::list_rect(0)[2] - GAP * (n - 1.0)) / n
     }
 
     fn card_rect(&self, i: usize) -> [f32; 4] {
-        let l = Self::list_rect();
+        let l = Self::list_rect(self.section);
         let (col, row) = ((i % cols()) as f32, (i / cols()) as f32);
         [l[0] + col * (Self::card_w() + GAP), l[1] + 4.0 + row * (CARD_H + GAP) - self.cur().scroll, Self::card_w(), CARD_H]
     }
 
     fn retry_rect() -> [f32; 4] {
-        let l = Self::list_rect();
+        let l = Self::list_rect(0);
         [l[0] + l[2] / 2.0 - 70.0, l[1] + 120.0, 140.0, 38.0]
     }
 
@@ -776,9 +964,9 @@ impl Browser {
                 return rect_in(install, m).then_some(BHit::Cancel).or(Some(BHit::Inside));
             }
             if rect_in(close, m) {
-                return Some(BHit::Close);
+                return Some(if d.warn { BHit::Back } else { BHit::Close });
             }
-            if d.done.is_none() && self.installed.contains_key(&d.summary.id) && rect_in(Self::uninstall_rect(), m) {
+            if d.done.is_none() && !d.warn && self.installed.contains_key(&d.summary.id) && rect_in(Self::uninstall_rect(), m) {
                 return Some(BHit::Uninstall);
             }
             if rect_in(install, m) {
@@ -804,7 +992,7 @@ impl Browser {
                         return Some(BHit::Next);
                     }
                 }
-                if d.done.is_none() {
+                if d.done.is_none() && !d.warn {
                     for i in 0..p.files.len() {
                         if self.file_rect(i).is_some_and(|r| rect_in(r, m)) {
                             return Some(BHit::File(i));
@@ -844,7 +1032,7 @@ impl Browser {
         if s.error.is_some() && rect_in(Self::retry_rect(), m) {
             return Some(BHit::Retry);
         }
-        if rect_in(Self::list_rect(), m) {
+        if rect_in(Self::list_rect(self.section), m) {
             for i in 0..s.mods.len() {
                 if rect_in(self.card_rect(i), m) {
                     return Some(BHit::Card(i));
@@ -863,6 +1051,9 @@ impl Browser {
                 self.section = i;
                 if !self.cur().started {
                     self.cur_mut().reload();
+                    if i == RECS {
+                        self.cur_mut().fetch_cards();
+                    }
                 }
             }
             BHit::Inside => {}
@@ -881,8 +1072,8 @@ impl Browser {
             BHit::Columns => {
                 COLS.store(cols() % 4 + 1, std::sync::atomic::Ordering::Relaxed);
                 save_prefs(&self.words);
-                let h = Self::list_rect()[3];
-                for s in &mut self.sections {
+                for (i, s) in self.sections.iter_mut().enumerate() {
+                    let h = Self::list_rect(i)[3];
                     s.scroll = s.scroll.min((s.content_h() - h + 8.0).max(0.0));
                 }
             }
@@ -923,7 +1114,7 @@ impl Browser {
             }
             BHit::OpenPage => {
                 if let Some(d) = &self.detail {
-                    crate::menus::main_menu::open_url(&gb::mod_page(d.summary.id));
+                    crate::menus::main_menu::open_url(&d.page().1);
                 }
             }
             BHit::Prev | BHit::Next => {
@@ -951,6 +1142,7 @@ impl Browser {
             BHit::Back => {
                 if let Some(d) = self.detail.as_mut() {
                     d.done = None;
+                    d.warn = false;
                 }
             }
             BHit::CopyLink(k) => {
@@ -1064,7 +1256,7 @@ impl Browser {
         if favs.started {
             let scroll = favs.scroll;
             favs.reload();
-            favs.scroll = scroll.min((favs.content_h() - Self::list_rect()[3] + 8.0).max(0.0));
+            favs.scroll = scroll.min((favs.content_h() - Self::list_rect(FAVS)[3] + 8.0).max(0.0));
         }
     }
 
@@ -1079,6 +1271,12 @@ impl Browser {
         if !ok {
             return;
         }
+        // A file GameBanana hasn't checked: the disclaimer comes first.
+        if f.offsite.is_some() && !d.warn {
+            d.warn = true;
+            return;
+        }
+        d.warn = false;
         let st = Arc::new(Install::default());
         let (st2, f2) = (st.clone(), f.clone());
         match std::thread::Builder::new().name("mod-install".into()).spawn(move || install::run(&p, &f2, &root, &st2)) {
@@ -1102,8 +1300,9 @@ impl Browser {
             }
             return;
         }
+        let h = Self::list_rect(self.section)[3];
         let s = self.cur_mut();
-        let max = (s.content_h() - Self::list_rect()[3] + 8.0).max(0.0);
+        let max = (s.content_h() - h + 8.0).max(0.0);
         s.scroll = (s.scroll - notches * (CARD_H + GAP) * 0.75).clamp(0.0, max);
     }
 
@@ -1113,6 +1312,7 @@ impl Browser {
         if self.detail.is_some() {
             let running = self.installing();
             match code {
+                KeyCode::Escape if self.detail.as_ref().is_some_and(|d| d.warn) => self.click(BHit::Back),
                 KeyCode::Escape if !running => self.detail = None,
                 KeyCode::ArrowLeft => self.click(BHit::Prev),
                 KeyCode::ArrowRight => self.click(BHit::Next),
@@ -1292,13 +1492,13 @@ impl Browser {
             }
         }
         // More as the end of the list comes into view.
-        let list_h = Self::list_rect()[3];
+        let list_h = Self::list_rect(self.section)[3];
         let s = self.cur_mut();
         if s.started && s.scroll + list_h > s.content_h() - 2.0 * (CARD_H + GAP) {
             s.load_more();
         }
         if visible && self.detail.is_none() {
-            let l = Self::list_rect();
+            let l = Self::list_rect(self.section);
             let first = ((self.cur().scroll / (CARD_H + GAP)).floor() as usize) * cols();
             let last = (((self.cur().scroll + l[3]) / (CARD_H + GAP)).ceil() as usize + 1) * cols();
             let urls: Vec<String> = self.cur().mods.iter().skip(first).take(last.saturating_sub(first)).filter(|m| !m.hidden).filter_map(|m| m.image.as_ref()?.url_for(THUMB_W).map(str::to_owned)).collect();
@@ -1376,6 +1576,12 @@ impl Browser {
                         Some(Done::Failed(e))
                     }
                 };
+                // A download that was only links: the ones RM Engine can use
+                // join the files list.
+                if let Some(Done::NotAMod { links, .. }) = &d.done {
+                    let links = links.clone();
+                    d.add_offsite(&links);
+                }
                 if self.changed {
                     if let Some(Done::Installed { folders, .. }) = &d.done {
                         let json = summary_json(&d.summary);
@@ -1398,13 +1604,12 @@ impl Browser {
         outline(gfx, [PANEL_X, TOP, PANEL_W, PANEL_H], 1.0, [1.0, 1.0, 1.0, 0.08]);
         for (i, name) in TABS.iter().enumerate() {
             let r = Self::section_rect(i);
-            let n = self.sections[i].all.len();
-            let name = if self.sections[i].local && n > 0 { format!("{name} ({n})") } else { (*name).to_owned() };
-            let name = ui.fit(gfx, true, &name, 14.0, r[2] - 8.0);
+            let name = ui.fit(gfx, true, name, 14.0, r[2] - 8.0);
             ui.button(gfx, r, &name, 14.0, hot == Some(BHit::Section(i)), i == self.section);
         }
         // The search box (takes what's typed unless the link box has it).
         let placeholder = match self.section {
+            RECS => "Search recommended…",
             FAVS => "Search favourites…",
             INST => "Search installed mods…",
             _ => "Search by name…",
@@ -1414,6 +1619,8 @@ impl Browser {
             let n = s.all.len();
             let t = match (self.section, n) {
                 (_, 0) => String::new(),
+                (RECS, 1) => "1 mod checked so far".to_owned(),
+                (RECS, n) => format!("{n} mods checked so far"),
                 (INST, 1) => "1 mod installed from GameBanana".to_owned(),
                 (INST, n) => format!("{n} mods installed from GameBanana"),
                 (_, 1) => "1 favourite, kept on this PC".to_owned(),
@@ -1433,7 +1640,17 @@ impl Browser {
         }
         gfx.rect(PANEL_X + 12.0, TOP + HEAD - 2.0, PANEL_W - 24.0, 1.0, [1.0, 1.0, 1.0, 0.1]);
 
-        let l = Self::list_rect();
+        if self.section == RECS {
+            let b = Self::banner_rect();
+            gfx.rect(b[0], b[1], b[2], b[3], [0.09, 0.17, 0.11, 0.95]);
+            outline(gfx, b, 1.0, [GOOD[0], GOOD[1], GOOD[2], 0.55]);
+            gfx.rect(b[0], b[1], 5.0, b[3], GOOD);
+            ui.text(gfx, true, "Proven compatible with RM Engine", b[0] + 20.0, b[1] + 9.0, 20.0, GOOD);
+            let line = "These mods have been tested and work 100%, or close to it with some minor issues.";
+            let line = ui.fit(gfx, false, line, 16.0, b[2] - 40.0);
+            ui.text(gfx, false, &line, b[0] + 20.0, b[1] + 37.0, 16.0, STEEL);
+        }
+        let l = Self::list_rect(self.section);
         if s.mods.is_empty() {
             let msg = if let Some(e) = &s.error {
                 e.clone()
@@ -1441,6 +1658,10 @@ impl Browser {
                 "No mods installed from GameBanana yet. Mods installed here show up in this tab.".to_owned()
             } else if self.section == INST {
                 format!("No installed mods with \"{}\" in their name.", s.applied)
+            } else if self.section == RECS && s.applied.is_empty() {
+                "No mods have been confirmed yet.".to_owned()
+            } else if self.section == RECS {
+                format!("No recommended mods with \"{}\" in their name.", s.applied)
             } else if s.local && s.applied.is_empty() {
                 "No favourites yet. Open a mod and press \"Favourite\" to keep it here.".to_owned()
             } else if s.local {
@@ -1557,7 +1778,7 @@ impl Browser {
 
     fn draw_card(&self, ui: &Launcher, gfx: &mut Gfx, m: &ModSummary, r: [f32; 4], hot: bool) {
         gfx.rect(r[0], r[1], r[2], r[3], if hot { [0.16, 0.13, 0.12, 0.95] } else { [0.10, 0.09, 0.09, 0.9] });
-        outline(gfx, r, 1.0, if hot { [0.93, 0.5, 0.2, 0.7] } else { [1.0, 1.0, 1.0, 0.07] });
+        outline(gfx, r, 1.0, if hot { [0.42, 0.84, 0.22, 0.7] } else { [1.0, 1.0, 1.0, 0.07] });
         if self.is_favourite(m.id) {
             // A gold edge on the favourites.
             gfx.rect(r[0], r[1], 3.0, r[3], GOLD);
@@ -1689,13 +1910,15 @@ impl Browser {
             self.draw_progress(ui, gfx, r);
         } else if let Some(done) = &d.done {
             self.draw_done(ui, gfx, done, hot);
+        } else if let (true, Some(f)) = (d.warn, d.file()) {
+            self.draw_warning(ui, gfx, f, f.offsite.as_ref().map_or("another site", |l| l.host.label()));
         } else if let Some(p) = p {
             self.draw_files(ui, gfx, d, p, hot);
         }
 
         // Buttons.
         let (page, close, install) = Self::buttons();
-        ui.button(gfx, page, "Open on GameBanana", 17.0, hot == Some(BHit::OpenPage), false);
+        ui.button(gfx, page, &d.page().0, 17.0, hot == Some(BHit::OpenPage), false);
         if p.is_some() {
             let fav = self.is_favourite(d.summary.id);
             let f = Self::fav_rect();
@@ -1706,6 +1929,11 @@ impl Browser {
         }
         if d.run.is_some() {
             ui.button(gfx, install, "Cancel", 18.0, hot == Some(BHit::Cancel), false);
+            return;
+        }
+        if d.warn {
+            ui.button(gfx, close, "Back", 17.0, hot == Some(BHit::Back), false);
+            ui.button(gfx, install, "Download anyway", 18.0, hot == Some(BHit::Install), true);
             return;
         }
         ui.button(gfx, close, "Close", 17.0, hot == Some(BHit::Close), false);
@@ -1725,7 +1953,7 @@ impl Browser {
         let (_, _, ok) = d.verdict();
         let label = match (self.installed.get(&d.summary.id), d.file()) {
             (Some(i), Some(f)) if i.file == f.id => "Reinstall",
-            (Some(i), Some(f)) if f.added > i.file_added => "Update",
+            (Some(i), Some(f)) if i.file_added > 0 && f.added > i.file_added => "Update",
             (Some(_), _) => "Install again",
             _ => "Install",
         };
@@ -1802,13 +2030,16 @@ impl Browser {
             if picked {
                 outline(gfx, r, 1.0, RUST);
             }
-            let size = gb::size_text(f.size);
-            let right = if f.archived { format!("{size}  ·  old version") } else { format!("{size}  ·  {}", gb::date(f.added)) };
+            let size = if f.size == 0 { "size unknown".to_owned() } else { gb::size_text(f.size) };
+            let right = if let Some(l) = &f.offsite {
+                let host = l.host.label();
+                if d.asking.contains(&f.id) { format!("{host}  ·  checking…") } else if !f.problem.is_empty() { format!("{host}  ·  not available") } else { format!("{size}  ·  {host}") }
+            } else if f.archived { format!("{size}  ·  old version") } else { format!("{size}  ·  {}", gb::date(f.added)) };
             let rw = ui.width(gfx, false, &right, 14.0);
             ui.text(gfx, false, &right, r[0] + r[2] - 8.0 - rw, r[1] + 6.0, 14.0, DIM);
-            let label = if f.description.trim().is_empty() { f.name.clone() } else { format!("{}  —  {}", f.name, f.description.trim()) };
+            let label = if f.description.trim().is_empty() { f.name.clone() } else { format!("{}  -  {}", f.name, f.description.trim()) };
             let label = ui.fit(gfx, false, &label, 15.0, r[2] - rw - 24.0);
-            ui.text(gfx, false, &label, r[0] + 8.0, r[1] + 5.0, 15.0, if f.flagged() { BAD } else { STEEL });
+            ui.text(gfx, false, &label, r[0] + 8.0, r[1] + 5.0, 15.0, if f.flagged() { BAD } else if !f.problem.is_empty() { FAINT } else { STEEL });
         }
         let (text, color, _) = d.verdict();
         let y = LOWER_Y + 30.0 + FILE_ROWS.min(p.files.len().max(1)) as f32 * FILE_ROW;
@@ -1817,6 +2048,25 @@ impl Browser {
                 ui.text(gfx, false, l, x, y + k as f32 * 20.0, 15.0, color);
             }
         }
+    }
+
+    /// Before downloading from MediaFire or Google Drive.
+    fn draw_warning(&self, ui: &Launcher, gfx: &mut Gfx, f: &gb::GbFile, host: &str) {
+        let r = [BODY[0] - 8.0, LOWER_Y - 4.0, BODY[2] + 16.0, 184.0];
+        gfx.rect(r[0], r[1], r[2], r[3], [0.20, 0.13, 0.05, 1.0]);
+        outline(gfx, r, 2.0, WARN);
+        ui.text(gfx, true, "This file isn't checked by GameBanana", BODY[0] + 6.0, LOWER_Y + 6.0, 19.0, WARN);
+        let mut y = LOWER_Y + 34.0;
+        let text = format!("It's hosted on {host}. Files there are not moderated by GameBanana staff, and not checked for viruses or malware. Only continue if you trust the person who made this mod.");
+        if let Some(font) = ui.font(false) {
+            for l in mods::wrap(gfx, font, &text, 16.0, BODY[2] - 12.0).iter().take(5) {
+                ui.text(gfx, false, l, BODY[0] + 6.0, y, 16.0, STEEL);
+                y += 22.0;
+            }
+        }
+        let size = if f.size == 0 { String::new() } else { format!("  ({})", gb::size_text(f.size)) };
+        let name = ui.fit(gfx, false, &format!("{}{size}", f.name), 15.0, BODY[2] - 12.0);
+        ui.text(gfx, false, &name, BODY[0] + 6.0, y + 4.0, 15.0, DIM);
     }
 
     fn draw_progress(&self, ui: &Launcher, gfx: &mut Gfx, r: &Run) {
@@ -1910,7 +2160,7 @@ impl Browser {
                 para(ui, gfx, &mut y, &format!("{}.", verdict.summary()), STEEL, false, 2);
                 y = y.max(LOWER_Y + 70.0);
                 if links.is_empty() {
-                    para(ui, gfx, &mut y, "RM Engine only installs files hosted on GameBanana. The mod's page may say where to get it.", DIM, false, 2);
+                    para(ui, gfx, &mut y, "The mod's page may say where to get it.", DIM, false, 2);
                 } else {
                     for (k, link) in links.iter().take(3).enumerate() {
                         let r = Self::link_rect(k);
@@ -1919,7 +2169,7 @@ impl Browser {
                         ui.button(gfx, r, "Copy", 14.0, hot == Some(BHit::CopyLink(k)), false);
                     }
                     y = LOWER_Y + 92.0 + links.len().min(3) as f32 * 26.0 + 4.0;
-                    para(ui, gfx, &mut y, "RM Engine only installs files hosted on GameBanana; download these yourself if you trust them.", DIM, false, 2);
+                    para(ui, gfx, &mut y, "MediaFire and Google Drive links are in the files list now: press OK to see it. Download any others yourself, if you trust them.", DIM, false, 2);
                 }
             }
             Done::Failed(e) => {

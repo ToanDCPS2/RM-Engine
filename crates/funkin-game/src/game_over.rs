@@ -53,6 +53,12 @@ pub struct DeathCfg {
     /// `getDeathCameraOffsets()` / `getDeathCameraZoom()` (None: the character data's).
     pub cam_offsets: Option<[f64; 2]>,
     pub cam_zoom: Option<f64>,
+    /// `song.game_over_camera`: where to look, from the player's feet.
+    pub cam_from_feet: Option<[f64; 2]>,
+    /// `song.game_over_camera_speed`.
+    pub cam_speed: Option<f64>,
+    /// `song.game_over_extras = false`: only the player, not what their script adds.
+    pub no_extras: bool,
     /// `getDeathQuote() != null`.
     pub has_quote: bool,
     /// Psych's `GameOverSubstate.deathSoundName` / `loopSoundName` / `endSoundName`
@@ -93,7 +99,7 @@ pub struct GameOver {
     stage_zoom: f64,
     /// The camera follow point (`cameraFollowPoint`).
     pub follow: [f64; 2],
-    time: f32,
+    pub time: f32,
     want_confirm: bool,
     /// Confirmed at this time; the fade starts `fade_delay` later.
     confirmed: Option<(f32, f32)>,
@@ -108,6 +114,12 @@ fn find(assets: &Assets, level: Option<&str>, kind: &str, key: &str) -> Option<P
         .chain(["shared", ""])
         .map(|l| if l.is_empty() { root.join(kind) } else { root.join(l).join(kind) }.join(format!("{key}.ogg")))
         .find(|p| funkin_core::vfs::exists(p))
+}
+
+/// A sound or track named by a chart or script: as named, or one of the
+/// engine's own game over files (`gameOver-pico`).
+fn find_named(assets: &Assets, level: Option<&str>, kind: &str, key: &str) -> Option<PathBuf> {
+    find(assets, level, kind, key).or_else(|| find(assets, level, kind, &format!("gameplay/gameover/{key}")))
 }
 
 impl GameOver {
@@ -128,7 +140,11 @@ impl GameOver {
             let data = bf.death.camera_offsets;
             let o = cfg.cam_offsets.unwrap_or(data);
             follow = [bf.death_focus[0] - data[0] + o[0], bf.death_focus[1] - data[1] + o[1]];
-            target_zoom *= cfg.cam_zoom.unwrap_or(bf.death.camera_zoom);
+            if let Some(o) = cfg.cam_from_feet {
+                follow = [0, 1].map(|i| [bf.actor.x, bf.actor.y][i] as f64 + bf.feet[i] as f64 + o[i]);
+            }
+            // Psych leaves the zoom as it was when the player died.
+            target_zoom = if world.psych { world.camera.current_zoom } else { target_zoom * cfg.cam_zoom.unwrap_or(bf.death.camera_zoom) };
             world.camera.focus(follow[0], follow[1], None, "");
         }
         Self {
@@ -154,7 +170,7 @@ impl GameOver {
             if self.is_starting && !ending {
                 return None;
             }
-            match find(assets, self.level.as_deref(), "music", key) {
+            match find_named(assets, self.level.as_deref(), "music", key) {
                 Some(p) => return Some(p),
                 None => log::warn!("game over music not found: {key}"),
             }
@@ -215,8 +231,8 @@ impl GameOver {
     /// `playBlueBalledSFX`.
     pub fn blue_balled(&mut self, audio: &Audio, assets: &Assets) {
         self.blueballed = true;
-        let key = self.cfg.sound.clone().filter(|k| find(assets, self.level.as_deref(), "sounds", k).is_some()).unwrap_or_else(|| format!("gameplay/gameover/fnf_loss_sfx{}", self.cfg.blue_ball_suffix));
-        match find(assets, self.level.as_deref(), "sounds", &key).and_then(|p| Pcm::load_ogg(&p).ok()) {
+        let key = self.cfg.sound.clone().filter(|k| find_named(assets, self.level.as_deref(), "sounds", k).is_some()).unwrap_or_else(|| format!("gameplay/gameover/fnf_loss_sfx{}", self.cfg.blue_ball_suffix));
+        match find_named(assets, self.level.as_deref(), "sounds", &key).and_then(|p| Pcm::load_ogg(&p).ok()) {
             Some(p) => audio.play_sfx(Arc::new(p), 1.0),
             None => log::warn!("missing blue ball sound effect: {key}"),
         }
@@ -297,7 +313,7 @@ impl GameOver {
         // The camera: follow the point, zoom to the death zoom.
         let cam = &mut world.camera;
         cam.follow_point = self.follow;
-        cam.update_follow(dt as f64, FOLLOW_RATE);
+        cam.update_follow(dt as f64, self.cfg.cam_speed.unwrap_or(FOLLOW_RATE));
         cam.current_zoom = smooth_lerp(cam.current_zoom as f32, self.target_zoom as f32, dt, CAMERA_ZOOM_DURATION) as f64;
 
         if std::mem::take(&mut self.want_confirm) && self.blueballed && !ctl.must_not_exit && !ctl.is_ending {
@@ -379,7 +395,7 @@ impl GameOver {
         if let Some(bf) = &world.chars[CharType::Bf as usize] {
             list.push(&bf.actor);
         }
-        for &id in added {
+        for &id in added.iter().filter(|_| !self.cfg.no_extras) {
             if let Some(p) = world.props.get(id as usize) {
                 list.push(p);
             }

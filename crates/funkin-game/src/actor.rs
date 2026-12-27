@@ -13,6 +13,7 @@ use crate::gfx::animate::{AnimRange, AnimateAtlas, Bounds, Inject};
 use crate::gfx::atlas::Atlas;
 use crate::gfx::{Affine, Color, Gfx, TexId, VIEW_H, VIEW_W};
 
+#[derive(Clone)]
 enum Seq {
     Sparrow { atlas: usize, frames: Vec<usize> },
     /// `bounds`: the played timeline's bounds, which flixel-animate draws (and
@@ -35,6 +36,7 @@ impl Seq {
     }
 }
 
+#[derive(Clone)]
 struct AnimDef {
     name: String,
     seq: Seq,
@@ -45,6 +47,7 @@ struct AnimDef {
 }
 
 /// What an actor draws.
+#[derive(Clone)]
 pub enum Body {
     Animated,
     Image(TexId),
@@ -130,6 +133,8 @@ fn gradient_rect(gfx: &mut Gfx, m: &Affine, r: [f32; 4], w: f32, h: f32, stops: 
 
 pub struct Actor {
     pub name: String,
+    /// The picture sheet it was loaded from ([`Self::animated`]'s `spec`).
+    pub sheet: String,
     body: Body,
     sparrows: Vec<Atlas>,
     animates: Vec<(AnimateAtlas, Bounds)>,
@@ -138,7 +143,11 @@ pub struct Actor {
     cur: Option<usize>,
     time: f32,
     /// Locked by `playAnimation(..., ignoreOther = true)` until it finishes.
-    locked: bool,
+    pub locked: bool,
+    /// `hold_anim`: no dancing until this animation ends, or another plays.
+    pub held: bool,
+    /// `no_dance`: no dancing at all until a script allows it again.
+    pub no_dance: bool,
 
     pub x: f32,
     pub y: f32,
@@ -174,7 +183,7 @@ pub struct Actor {
     hitbox: [f32; 2],
 
     pub dance_every: f64,
-    has_danced: bool,
+    pub has_danced: bool,
     /// Number of `dance` calls so far (lets scripts react to a bop).
     pub bops: u32,
     pub visible: bool,
@@ -223,6 +232,11 @@ pub struct Actor {
     /// Animations the engine played, for a character script that overrides
     /// `playAnimation` (None = not recorded).
     pub anim_log: Option<Vec<(String, bool, bool)>>,
+    /// The dances asked for (forced or not), for a character whose scripts
+    /// have an `on dance` block: they run it, and the dance itself.
+    pub dance_log: Option<Vec<bool>>,
+    /// The animation plays from its last frame to its first.
+    pub reversed: bool,
     /// `Bopper.idleSuffix`: dance into `idle<suffix>` / `danceLeft<suffix>`.
     pub idle_suffix: String,
     /// `Bopper.shouldAlternate`: dance left/right (`None`: when it has `danceLeft`).
@@ -239,6 +253,12 @@ pub struct Actor {
     /// bounds are its hitbox and it flips across them; `Some(true)` with
     /// `applyStageMatrix` (drawn at its own origin), `Some(false)` from the bounds' corner.
     pub cne_atlas: Option<bool>,
+    /// A Psych Engine `FlxAnimate`: drawn at the art's own coordinates, not from
+    /// its bounds' corner, and scaled about its own zero point.
+    pub psych_atlas: bool,
+    /// Its animations made by symbol from the main timeline's own symbol: drawn
+    /// at the symbol's coordinates, without where Animate's stage had it.
+    by_symbol: std::collections::HashSet<String>,
     /// Shows a character's frozen frame instead of its own graphic.
     pub ghost: Option<Ghost>,
 }
@@ -286,6 +306,8 @@ pub struct Pose {
     time: f32,
     anim_offsets: [f32; 2],
     frame_override: Option<usize>,
+    /// A trail's copy: where it was left (position less offset) and its tint.
+    left_at: Option<([f32; 2], [f32; 3])>,
 }
 
 /// A sprite showing a frozen frame of a character (`sprite.frame =
@@ -300,6 +322,7 @@ impl Actor {
     fn empty(name: &str, body: Body) -> Self {
         Self {
             name: name.to_owned(),
+            sheet: String::new(),
             body,
             sparrows: Vec::new(),
             animates: Vec::new(),
@@ -308,6 +331,8 @@ impl Actor {
             cur: None,
             time: 0.0,
             locked: false,
+            held: false,
+            no_dance: false,
             pixelated: false,
             x: 0.0,
             y: 0.0,
@@ -353,11 +378,15 @@ impl Actor {
             zoom_factor: 1.0,
             blend: crate::gfx::Blend::Normal,
             anim_log: None,
+            dance_log: None,
+            reversed: false,
             idle_suffix: String::new(),
             should_alternate: None,
             size_override: None,
             finish_seen: None,
             apply_stage_matrix: false,
+            psych_atlas: false,
+            by_symbol: Default::default(),
             cne_atlas: None,
             ghost: None,
         }
@@ -411,11 +440,18 @@ impl Actor {
     ) -> Result<Self, String> {
         let animate = kind.contains("animate");
         let mut a = Self::empty(name, Body::Animated);
-        let mut sources: HashMap<String, usize> = HashMap::new();
-        let mut load = |a: &mut Actor, spec: &str| -> Result<usize, String> {
+        a.sheet = spec.to_owned();
+        let mut sources: HashMap<String, (usize, bool)> = HashMap::new();
+        let main_spec = spec;
+        // An extra sheet is what it is: an Animate folder or a Sparrow sheet, whatever the first one is.
+        let mixed = kind.starts_with("multi");
+        let mut load = |a: &mut Actor, spec: &str| -> Result<(usize, bool), String> {
             if let Some(&i) = sources.get(spec) {
                 return Ok(i);
             }
+            let folder = || funkin_core::vfs::is_file(&assets.level_image(spec, level, "").join("Animation.json"));
+            let xml = || funkin_core::vfs::is_file(&assets.level_image(spec, level, "png").with_extension("xml"));
+            let animate = if !mixed || spec == main_spec { animate } else if animate { folder() || !xml() } else { !xml() && folder() };
             let i = if animate {
                 let dir = assets.level_image(spec, level, "");
                 let atlas = AnimateAtlas::load(gfx, &dir, smooth)?;
@@ -427,12 +463,12 @@ impl Actor {
                 a.sparrows.push(Atlas::load_filtered(gfx, &base, smooth)?);
                 a.sparrows.len() - 1
             };
-            sources.insert(spec.to_owned(), i);
-            Ok(i)
+            sources.insert(spec.to_owned(), (i, animate));
+            Ok((i, animate))
         };
         let main = load(&mut a, spec)?;
         for d in anims {
-            let src = match &d.asset_path {
+            let (src, animate) = match &d.asset_path {
                 Some(p) if kind.starts_with("multi") => match load(&mut a, p) {
                     Ok(i) => i,
                     Err(e) => {
@@ -450,7 +486,8 @@ impl Actor {
                 let range = if symbol {
                     atlas.symbol(&d.prefix)
                 } else {
-                    atlas.label(&d.prefix).or_else(|| atlas.anim(&d.prefix)).or_else(|| atlas.anim(&d.name))
+                    // (The atlas' own symbol name is its whole main timeline.)
+                    atlas.label(&d.prefix).or_else(|| atlas.anim(&d.prefix)).or_else(|| atlas.symbol(&d.prefix)).or_else(|| atlas.anim(&d.name))
                 };
                 let Some(range) = range else {
                     log::debug!("{name}: no animate label/symbol {:?}", d.prefix);
@@ -493,11 +530,11 @@ impl Actor {
             });
         }
         // `updateHitbox` straight after loading uses the atlas' first frame.
-        a.hitbox = if animate {
-            let b = a.animates[main].1;
+        a.hitbox = if main.1 {
+            let b = a.animates[main.0].1;
             [b[2] - b[0], b[3] - b[1]]
         } else {
-            let f = &a.sparrows[main].frames[0];
+            let f = &a.sparrows[main.0].frames[0];
             [f.frame_w, f.frame_h]
         };
         Ok(a)
@@ -564,6 +601,38 @@ impl Actor {
         self.hitbox = o.hitbox;
     }
 
+    /// `sprite.clone()`: a new sprite with the same pictures and animations,
+    /// at 0, 0 and its own size, without a character's animation offsets.
+    pub fn copy_graphics(&self) -> Self {
+        let mut a = Self::empty("", self.body.clone());
+        a.sheet = self.sheet.clone();
+        a.sparrows = self.sparrows.clone();
+        a.animates = self.animates.clone();
+        a.anims = self.anims.clone();
+        for d in &mut a.anims {
+            d.offsets = [0.0; 2];
+        }
+        a.by_name = self.by_name.clone();
+        a.cur = self.cur;
+        a.time = self.time;
+        a.hitbox = self.hitbox;
+        a.pixelated = self.pixelated;
+        a.offset = Some([0.0, 0.0]);
+        a.should_bop = false;
+        a
+    }
+
+    /// The current sheet frame's picture: its texture, its box there in pixels
+    /// (x, y, w, h) and whether it's stored turned.
+    pub fn frame_region(&self) -> Option<(TexId, [f32; 4], bool)> {
+        let d = &self.anims[self.cur?];
+        let Seq::Sparrow { atlas, frames } = &d.seq else { return None };
+        let at = &self.sparrows[*atlas];
+        let f = &at.frames[frames[self.frame_index(d)]];
+        let (w, h) = if f.rotated { (f.h, f.w) } else { (f.w, f.h) };
+        Some((at.texture, [f.x, f.y, w, h], f.rotated))
+    }
+
     /// `loadGraphic(image, true, fw, fh)`: a plain image becomes a grid of
     /// frames for `animation.add`. `size` is the texture's.
     pub fn to_grid(&mut self, size: (f32, f32), fw: f32, fh: f32) -> bool {
@@ -589,6 +658,20 @@ impl Actor {
         }
     }
 
+    /// The hitbox before scaling.
+    pub fn unscaled_size(&self) -> [f32; 2] {
+        self.hitbox
+    }
+
+    /// Every animation: its name, its offsets, and an atlas's bounds.
+    pub fn stances(&self) -> Vec<(String, [f64; 2], Option<[f64; 4]>)> {
+        let bounds = |s: &Seq| match s {
+            Seq::Animate { bounds, .. } => Some(bounds.map(f64::from)),
+            Seq::Sparrow { .. } => None,
+        };
+        self.by_name.iter().map(|(n, &i)| (n.clone(), self.anims[i].offsets.map(f64::from), bounds(&self.anims[i].seq))).collect()
+    }
+
     /// Show the current animation's offsets as they are now (after
     /// [`Self::set_anim_offsets`]; the character editor).
     pub fn refresh_offsets(&mut self) {
@@ -600,7 +683,20 @@ impl Actor {
     /// A still of animation `name`'s first frame (the character editor's ghost).
     pub fn pose_of(&self, name: &str) -> Option<Pose> {
         let i = *self.by_name.get(name)?;
-        Some(Pose { cur: Some(i), time: 0.0, anim_offsets: self.anims[i].offsets, frame_override: None })
+        Some(Pose { cur: Some(i), time: 0.0, anim_offsets: self.anims[i].offsets, frame_override: None, left_at: None })
+    }
+
+    /// A still of animation `name` at frame `frame` (the character editor's
+    /// onion skin and frame strip).
+    pub fn pose_at(&self, name: &str, frame: usize) -> Option<Pose> {
+        let i = *self.by_name.get(name)?;
+        let fps = self.anims[i].fps.max(1.0);
+        Some(Pose { cur: Some(i), time: (frame as f32 + 0.01) / fps, anim_offsets: self.anims[i].offsets, frame_override: None, left_at: None })
+    }
+
+    /// How many frames animation `name` has.
+    pub fn frames_of(&self, name: &str) -> usize {
+        self.by_name.get(name).map_or(0, |&i| self.anims[i].seq.len())
     }
 
     pub fn has_anim(&self, name: &str) -> bool {
@@ -631,7 +727,8 @@ impl Actor {
                 let d = &self.anims[i];
                 let n = d.seq.len().max(1);
                 let f = (self.time.max(0.0) * d.fps) as usize;
-                if d.looped { f % n } else { f.min(n - 1) }
+                let f = if d.looped { f % n } else { f.min(n - 1) };
+                if self.reversed { n - 1 - f } else { f }
             }
         }
     }
@@ -640,7 +737,11 @@ impl Actor {
     /// (the atlas' own, `getDefaultSymbol()`) is the main timeline.
     pub fn add_symbol_anim(&mut self, name: &str, symbol: &str, fps: f32, looped: bool) {
         let Some((atlas, whole)) = self.animates.first() else { return };
-        let range = atlas.symbol(symbol).unwrap_or_else(|| atlas.whole());
+        let found = atlas.symbol(symbol);
+        if found.is_some() {
+            self.by_symbol.insert(name.to_owned());
+        }
+        let range = found.unwrap_or_else(|| atlas.whole());
         let bounds = if matches!(range.tl, crate::gfx::animate::TimelineRef::Main) { *whole } else { atlas.bounds(range.tl) };
         let def = AnimDef { name: name.to_owned(), seq: Seq::Animate { atlas: 0, range, indices: vec![], bounds }, fps, looped, offsets: [0.0; 2], flip_x: false };
         match self.by_name.get(name) {
@@ -664,6 +765,9 @@ impl Actor {
             // The atlas' own symbol name is its whole main timeline.
             let range = range.or_else(|| (!atlas.main_name.is_empty() && atlas.main_name == d.prefix).then(|| atlas.whole()));
             let Some(range) = range else { continue };
+            if symbol {
+                self.by_symbol.insert(d.name.clone());
+            }
             let indices: Vec<u32> = if symbol {
                 d.frame_indices.iter().filter(|&&i| i >= 0).map(|&i| i as u32 % range.len.max(1)).collect()
             } else {
@@ -844,7 +948,7 @@ impl Actor {
     }
 
     /// A texture atlas' frame label (or symbol) played by name registers itself.
-    fn auto_label(&mut self, name: &str) {
+    pub fn auto_label(&mut self, name: &str) {
         if self.by_name.contains_key(name) || self.animates.is_empty() {
             return;
         }
@@ -886,7 +990,9 @@ impl Actor {
         }
         self.cur = Some(i);
         self.paused = false;
+        self.reversed = false;
         self.locked = ignore_other;
+        self.held = false;
         self.anim_offsets = self.anims[i].offsets;
     }
 
@@ -936,6 +1042,10 @@ impl Actor {
     /// `Bopper.onStepHit`.
     pub fn on_step(&mut self, step: i64) {
         if self.dance_every > 0.0 && (step as f64).rem_euclid(self.dance_every * 4.0) == 0.0 {
+            if let Some(l) = &mut self.dance_log {
+                l.push(false);
+                return;
+            }
             if self.char_dance {
                 let c = self.current();
                 let singing = c.starts_with("sing") && !c.ends_with("-end");
@@ -1039,16 +1149,26 @@ impl Actor {
             return i.min(len - 1);
         }
         let i = (pose.time.max(0.0) * d.fps) as usize;
-        if d.looped {
-            i % len
-        } else {
-            i.min(len - 1)
-        }
+        let i = if d.looped { i % len } else { i.min(len - 1) };
+        if self.reversed { len - 1 - i } else { i }
     }
 
     /// `sprite.origin`: set by a script, else the hitbox's centre.
     pub fn flx_origin(&self) -> [f32; 2] {
         self.origin.unwrap_or([self.hitbox[0] / 2.0, self.hitbox[1] / 2.0])
+    }
+
+    /// The current animation's offset from the corner of a box `[x, y, w, h]`
+    /// (the character file's `hitbox`): a sprite of the same sheet and scale
+    /// put at that corner with this offset covers the actor exactly.
+    pub fn offset_in(&self, b: [f64; 4], scale: f64) -> [f64; 2] {
+        let origin = self.origin.unwrap_or([self.hitbox[0] / 2.0, self.hitbox[1] / 2.0]);
+        let (flx, anim) = (self.flx_offset(), self.anim_offset());
+        let at = [self.x, self.y];
+        std::array::from_fn(|i| {
+            let drawn = (at[i] - flx[i]) as f64 - (anim[i] - self.global_offsets[i]) as f64 * scale + origin[i] as f64 * (1.0 - scale);
+            b[i] + b[i + 2] / scale.max(1e-6) / 2.0 * (1.0 - scale) - drawn
+        })
     }
 
     /// `sprite.offset`: subtracted from the drawn position, unscaled.
@@ -1075,6 +1195,11 @@ impl Actor {
         pre.then(&Affine::translate(-b[0], -b[1]))
     }
 
+    /// flxanimate's `draw`: as it is, or mirrored across its drawn width.
+    fn psych_pre(b: crate::gfx::animate::Bounds, flip: bool) -> Affine {
+        if flip { Affine([-1.0, 0.0, 0.0, 1.0, b[2] - b[0], 0.0]) } else { Affine::IDENTITY }
+    }
+
     fn stage_pre(&self, stage: Affine) -> Affine {
         let [hw, hh] = self.hitbox;
         let origin = self.origin.unwrap_or([hw / 2.0, hh / 2.0]);
@@ -1088,10 +1213,17 @@ impl Actor {
         let [hw, hh] = self.hitbox;
         let [sx, sy] = self.scale;
         let origin = self.origin.unwrap_or([hw / 2.0, hh / 2.0]);
-        let offset = self.flx_offset();
+        // Position less offset.
+        let at = pose.left_at.map_or_else(
+            || {
+                let o = self.flx_offset();
+                [self.x - o[0], self.y - o[1]]
+            },
+            |l| l.0,
+        );
         let [cx, cy] = if self.centered { self.frame_size().map(|v| v / 2.0) } else { [0.0, 0.0] };
-        let mut px = -cx + self.x - cam.scroll[0] as f32 * self.scroll[0] - offset[0] - (pose.anim_offsets[0] - self.global_offsets[0]) * sx;
-        let mut py = -cy + self.y - cam.scroll[1] as f32 * self.scroll[1] - offset[1] - (pose.anim_offsets[1] - self.global_offsets[1]) * sy;
+        let mut px = -cx + at[0] - cam.scroll[0] as f32 * self.scroll[0] - (pose.anim_offsets[0] - self.global_offsets[0]) * sx;
+        let mut py = -cy + at[1] - cam.scroll[1] as f32 * self.scroll[1] - (pose.anim_offsets[1] - self.global_offsets[1]) * sy;
         // Rescaled Psych character: where Psych draws it (the same at the load
         // scale). Both shrink about the middle; Psych keeps the offsets unscaled.
         if let Some([s0x, s0y]) = self.psych_scale0 {
@@ -1125,7 +1257,26 @@ impl Actor {
         [0.0; 2]
     }
 
+    /// The name of the sheet frame being shown (`animation.frameName`).
+    pub fn frame_name(&self) -> Option<&str> {
+        let d = &self.anims[self.cur?];
+        match &d.seq {
+            Seq::Sparrow { atlas, frames } => Some(&self.sparrows[*atlas].frames[frames[self.frame_index(d)]].name),
+            _ => None,
+        }
+    }
+
+    /// The offset of the animation being shown.
+    pub fn anim_offset(&self) -> [f32; 2] {
+        self.anim_offsets
+    }
+
     /// Untrimmed size of the frame being shown (unscaled).
+    /// The width of its (Sparrow) sheet's first frame.
+    pub fn sheet_width(&self) -> Option<f32> {
+        Some(self.sparrows.first()?.frames.first()?.frame_w)
+    }
+
     pub fn frame_size(&self) -> [f32; 2] {
         if let Some(i) = self.cur {
             let d = &self.anims[i];
@@ -1151,7 +1302,13 @@ impl Actor {
 
     /// The animation state that decides what is drawn (for trails).
     pub fn pose(&self) -> Pose {
-        Pose { cur: self.cur, time: self.time, anim_offsets: self.anim_offsets, frame_override: self.frame_override }
+        Pose { cur: self.cur, time: self.time, anim_offsets: self.anim_offsets, frame_override: self.frame_override, left_at: None }
+    }
+
+    /// [`Self::pose`] as a trail keeps it: it stays where the sprite is now.
+    pub fn trail_pose(&self, tint: [f32; 3]) -> Pose {
+        let o = self.flx_offset();
+        Pose { left_at: Some(([self.x - o[0], self.y - o[1]], tint)), ..self.pose() }
     }
 
     /// Draw with an extra alpha multiplier.
@@ -1377,7 +1534,8 @@ impl Actor {
     }
 
     fn draw_body_inner(&self, gfx: &mut Gfx, m: Affine, alpha: f32, pose: &Pose, inject: &[(&str, Inject)]) {
-        let color = [self.color[0], self.color[1], self.color[2], self.color[3] * alpha];
+        let t = pose.left_at.map_or([1.0; 3], |l| l.1);
+        let color = [self.color[0] * t[0], self.color[1] * t[1], self.color[2] * t[2], self.color[3] * alpha];
         match &self.body {
             Body::Bar(b) => {
                 // An image part shows the matching piece of the image.
@@ -1443,6 +1601,8 @@ impl Actor {
                     } else if let Some((a, b)) = self.animates.first() {
                         let pre = if let Some(stage) = self.cne_atlas {
                             Self::cne_pre(stage.then_some(a.stage), *b, self.flip_x)
+                        } else if self.psych_atlas {
+                            Self::psych_pre(*b, self.flip_x).then(&a.stage)
                         } else if self.apply_stage_matrix { self.stage_pre(a.stage) } else { Affine::translate(-b[0], -b[1]) };
                         a.draw(gfx, a.whole().tl, self.raw_frame(), &m.then(&pre), color);
                     }
@@ -1459,6 +1619,9 @@ impl Actor {
                         // flixel-animate draws relative to the timeline bounds.
                         let pre = if let Some(stage) = self.cne_atlas {
                             Self::cne_pre(stage.then_some(atlas.stage), *whole, flip)
+                        } else if self.psych_atlas {
+                            let own = Self::psych_pre(*b, flip);
+                            if range.tl == atlas.whole().tl && !self.by_symbol.contains(&d.name) { own.then(&atlas.stage) } else { own }
                         } else if self.apply_stage_matrix {
                             self.stage_pre(atlas.stage)
                         } else if flip {

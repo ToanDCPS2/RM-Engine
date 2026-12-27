@@ -102,7 +102,9 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         dst_name = format!("{folder} (RM Engine {n})");
         n += 1;
     }
-    let tmp = parent.join(format!(".{dst_name}.converting"));
+    // Staged in the engine's in-memory shapes, then laid out as an RM mod with
+    // Codename's defaults (see `psych::convert_mod`).
+    let tmp = parent.join(format!(".{dst_name}.staging"));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut ctx = Ctx {
@@ -114,23 +116,33 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         characters: BTreeMap::new(),
         report: BTreeMap::new(),
         lua_events: false,
+        lua_camera: false,
+        copied_events: Default::default(),
         stand_ins: HashMap::new(),
+        rm_writes: vec![],
     };
-    match run(&mut ctx, progress) {
-        Ok(mut outcome) => {
-            let dst = parent.join(&dst_name);
-            fs::rename(&tmp, &dst).map_err(|e| {
-                let _ = fs::remove_dir_all(&tmp);
-                format!("{}: {e}", dst.display())
-            })?;
-            outcome.dir = dst;
-            Ok(outcome)
+    let result = run(&mut ctx, progress).and_then(|mut outcome| {
+        progress.set("Laying out the RM mod");
+        let dst = parent.join(&dst_name);
+        let meta = crate::psych::read_json(&tmp.join("_polymod_meta.json")).unwrap_or_else(|| serde_json::json!({ "title": ctx.title }));
+        let mut info = serde_json::json!({
+            "id": folder,
+            "title": meta.get("title").cloned().unwrap_or(serde_json::Value::Null),
+            "description": meta.get("description").cloned().unwrap_or(serde_json::Value::Null),
+            "version": "1.0.0",
+            "converted_from": "codename",
+            "converted_by": format!("RM Engine {}", env!("CARGO_PKG_VERSION")),
+        });
+        crate::rm_mod::mark(&mut info);
+        let report = funkin_assets::convert::convert_mod_tree(&tmp, None, Some(base), &dst, funkin_core::rmformat::Source::Codename, &info, &[], &ctx.rm_writes, |_| {}).map_err(|e| format!("{}: {e}", dst.display()))?;
+        for n in report.notes {
+            outcome.notes.push(format!("Layout: {n}"));
         }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp);
-            Err(e)
-        }
-    }
+        outcome.dir = dst;
+        Ok(outcome)
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    result
 }
 
 fn run(ctx: &mut Ctx, progress: &Progress) -> Result<Outcome, String> {
@@ -279,7 +291,7 @@ fn run(ctx: &mut Ctx, progress: &Progress) -> Result<Outcome, String> {
     }
     let loose: Vec<String> = converted.iter().filter(|s| !in_levels.contains(*s)).cloned().collect();
     if !loose.is_empty() {
-        crate::psych::menus::hidden_level(ctx, &loose)?;
+        crate::psych::menus::hidden_level(ctx, &loose, true)?;
     }
 
     progress.set("Translating scripts");

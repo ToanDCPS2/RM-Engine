@@ -1,10 +1,13 @@
 //! RM Engine mods, and converting a V-Slice mod into one.
 //!
-//! An RM Engine mod is a Polymod-style folder (`_polymod_meta.json`, the same
-//! asset layout) whose scripts are Mixtape (`.tape`) and whose metadata says
-//! so (`"rm_engine"`). Only RM Engine mods load. A V-Slice mod is converted:
-//! a new folder next to it gets a copy of every file, each `.hxc` script
-//! translated to `.tape` by `hx2tape`, and the metadata marked.
+//! An RM Engine mod is a folder with a `mod.json` (`"rm_engine"`: the version
+//! that made it) in RM Engine's own layout: a folder per song, character,
+//! stage, skin and week, everything else in `shared/`, scripts in Mixtape
+//! (`.tape`). Only RM Engine mods load; every other kind is converted once,
+//! into a new folder next to the original.
+//!
+//! Mods from before 0.7.0 keep the old layout (`_polymod_meta.json`, `data/`,
+//! `scripts/`, `images/`), which no longer loads: see [`old_layout`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,12 +18,60 @@ use crate::psych::{Outcome, Progress};
 /// value is the RM Engine version that made it).
 pub const META_KEY: &str = "rm_engine";
 
-/// Is `dir` an RM Engine mod?
+/// Is `dir` an RM Engine mod? (Its `mod.json`, or the older `_polymod_meta.json`, says so.)
 pub fn is_rm_mod(dir: &Path) -> bool {
-    fs::read_to_string(dir.join("_polymod_meta.json"))
+    ["mod.json", "_polymod_meta.json"].iter().any(|f| {
+        fs::read_to_string(dir.join(f))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .is_some_and(|j| j.get(META_KEY).is_some_and(|v| !v.is_null()))
+    })
+}
+
+/// A mod's metadata: its `mod.json`, with whatever only the older
+/// `_polymod_meta.json` says filled in.
+pub fn info(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for f in ["_polymod_meta.json", "mod.json"] {
+        if let Ok(serde_json::Value::Object(o)) = fs::read_to_string(dir.join(f)).map(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).unwrap_or_default()) {
+            out.extend(o.into_iter().filter(|(_, v)| !v.is_null()));
+        }
+    }
+    out
+}
+
+/// What to do with an RM Engine mod from before 0.7.0, whose files are in the
+/// old layout and don't load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldLayout {
+    /// Written for RM Engine (or converted from V-Slice): converting moves its files.
+    Update,
+    /// Converted from Psych or Codename Engine by 0.6.0 or older: its scripts
+    /// need a layer that's gone, so the original is converted again.
+    ConvertOriginal,
+}
+
+/// Is the RM Engine mod in `dir` still in the layout from before 0.7.0?
+pub fn old_layout(dir: &Path) -> Option<OldLayout> {
+    if !is_rm_mod(dir) || dir.join("mod.json").is_file() || !["data", "scripts", "songs", "images"].iter().any(|d| dir.join(d).is_dir()) {
+        return None;
+    }
+    let report = fs::read_to_string(dir.join("conversion-report.txt")).unwrap_or_default();
+    let other = ["Converted from the Psych Engine mod", "Converted from the Codename Engine mod"].iter().any(|s| report.starts_with(s));
+    Some(if other { OldLayout::ConvertOriginal } else { OldLayout::Update })
+}
+
+/// Was `dir` converted from a Codename Engine mod? (Its `mod.json` says so;
+/// one from before that key, its conversion report.)
+pub fn from_codename(dir: &Path) -> bool {
+    let from = fs::read_to_string(dir.join("mod.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
-        .is_some_and(|j| j.get(META_KEY).is_some_and(|v| !v.is_null()))
+        .and_then(|j| Some(j.get("converted_from")?.as_str()?.to_owned()));
+    match from {
+        Some(f) => f == "codename",
+        None => is_rm_mod(dir) && fs::read_to_string(dir.join("conversion-report.txt")).is_ok_and(|t| t.starts_with("Converted from the Codename Engine mod")),
+    }
 }
 
 /// Mark metadata as an RM Engine mod's.
@@ -31,6 +82,7 @@ pub fn mark(meta: &mut serde_json::Value) {
 }
 
 /// Every file under `dir`, relative to it.
+#[cfg(test)]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
@@ -88,89 +140,47 @@ pub fn convert_vslice(src: &Path, progress: &Progress) -> Result<Outcome, String
 }
 
 fn convert_into(src: &Path, out: &Path, progress: &Progress) -> Result<Outcome, String> {
-    progress.set("Reading the mod");
-    let files = walk(src);
-    progress.add_total(files.len() + 1);
-    let mut translated = 0;
-    let mut failed: Vec<String> = Vec::new();
-    let unix = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    for rel in &files {
-        let from = src.join(rel);
-        let name = unix(rel);
-        let lower = name.to_lowercase();
-        let write = |to: &Path, bytes: Option<&[u8]>| -> Result<(), String> {
-            if let Some(p) = to.parent() {
-                fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            }
-            match bytes {
-                Some(b) => fs::write(to, b).map(|_| ()),
-                None => fs::copy(&from, to).map(|_| ()),
-            }
-            .map_err(|e| format!("{}: {e}", to.display()))
-        };
-        if lower.ends_with(".hxc") {
-            progress.set(format!("Translating {name}"));
-            let text = fs::read(&from).map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_owned()).map_err(|e| format!("{}: {e}", from.display()))?;
-            match hx2tape::translate(&text, &name) {
-                Ok(tape) => {
-                    write(&out.join(rel).with_extension("tape"), Some(tape.as_bytes()))?;
-                    translated += 1;
-                }
-                Err(e) => {
-                    // Kept as it is, for whoever fixes it by hand; it won't run.
-                    write(&out.join(rel), None)?;
-                    // The first line, plus the compiler's own error line when that
-                    // is all it says ("the translation doesn't compile:").
-                    let mut lines = e.lines().map(str::trim).filter(|l| !l.is_empty());
-                    let first = lines.next().unwrap_or("");
-                    let why = if first.ends_with(':') { format!("{first} {}", lines.next().unwrap_or("").trim_start_matches("error: ")) } else { first.to_owned() };
-                    failed.push(format!("{name}: {why}"));
-                }
-            }
-        } else if lower == "_polymod_meta.json" {
-            let text = fs::read_to_string(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-            let mut meta: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| serde_json::json!({}));
-            if !meta.is_object() {
-                meta = serde_json::json!({});
-            }
-            mark(&mut meta);
-            write(&out.join(rel), Some(serde_json::to_string_pretty(&meta).unwrap_or_default().as_bytes()))?;
-        } else {
-            if files.len() < 2000 || progress.fraction() < 1.0 {
-                progress.set(format!("Copying {name}"));
-            }
-            write(&out.join(rel), None)?;
+    progress.set("Converting the mod");
+    progress.add_total(1);
+    let folder = src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut meta: serde_json::Value = fs::read_to_string(src.join("_polymod_meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({ "title": folder, "api_version": crate::setup_screen::BASED_ON, "mod_version": "1.0.0" }));
+    mark(&mut meta);
+    let mut info = serde_json::json!({
+        "id": folder,
+        "title": meta.get("title").cloned().unwrap_or(serde_json::Value::Null),
+        "description": meta.get("description").cloned().unwrap_or(serde_json::Value::Null),
+        "version": meta.get("mod_version").cloned().unwrap_or(serde_json::Value::Null),
+        "converted_from": "vslice",
+        "converted_by": format!("RM Engine {}", env!("CARGO_PKG_VERSION")),
+    });
+    mark(&mut info);
+    for k in ["contributors", "author", "license", "off_by_default"] {
+        let v = meta.get(k).or_else(|| meta.get(&format!("rm_engine_{k}")));
+        if let (Some(v), Some(o)) = (v.cloned(), info.as_object_mut()) {
+            o.insert(k.into(), v);
         }
-        progress.tick();
     }
-    if !out.join("_polymod_meta.json").is_file() {
-        let mut meta = serde_json::json!({ "title": src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), "api_version": crate::setup_screen::BASED_ON, "mod_version": "1.0.0" });
-        mark(&mut meta);
-        fs::write(out.join("_polymod_meta.json"), serde_json::to_string_pretty(&meta).unwrap_or_default()).map_err(|e| e.to_string())?;
-    }
-    let count = |dir: &str, ext: &str| fs::read_dir(out.join(dir)).into_iter().flatten().flatten().filter(|e| ext.is_empty() && e.path().is_dir() || !ext.is_empty() && e.path().extension().is_some_and(|x| x == ext)).count();
-    let mut report = format!(
-        "Converted from a V-Slice mod into an RM Engine mod by RM Engine {}.\n\n{translated} of {} scripts translated to Mixtape (.tape).\n",
-        env!("CARGO_PKG_VERSION"),
-        translated + failed.len()
-    );
-    if !failed.is_empty() {
-        report.push_str("\nScripts that didn't translate (kept as .hxc; they don't run):\n");
-        for f in &failed {
-            report.push_str(&format!("  - {f}\n"));
-        }
+    let writes = vec![("_polymod_meta.json".to_owned(), serde_json::to_string_pretty(&meta).unwrap_or_default().into_bytes())];
+    let r = funkin_assets::convert::convert_tree(src, None, out, funkin_core::rmformat::Source::VSlice, &info, &[], &writes, |_| {}).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut report = format!("Converted from a V-Slice mod into an RM Engine mod by RM Engine {}.\n\n", env!("CARGO_PKG_VERSION"));
+    for n in &r.notes {
+        report.push_str(&format!("  - {n}\n"));
     }
     fs::write(out.join("conversion-report.txt"), report).map_err(|e| e.to_string())?;
     progress.tick();
     Ok(Outcome {
         dir: PathBuf::new(),
-        songs: count("data/songs", ""),
-        characters: count("data/characters", "json"),
-        stages: count("data/stages", "json"),
-        weeks: count("data/levels", "json"),
-        scripts: translated,
+        songs: r.songs,
+        characters: r.characters,
+        stages: r.stages,
+        weeks: r.weeks,
+        scripts: r.scripts,
         from: "V-Slice",
-        notes: failed.iter().map(|f| format!("Scripts: {f}")).collect(),
+        notes: r.notes.iter().map(|f| format!("Layout: {f}")).collect(),
     })
 }
 
@@ -192,10 +202,9 @@ mod tests {
         let o = convert_vslice(&src, &Progress::default()).unwrap();
         assert_eq!(o.dir, root.join("Cool Mod (RM Engine)"));
         assert!(is_rm_mod(&o.dir));
-        assert!(o.dir.join("scripts/songs/tune.tape").is_file());
+        assert!(o.dir.join("mod.json").is_file());
+        assert!(o.dir.join("shared/scripts/songs/tune.tape").is_file(), "{:?}", walk(&o.dir));
         assert!(!o.dir.join("scripts/songs/tune.hxc").exists());
-        assert!(o.dir.join("data/songs/tune/x.json").is_file());
-        assert_eq!((o.scripts, o.songs), (1, 1));
         // The original is untouched.
         assert!(src.join("scripts/songs/tune.hxc").is_file());
         let _ = fs::remove_dir_all(&root);

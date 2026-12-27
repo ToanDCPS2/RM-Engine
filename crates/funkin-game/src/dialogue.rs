@@ -264,7 +264,7 @@ fn who_ref(w: Who) -> HostRef {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(ctx: &Ctx, kind: &str, id: &str) -> Result<T, String> {
-    let path = ctx.assets.root().join("data").join("dialogue").join(kind).join(format!("{id}.json"));
+    let path = ctx.assets.data_dir().join("dialogue").join(kind).join(format!("{id}.json"));
     let text = funkin_core::vfs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -291,7 +291,15 @@ fn load_sprite(ctx: &mut Ctx, path: &str, anims: &[AnimationData], pixel: bool) 
 
 /// The bound script for a dialogue class (`class X extends DialogueBox { super('id') }`).
 fn bind(interp: &mut Interp, ctx: &mut Ctx, base: &str, id: &str, target: HostRef) -> Value {
-    let Some(name) = ctx.state.dialogue_classes.get(&(base.to_owned(), id.to_owned())).cloned() else { return Value::Null };
+    let who = match target.kind {
+        K_CONV => Who::Conv,
+        K_DBOX => Who::Box,
+        _ => Who::Speaker,
+    };
+    let Some(name) = ctx.state.dialogue_classes.get(&(base.to_owned(), id.to_owned())).cloned() else {
+        crate::scripting::api_menu::dialogue_script(interp, ctx, who, id);
+        return Value::Null;
+    };
     let Some(cls) = interp.class(&name) else { return Value::Null };
     ctx.state.binding = Some(target);
     let r = interp.instantiate(ctx, &cls, vec![]);
@@ -322,6 +330,8 @@ pub fn vcall(interp: &mut Interp, ctx: &mut Ctx, who: Who, name: &str, args: Vec
     };
     let r = if let Value::Instance(_) = &script {
         interp.call_method(ctx, &script, name, args)
+    } else if let Some(r) = crate::scripting::api_menu::dialogue_call(interp, ctx, who, name, &args) {
+        r
     } else {
         native(interp, ctx, who, name, args).map(|v| v.unwrap_or(Value::Null))
     };
@@ -345,6 +355,7 @@ fn dispatch_all(interp: &mut Interp, ctx: &mut Ctx, name: &str) {
             }
         }
     }
+    crate::scripting::api_menu::dialogue_notice(interp, ctx, name);
     vcall(interp, ctx, Who::Conv, name, vec![ev]);
 }
 
@@ -635,7 +646,13 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
             let Some(asset) = conv(ctx).and_then(|c| c.data.music.clone()).filter(|m| !m.asset.is_empty()) else { return Ok(Some(Value::Null)) };
             let level = ctx.world.as_deref().and_then(|w| w.stage.directory.clone()).unwrap_or_default();
             let root = ctx.assets.root().to_owned();
-            let path = [root.join(&level).join("music").join(format!("{}.ogg", asset.asset)), ctx.assets.music_path(&asset.asset)]
+            // The stage's library, the music folder (`music/<id>/<id>.ogg`), or
+            // loose in `shared/music` (week 6's `Lunchbox.ogg`).
+            let path = [
+                root.join(&level).join("music").join(format!("{}.ogg", asset.asset)),
+                ctx.assets.music_path(&asset.asset),
+                root.join("shared").join("music").join(format!("{}.ogg", asset.asset)),
+            ]
                 .into_iter()
                 .find(|p| funkin_core::vfs::exists(p));
             match path.map(|p| Pcm::load_ogg(&p)) {
@@ -1106,6 +1123,140 @@ impl Conversation {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The dialogue editor's view of a V-Slice conversation line: the speaker and
+/// box placed as the game places them, and the box's text.
+pub struct VsPreview {
+    speaker: Option<(String, Actor, AnimOffsets)>,
+    dbox: Option<(String, Actor, AnimOffsets, BoxText, [f32; 2])>,
+    font: Option<TtfFont>,
+    cam: GameCamera,
+}
+
+/// A speaker's or box's file, and the names of its animations.
+pub fn vs_part_anims(assets: &crate::assets::Assets, kind: &str, id: &str) -> Vec<String> {
+    let path = assets.data_dir().join("dialogue").join(kind).join(format!("{id}.json"));
+    let Ok(text) = funkin_core::vfs::read_to_string(&path) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return Vec::new() };
+    v.get("animations").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+fn read_part<T: for<'de> Deserialize<'de>>(assets: &crate::assets::Assets, kind: &str, id: &str) -> Option<T> {
+    let path = assets.data_dir().join("dialogue").join(kind).join(format!("{id}.json"));
+    let text = funkin_core::vfs::read_to_string(&path).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| log::warn!("{}: {e}", path.display())).ok()
+}
+
+fn part_sprite(gfx: &mut Gfx, assets: &crate::assets::Assets, path: &str, anims: &[AnimationData], pixel: bool) -> Option<Actor> {
+    // In a song the stage names the level folder the art is in; here, try
+    // the shared images, then each level folder that has the image.
+    let root = assets.root();
+    let mut levels: Vec<Option<String>> = vec![None];
+    if let Ok(dirs) = funkin_core::vfs::read_dir(root) {
+        for d in dirs.into_iter().filter(|d| d.is_dir) {
+            if funkin_core::vfs::exists(&root.join(&d.name).join("images").join(format!("{path}.png"))) {
+                levels.push(Some(d.name));
+            }
+        }
+    }
+    let level = levels.iter().rev().next().cloned().flatten();
+    let mut a = Actor::animated(gfx, assets, path, "sparrow", path, level.as_deref(), anims, !pixel).map_err(|e| log::warn!("dialogue preview {path}: {e}")).ok()?;
+    a.scroll = [0.0, 0.0];
+    a.should_bop = false;
+    Some(a)
+}
+
+/// Play `name` (or the nearest one it has, as `playAnimation` does), moving by its offsets.
+fn play_part(sprite: &mut Actor, offs: &mut AnimOffsets, name: &str) {
+    let mut n = name.to_owned();
+    while !sprite.has_anim(&n) {
+        match n.rfind('-') {
+            Some(i) => n.truncate(i),
+            None if n != "idle" => n = "idle".into(),
+            None => return,
+        }
+    }
+    sprite.play(&n, true, false);
+    let d = offs.apply(&n);
+    sprite.x += d[0];
+    sprite.y += d[1];
+}
+
+impl VsPreview {
+    pub fn new(assets: &crate::assets::Assets) -> Self {
+        Self { speaker: None, dbox: None, font: assets.ttf_path("5by7_Bold.ttf").and_then(|p| TtfFont::load(&p).ok()), cam: GameCamera::new(1.0, VIEW_W as f64, VIEW_H as f64) }
+    }
+
+    /// Show this line's speaker and box (loaded only when they change).
+    pub fn set(&mut self, gfx: &mut Gfx, assets: &crate::assets::Assets, speaker: &str, speaker_anim: Option<&str>, dbox: &str, box_anim: Option<&str>) {
+        if self.speaker.as_ref().map(|s| s.0.as_str()) != Some(speaker) {
+            self.speaker = read_part::<SpeakerData>(assets, "speakers", speaker).and_then(|data| {
+                let mut sprite = part_sprite(gfx, assets, &data.asset_path, &data.animations, data.is_pixel)?;
+                let [fw, fh] = sprite.size();
+                sprite.x = (VIEW_W - fw) / 2.0 + data.offsets[0] as f32;
+                sprite.y = (VIEW_H - fh) / 2.0 + data.offsets[1] as f32;
+                sprite.scale = [data.scale as f32; 2];
+                sprite.flip_x = data.flip_x;
+                let offs = AnimOffsets::take(&mut sprite, &data.animations);
+                Some((speaker.to_owned(), sprite, offs))
+            });
+        }
+        if let Some((_, s, o)) = &mut self.speaker {
+            play_part(s, o, speaker_anim.unwrap_or("idle"));
+        }
+        if self.dbox.as_ref().map(|b| b.0.as_str()) != Some(dbox) {
+            self.dbox = read_part::<BoxData>(assets, "boxes", dbox).and_then(|data| {
+                let mut sprite = part_sprite(gfx, assets, &data.asset_path, &data.animations, data.is_pixel)?;
+                let (gx, gy) = (VIEW_W / 2.0 + data.offsets[0] as f32, VIEW_H / 2.0 + data.offsets[1] as f32);
+                sprite.x = gx;
+                sprite.y = gy;
+                sprite.scale = [data.scale as f32; 2];
+                let offs = AnimOffsets::take(&mut sprite, &data.animations);
+                Some((dbox.to_owned(), sprite, offs, data.text, [gx, gy]))
+            });
+        }
+        if let (Some((_, s, o, ..)), Some(a)) = (&mut self.dbox, box_anim) {
+            play_part(s, o, a);
+        }
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if let Some((_, s, _)) = &mut self.speaker {
+            s.update(dt);
+        }
+        if let Some((_, s, ..)) = &mut self.dbox {
+            s.update(dt);
+        }
+    }
+
+    /// Draw it, with `shown` letters of `text` typed and the backdrop colour (if any).
+    pub fn draw(&self, gfx: &mut Gfx, text: &str, shown: usize, backdrop: Option<&str>) {
+        gfx.set_transform(Affine::IDENTITY);
+        if let Some(c) = backdrop {
+            gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, color(c));
+        }
+        if let Some((_, s, _)) = &self.speaker {
+            s.draw_alpha(gfx, &self.cam, 1.0);
+        }
+        let Some((_, s, _, t, [gx, gy])) = &self.dbox else { return };
+        s.draw_alpha(gfx, &self.cam, 1.0);
+        let Some(font) = &self.font else { return };
+        gfx.set_transform(Affine::IDENTITY);
+        let full = wrap(Some(font), Some(&mut *gfx), text, t.size as f32, t.width as f32);
+        let shown: String = full[..shown.min(full.len())].iter().collect();
+        let lh = font.line_height(t.size as f32);
+        let col = color(t.color.as_deref().unwrap_or("#000000"));
+        let shadow = color(t.shadow_color.as_deref().unwrap_or("#00000000"));
+        let (x, y) = (gx + t.offsets[0] as f32, gy + t.offsets[1] as f32);
+        for (i, line) in shown.split('\n').enumerate() {
+            let ly = y + lh * i as f32;
+            if shadow[3] > 0.0 {
+                font.draw(gfx, line, x + t.shadow_width as f32, ly + t.shadow_width as f32, t.size as f32, shadow);
+            }
+            font.draw(gfx, line, x, ly, t.size as f32, col);
         }
     }
 }

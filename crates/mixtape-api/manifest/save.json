@@ -1,0 +1,13 @@
+{
+  "namespace": "save",
+  "doc": "Values your mod keeps between plays, saved in the player's data folder.",
+  "items": [
+    {"name": "get", "kind": "fn", "args": [{"name": "key", "type": "string"}, {"name": "default", "type": "any", "optional": true}], "type": "any", "status": "native", "doc": "A saved value, or default when it was never saved.", "example": "let wins = save.get(\"wins\", 0);", "from": {"psych": ["getDataFromSave(name, key, default)"], "vslice": ["ModSave.get(key)"]}},
+    {"name": "set", "kind": "fn", "args": [{"name": "key", "type": "string"}, {"name": "value", "type": "any"}], "status": "native", "doc": "Save a value (numbers, text, true/false, lists, maps).", "from": {"psych": ["setDataFromSave(name, key, v)"], "vslice": ["ModSave.set(key, v)"]}},
+    {"name": "remove", "kind": "fn", "args": [{"name": "key", "type": "string"}], "status": "native", "doc": "Forget a saved value.", "from": {"psych": ["eraseSaveData(name)"]}},
+    {"name": "flush", "kind": "fn", "status": "native", "doc": "Write the save to disk now (it's also written when the song ends).", "from": {"psych": ["flushSaveData(name)"], "vslice": ["ModSave.flush()"]}},
+    {"name": "remove_all", "kind": "fn", "args": [{"name": "prefix", "type": "string"}], "status": "native", "doc": "Remove every saved value whose name starts with prefix.", "from": {"psych": ["eraseSaveData(name)"]}},
+    {"name": "beaten", "kind": "fn", "args": [{"name": "song", "type": "string"}, {"name": "opts", "type": "#{ difficulties?, variation? }", "optional": true}], "type": "bool", "status": "native", "doc": "Whether the song was ever cleared.", "from": {"vslice": ["Save.hasBeatenSong"]}},
+    {"name": "beaten_week", "kind": "fn", "args": [{"name": "week", "type": "string"}, {"name": "opts", "type": "#{ difficulties? }", "optional": true}], "type": "bool", "status": "native", "doc": "Whether the week was ever cleared.", "from": {"vslice": ["Save.hasBeatenLevel"]}}
+  ]
+}

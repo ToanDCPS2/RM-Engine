@@ -25,8 +25,9 @@ use crate::world::{CharType, World};
 const STRUMLINE_SIZE: f32 = 104.0;
 const NOTE_SPACING: f32 = STRUMLINE_SIZE + 8.0;
 /// Forever Engine's receptor frame widths (`arrowLEFT0000`, DOWN, UP, RIGHT).
-const FOREVER_ARROW_W: [f32; 4] = [153.0, 156.0, 157.0, 152.0];
 const STRUMLINE_X_OFFSET: f32 = 48.0;
+/// Psych's `STRUM_X + 50`: its opponent's first arrow.
+const PSYCH_STRUM_X: f32 = 92.0;
 const STRUMLINE_Y_OFFSET: f32 = 24.0;
 /// `Strumline.NUDGE`: notes sit 2 px left of the lane centre.
 const NOTE_NUDGE: f32 = 2.0;
@@ -122,26 +123,16 @@ pub struct PlayPrefs {
     pub hide_opponent: bool,
     /// Key presses with no note to hit aren't penalized.
     pub ghost_tapping: bool,
-    /// Psych Engine's time bar.
-    pub psych_time_bar: bool,
-    /// Psych Engine's health bar.
-    pub psych_health_bar: bool,
-    /// Leather Engine's time bar (song name, difficulty and time left), with
-    /// its strumline placement.
-    pub leather_time_bar: bool,
-    /// Leather Engine's health bar colours, score line and side ratings.
-    pub leather_health_bar: bool,
-    /// The rest of Psych Engine's HUD (popup placement, icon bop), which no
-    /// script detection turns off.
-    pub psych_hud: bool,
-    /// Forever Engine's popups and icon bop (no script detection turns these off).
-    pub forever_hud: bool,
-    /// Forever Engine's health bar spot, score line, song title, engine mark
-    /// and "[AUTOPLAY]".
-    pub forever_health_bar: bool,
-    /// Forever Engine's strumline placement.
-    pub forever_strums: bool,
-    /// Options > Strumline Position, for the HUD that's on.
+    /// Options > HUD > Time Bar: 0 off, 1 time left, 2 song name. With it
+    /// on, the strumlines sit lower so it fits above them.
+    pub time_bar: u8,
+    /// Options > HUD > Time Bar Length (share of the screen's width).
+    pub time_bar_length: f32,
+    /// Options > HUD > Colored Health Bar.
+    pub colored_health_bar: bool,
+    /// What the stats line and judgement counter show.
+    pub stats: crate::menus::options_preview::StatShow,
+    /// Options > Strumline Position.
     pub strum_offsets: crate::settings::StrumOffsets,
     /// Notes drawn down tilted 3D highways (see [`Gfx::set_warp`]): one per
     /// strumline, or only the player's with middlescroll.
@@ -406,6 +397,9 @@ pub enum PlayOutcome {
     Died,
     /// A script restarted the song (Psych's `restartSong`).
     Restart,
+    /// A script went to another song (Psych's `loadSong`): its id and difficulty
+    /// (a name, a place in its list, or empty for the one playing now).
+    Load(String, String),
     /// A script left the song for the menus (Psych's `exitSong`).
     Exit,
 }
@@ -452,9 +446,123 @@ thread_local! {
     static PLAYTEST: std::cell::RefCell<Option<Playtest>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the chart editor's playtest is running.
+pub fn is_playtest() -> bool {
+    PLAYTEST.with(|t| t.borrow().is_some())
+}
+
 /// Play `p` instead of registry songs until cleared with `None`.
 pub fn set_playtest(p: Option<Playtest>) {
     PLAYTEST.with(|t| *t.borrow_mut() = p);
+}
+
+thread_local! {
+    static PLAYER_OPTIONS: std::cell::RefCell<Option<serde_json::Map<String, serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+}
+static OPTIONS_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The chart editor's player options for its playtest (instead of the song file's).
+pub fn set_player_options(o: Option<serde_json::Map<String, serde_json::Value>>) {
+    PLAYER_OPTIONS.with(|t| *t.borrow_mut() = o);
+}
+
+/// The options a song locks: the editor's while playtesting, else the song file's.
+pub fn player_options(registry: &funkin_core::song::SongRegistry, req: &PlayRequest) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(o) = PLAYER_OPTIONS.with(|t| t.borrow().clone()) {
+        if PLAYTEST.with(|t| t.borrow().is_some()) {
+            return o;
+        }
+    }
+    match registry.rm_song(&req.song_id) {
+        Some(Ok(song)) => song.player_options_for(if req.variation.is_empty() { "default" } else { &req.variation }, &req.difficulty),
+        _ => Default::default(),
+    }
+}
+
+/// The mod a song is from, by the name its saves go under.
+pub fn song_mod(registry: &funkin_core::song::SongRegistry, song: &str) -> Option<String> {
+    let name = funkin_core::vfs::from_mod(&registry.rm_song_path(song))?.file_name()?.to_string_lossy().into_owned();
+    Some(name.strip_suffix(" (RM Engine)").map(str::to_owned).unwrap_or(name))
+}
+
+/// The player's settings with a song's locks on top (`player_options` in song.json).
+/// Flashing lights can only be locked off, never forced on.
+pub fn locked_settings(s: &crate::settings::Settings, o: &serde_json::Map<String, serde_json::Value>) -> crate::settings::Settings {
+    let mut s = s.clone();
+    let b = |k: &str| o.get(k).and_then(|v| v.as_bool());
+    let n = |k: &str| o.get(k).and_then(|v| v.as_f64());
+    macro_rules! lock {
+        ($($key:literal => $field:ident),* $(,)?) => { $( if let Some(v) = b($key) { s.$field = v; } )* };
+    }
+    lock! {
+        "downscroll" => downscroll,
+        "middlescroll" => middlescroll,
+        "hide_opponent_notes" => hide_opponent_notes,
+        "ghost_tapping" => ghost_tapping,
+        "drum_mode" => drum_mode,
+        "quant_notes" => quant_notes,
+        "note_highway" => note_highway,
+        "highway_angled_notes" => highway_angled_notes,
+        "note_splashes" => note_splashes,
+        "zoom_camera" => zoom_camera,
+        "video_cutscenes" => video_cutscenes,
+        "subtitles" => subtitles,
+        "naughtyness" => naughtyness,
+        "colored_health_bar" => colored_health_bar,
+        "hud_score" => hud_score,
+        "hud_misses" => hud_misses,
+        "hud_accuracy" => hud_accuracy,
+        "hud_rating" => hud_rating,
+        "hud_fc" => hud_fc,
+        "hud_combo" => hud_combo,
+        "hud_nps" => hud_nps,
+        "judgement_counter" => judgement_counter,
+        "antialiasing" => antialiasing,
+        "performance_mode" => performance_mode,
+    }
+    if b("flashing_lights") == Some(false) {
+        s.flashing_lights = false;
+    }
+    if let Some(v) = n("strumline_background") {
+        s.strumline_background = v.clamp(0.0, 100.0).round() as _;
+    }
+    if let Some(v) = n("note_splash_opacity") {
+        s.note_splash_opacity = v.clamp(0.0, 100.0).round() as _;
+    }
+    if let Some(t) = o.get("time_bar").and_then(|v| v.as_str()) {
+        if let Some(i) = crate::settings::TIME_BAR_NAMES.iter().position(|n| n.eq_ignore_ascii_case(t)) {
+            s.time_bar = i as u8;
+        }
+    }
+    if let Some(v) = n("time_bar_length") {
+        s.time_bar_length = v.clamp(20.0, 100.0).round() as _;
+    }
+    if let Some(k) = o.get("note_skin").and_then(|v| v.as_str()) {
+        match k {
+            "Funkin'" | "Pixel" => {
+                s.note_skin.override_on = true;
+                s.note_skin.skin = if k == "Pixel" { "style:pixel".into() } else { "style:funkin".into() };
+                s.note_skin.pixel_songs = true;
+                s.quant_notes = false;
+            }
+            "Quant" => {
+                s.note_skin.override_on = false;
+                s.quant_notes = true;
+            }
+            _ => s.note_skin.override_on = false,
+        }
+    }
+    s
+}
+
+/// Note that a song's locks are on (scripts see them), so they come off after.
+pub fn mark_options_locked(on: bool) {
+    OPTIONS_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether locks were on, clearing the mark.
+pub fn take_options_locked() -> bool {
+    OPTIONS_LOCKED.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct PlayScene {
@@ -464,6 +572,17 @@ pub struct PlayScene {
     player_voices: Vec<Arc<Track>>,
     /// The player vocals' full volume (the chart editor's, when playtesting with its audio settings).
     player_vocal_volume: f32,
+    opponent_voices: Vec<Arc<Track>>,
+    /// Both voices' full volume before `song.voices_volume`, and what that is now.
+    voices_base: [f32; 2],
+    /// The instrumental's own volume, what scripts scaled it by, and their
+    /// fade: from, to, time so far, length (s).
+    inst_base: f32,
+    inst_scale: f32,
+    inst_fade: Option<[f32; 4]>,
+    voices_scale: f32,
+    /// Sides scripts silenced (`song.player_voice`, `song.opponent_voice`).
+    voices_off: [bool; 2],
     song_length_ms: f64,
     offset_ms: f64,
     scroll_speed: f64,
@@ -501,6 +620,12 @@ pub struct PlayScene {
     song_tracks: Vec<Arc<Track>>,
     start_ms: f64,
     last_step: i64,
+    /// Steps already told to scripts for each held note (side, note).
+    hold_ticks: std::collections::HashMap<(usize, usize), u32>,
+    /// Note keys pressed (true) and let go since the last frame, for scripts.
+    key_events: Vec<(usize, bool)>,
+    /// The camera was sent to a character: scripts hear about it this frame.
+    camera_moved: bool,
     /// `iconP1` / `iconP2`.
     icons: [Option<HealthIcon>; 2],
     /// The health bar's displayed value (`PlayState.healthLerp`).
@@ -521,6 +646,8 @@ pub struct PlayScene {
     /// `toggleOldIcon` (the 9 key): the other player icon, swapped in and out.
     old_icon: Option<HealthIcon>,
     countdown_shown: Option<(usize, f64)>,
+    /// A converted song's HUD uses its mod's own `vcr.ttf`, as in Psych.
+    hud_font: Option<TtfFont>,
     /// The game over screen, once the player has died.
     death: Option<crate::game_over::GameOver>,
     /// `getDeathPreTransitionDelay()`: seconds left before the game over opens.
@@ -533,10 +660,10 @@ pub struct PlayScene {
     results_zoom: Option<f64>,
     /// Seconds of play since the scene opened (stops while paused).
     scene_time: f32,
-    /// Psych Engine's score text bop: when the last note was hit.
-    score_bop: Option<f32>,
-    /// Forever Engine's rank, which sticks when the accuracy drops under all.
-    forever_rank: std::cell::Cell<&'static str>,
+    /// When (in `scene_time`) the arrows began to fade in.
+    arrows_from: f32,
+    /// When the player's notes were hit in the last second (for notes per second).
+    hit_times: std::collections::VecDeque<f32>,
     /// `resetPlayState`: notes vwoosh in, the arrows don't fade in again.
     restart: bool,
     /// The vwoosh-in started: notes up to this time (ms) were on screen.
@@ -568,6 +695,12 @@ pub struct PlayScene {
     /// Difficulties of this variation (pause menu).
     pub difficulties: Vec<String>,
     inst_offset_ms: f64,
+    /// Where the opponent's first arrow starts: V-Slice's 48, or Psych's 92
+    /// (`STRUM_X + 50`) for songs imported from Psych, whose scripts move
+    /// arrows relative to Psych's spots.
+    strum_x: f32,
+    /// The song's `rules.hold_alpha`.
+    hold_alpha: f32,
     prefs: PlayPrefs,
     subtitles: Vec<Subtitle>,
     /// RESET was pressed: die on the next update.
@@ -587,12 +720,16 @@ pub struct PlayScene {
     /// A script cancelled the countdown: the song holds (audio paused) until
     /// `startCountdown` (or the cutscene video ending).
     held: bool,
+    /// A pop-up screen paused the song last frame.
+    screen_paused: bool,
     /// The accept key was pressed during a conversation.
     advance_dialogue: bool,
     /// From the pause menu: skip (false) or restart (true) the conversation.
     dialogue_cmd: Option<bool>,
     /// A camera flash a script asked for: colour, duration (s), start (song ms).
     script_flash: Option<([f32; 4], f32, f64)>,
+    /// The song's modchart (`data/modcharts/`), if it has one.
+    modchart: Option<crate::modchart::Modchart>,
 }
 
 /// The note direction for a lane (0 = left .. 3 = right).
@@ -628,29 +765,48 @@ impl PlayScene {
             .notes(&request.difficulty)
             .ok_or("no notes for difficulty")?;
         let scroll_speed = var.chart.scroll_speed(&request.difficulty);
+        let modchart = crate::modchart::load(assets.root(), &request.song_id, &var.metadata.variation).filter(|m| !m.is_empty());
         // The song's note style, or the player's own (Options > NOTE SKIN).
         let note_style = {
             let song = if meta.play_data.note_style.is_empty() { "funkin".to_owned() } else { meta.play_data.note_style.clone() };
             crate::note_skins::song_style(assets, song, prefs.skin_override.as_ref())
         };
 
+        let rm_song = registry.rm_song(&request.song_id).and_then(Result::ok);
+        let from_psych = rm_song.as_ref().is_some_and(|s| s.rules_for(&var.metadata.variation).came_from == "psych");
+        let strum_x = if from_psych { PSYCH_STRUM_X } else { STRUMLINE_X_OFFSET };
+        let hold_alpha = rm_song.as_ref().map_or(1.0, |s| s.rules_for(&var.metadata.variation).hold_alpha as f32);
+        let botplay_own = botplay;
         let config = PlayConfig {
             scroll_speed,
             botplay,
             practice,
             ghost_tapping: prefs.ghost_tapping,
+            // An RM song's own rules (health, timing windows, score).
+            rules: rm_song.as_ref().map(|s| s.rules_for(&var.metadata.variation).to_session()),
             ..Default::default()
         };
         let session =
             PlaySession::new(config, &meta.time_changes, notes, &var.chart.events, note_flags);
 
         let inst_id = request.instrumental.as_ref().filter(|i| !i.is_empty()).unwrap_or(&meta.play_data.characters.instrumental);
+        // Without music (a mod's menu made as a song) it's silent, and only a
+        // script ends it.
+        let mut silent = false;
         let inst = match &playtest {
             Some((_, Some(pcm), ..)) => Track::new(pcm.clone()),
             Some((_, None, ..)) => Track::new(Pcm { samples: vec![0.0; 2], rate: 44100 }),
-            None => song_track(&registry.inst_path(&request.song_id, inst_id))?,
+            None => {
+                let path = registry.inst_path(&request.song_id, inst_id);
+                silent = !funkin_core::vfs::exists(&path);
+                if silent {
+                    Track::new(Pcm { samples: vec![0.0; 2], rate: 44100 })
+                } else {
+                    song_track(&path)?
+                }
+            }
         };
-        let song_length_ms = inst.pcm.duration_ms();
+        let song_length_ms = if silent { 0.0 } else { inst.pcm.duration_ms() };
         let inst_track = inst.clone();
         let load = |paths: Vec<std::path::PathBuf>| -> Result<Vec<Arc<Track>>, String> {
             paths
@@ -706,10 +862,16 @@ impl PlayScene {
         } };
 
         if let Some(w) = &mut world {
-            w.psych = var.chart.generated_by.contains("Psych Engine converter");
+            w.psych = from_psych;
+            w.ported_sings = from_psych || rm_song.as_ref().is_some_and(|s| s.rules_for(&var.metadata.variation).came_from == "codename");
+            if w.ported_sings {
+                for c in w.chars.iter_mut().flatten() {
+                    c.use_ported_sings();
+                }
+            }
             if w.psych {
                 for c in w.chars.iter_mut().flatten() {
-                    c.actor.psych_scale0 = Some(c.actor.scale);
+                    c.use_psych_rules();
                 }
             }
         }
@@ -740,6 +902,17 @@ impl PlayScene {
                 w.camera.follow_point = p;
                 w.camera.snap();
             }
+            // Psych starts on the girlfriend and goes to the first section's
+            // singer during the countdown.
+            if w.psych {
+                if prefs.camera_follow.is_none() {
+                    w.camera.follow_point = w.chars[2].as_ref().map_or([0.0; 2], |c| c.focus);
+                    w.camera.snap();
+                }
+                if let Some(ev) = var.chart.events.iter().find(|e| e.event_kind == "FocusCamera").filter(|e| e.time <= 0.0) {
+                    w.handle_event(ev, 0.0);
+                }
+            }
         }
         let scripts = {
             let st = crate::scripting::HostState {
@@ -749,19 +922,31 @@ impl PlayScene {
                 chart_meta: Some(meta.clone()),
                 is_story: request.is_story,
                 restart: prefs.restart,
+                botplay_own,
                 naughty: prefs.naughty,
                 difficulty: request.difficulty.clone(),
                 variation: request.variation.clone(),
                 beat_ms: session.conductor.beat_length_ms(),
                 step_ms: session.conductor.step_length_ms(),
                 bpm: 60_000.0 / session.conductor.beat_length_ms(),
+                health: session.health,
                 advance_key: prefs.advance_key.to_owned(),
                 song_event_kinds: session.events.iter().map(|e| e.event_kind.clone()).collect(),
                 note_style_id: note_style.clone(),
                 chart_notes: std::rc::Rc::new(notes.to_vec()),
+                chart_events: std::rc::Rc::new(session.events.clone()),
                 scroll_speed,
+                has_voices: !player_voices.is_empty() || !opponent_voices.is_empty(),
                 ..Default::default()
             };
+            let mut st = st;
+            seed_places(&mut st, assets, &note_style, &prefs, strum_x);
+            // Scripts that measure the bar or icons as they load read real sizes;
+            // the bar's own spot is left open, for a script that swaps its picture.
+            if let Ok(bar) = assets.texture(gfx, "shared:healthBar") {
+                seed_hud(&st.hud, gfx, bar, prefs.downscroll, &icons, HEALTH_STARTING, world.as_ref().is_some_and(|w| w.psych));
+                st.hud[crate::scripting::HUD_BAR_BG].rect.set([0.0; 4]);
+            }
             let mut s = crate::scripting::Scripts::load(gfx, assets, audio, world.as_mut(), st, tex_mark);
             // The switch into PlayState (multikey sets its key count and strumlines here).
             s.state_change(gfx, world.as_mut(), audio, true);
@@ -769,29 +954,9 @@ impl PlayScene {
             // health bar, or move the strumlines, plays without the Psych
             // Engine health bar / time bar (which would fight them).
             let hud = s.hud_takeover();
-            if hud.health_bar && prefs.psych_health_bar {
-                log::info!("scripts take over the health bar: Psych Engine health bar off for this song");
-                prefs.psych_health_bar = false;
-            }
-            if hud.strumlines && prefs.psych_time_bar {
-                log::info!("scripts move the strumlines: Psych Engine time bar off for this song");
-                prefs.psych_time_bar = false;
-            }
-            if hud.health_bar && prefs.leather_health_bar {
-                log::info!("scripts take over the health bar: Leather Engine health bar and score line off for this song");
-                prefs.leather_health_bar = false;
-            }
-            if hud.strumlines && prefs.leather_time_bar {
-                log::info!("scripts move the strumlines: Leather Engine time bar off for this song");
-                prefs.leather_time_bar = false;
-            }
-            if hud.health_bar && prefs.forever_health_bar {
-                log::info!("scripts take over the health bar: Forever Engine health bar and score line off for this song");
-                prefs.forever_health_bar = false;
-            }
-            if hud.strumlines && prefs.forever_strums {
-                log::info!("scripts move the strumlines: Forever Engine strumline placement off for this song");
-                prefs.forever_strums = false;
+            if hud.strumlines && prefs.time_bar != 0 {
+                log::info!("scripts move the strumlines: time bar off for this song");
+                prefs.time_bar = 0;
             }
             if prefs.drum && (hud.strumlines || s.key_count() != 4) {
                 log::info!("scripts move the strumlines (or the song isn't 4-key): Drum Mode off for this song");
@@ -811,7 +976,7 @@ impl PlayScene {
             // Stage scripts lay out around `healthBarBG` in `create`, so give
             // the HUD its spots first.
             if let Ok(bar) = assets.texture(gfx, "shared:healthBar") {
-                seed_hud(&s.state.hud, gfx, bar, prefs.psych_health_bar, prefs.leather_health_bar, prefs.forever_health_bar, prefs.downscroll, &icons, HEALTH_STARTING);
+                seed_hud(&s.state.hud, gfx, bar, prefs.downscroll, &icons, HEALTH_STARTING, world.as_ref().is_some_and(|w| w.psych));
             }
             s.create(gfx, world.as_mut(), audio);
             s.state_change(gfx, world.as_mut(), audio, false);
@@ -821,7 +986,7 @@ impl PlayScene {
         // Subtitles: `songs/<id>/subtitles/song-lyrics[-<variation>].srt`.
         let subtitles = if prefs.subtitles {
             let suffix = if request.variation.is_empty() || request.variation == "default" { String::new() } else { format!("-{}", request.variation) };
-            let p = assets.root().join("data").join("songs").join(&request.song_id).join("subtitles").join(format!("song-lyrics{suffix}.srt"));
+            let p = assets.root().join("songs").join(&request.song_id).join("subtitles").join(format!("song-lyrics{suffix}.srt"));
             funkin_core::vfs::read_to_string(&p).map(|s| parse_srt(&s)).unwrap_or_default()
         } else {
             Vec::new()
@@ -840,7 +1005,7 @@ impl PlayScene {
         }
         let mut tracks = vec![inst];
         tracks.extend(player_voices.iter().cloned());
-        tracks.extend(opponent_voices);
+        tracks.extend(opponent_voices.iter().cloned());
         // Five beats of lead-in for the countdown, as in `PlayState.startCountdown`.
         // `--start`: notes before the skip point are dropped; chart events
         // before it all fire on the first update, so the stage catches up.
@@ -867,11 +1032,19 @@ impl PlayScene {
             meta.song_name, request.difficulty, meta.artist
         );
         Ok(Self {
+            modchart,
             request,
             session,
             events: Vec::new(),
             player_voices,
             player_vocal_volume: player_vol,
+            opponent_voices,
+            voices_base: [player_vol, opponent_vol],
+            inst_base: inst_vol,
+            inst_scale: 1.0,
+            inst_fade: None,
+            voices_scale: 1.0,
+            voices_off: [false; 2],
             song_length_ms,
             offset_ms: inst_offset_ms + global_offset_ms,
             scroll_speed,
@@ -896,6 +1069,9 @@ impl PlayScene {
             song_tracks,
             start_ms,
             last_step: i64::MIN,
+            hold_ticks: Default::default(),
+            key_events: vec![],
+            camera_moved: false,
             icons,
             health_lerp: HEALTH_STARTING,
             icon_step: i64::MIN,
@@ -908,13 +1084,14 @@ impl PlayScene {
             temp_vocals: None,
             old_icon: HealthIcon::load_data(gfx, assets, IconData::old_bf(), true),
             countdown_shown: None,
+            hud_font: from_psych.then(|| assets.ttf_path("vcr.ttf")).flatten().and_then(|p| TtfFont::load(&p).map_err(|e| log::warn!("{e}")).ok()),
             death: None,
             death_wait: None,
             intro_fade: None,
             results_zoom: None,
             scene_time: 0.0,
-            score_bop: None,
-            forever_rank: std::cell::Cell::new("N/A"),
+            arrows_from: 0.0,
+            hit_times: Default::default(),
             restart: prefs.restart,
             vwoosh_cut: None,
             hurt_notes: None,
@@ -932,6 +1109,8 @@ impl PlayScene {
             player: chars.player.clone(),
             difficulties,
             inst_offset_ms,
+            strum_x,
+            hold_alpha,
             prefs,
             subtitles,
             reset: false,
@@ -942,6 +1121,7 @@ impl PlayScene {
             video_fade: None,
             song_end_held: false,
             held: false,
+            screen_paused: false,
             advance_dialogue: false,
             dialogue_cmd: None,
             script_flash: None,
@@ -956,14 +1136,32 @@ impl PlayScene {
             return false;
         }
         self.popups.clear();
+        // Psych stops every tween and timer when the player dies.
+        if self.world.as_ref().is_some_and(|w| w.psych) {
+            self.scripts.stop_motion();
+        }
         let st = |s: &crate::scripting::Scripts, f: &str| s.class_static_str("GameOverSubState", f).unwrap_or_default();
         // A converted Psych mod's `GameOverSubstate.characterName`: the player is
         // replaced by that character for the death, as Psych's game over does.
         let psych = |s: &crate::scripting::Scripts, f: &str| s.class_static_str("GameOverSubState", f).filter(|v| !v.trim().is_empty());
-        if let (Some(id), Some(w)) = (psych(&self.scripts, "psychCharacterName"), self.world.as_mut()) {
+        // One of Psych's own dead characters named by a script: ours, framed as there.
+        let mut built_in = None;
+        if let (Some(id), Some(w)) = (psych(&self.scripts, "characterName"), self.world.as_mut()) {
             if w.chars[0].as_ref().is_some_and(|c| c.id != id) {
                 if let Err(e) = w.swap_character(gfx, assets, 0, &id, None) {
-                    log::warn!("game over character {id}: {e}");
+                    let look = crate::psych::chart::dead_look(&id).filter(|_| w.psych);
+                    match (look, crate::psych::base_alias(&id)) {
+                        (Some(look), Some(ours)) => {
+                            if w.chars[0].as_ref().is_some_and(|c| c.id != ours) {
+                                if let Err(e) = w.swap_character(gfx, assets, 0, ours, None) {
+                                    log::warn!("game over character {ours}: {e}");
+                                }
+                            }
+                            let nene = w.chars[2].as_ref().is_some_and(|c| c.id == "nene");
+                            built_in = Some((look, id == "pico-dead" && !nene));
+                        }
+                        _ => log::warn!("game over character {id}: {e}"),
+                    }
                 }
             }
         }
@@ -972,11 +1170,18 @@ impl PlayScene {
             music_suffix: st(&self.scripts, "musicSuffix"),
             blue_ball_suffix: st(&self.scripts, "blueBallSuffix"),
             anim_suffix: st(&self.scripts, "animationSuffix"),
-            sound: psych(&self.scripts, "psychDeathSoundName"),
-            loop_music: psych(&self.scripts, "psychLoopSoundName"),
-            end_music: psych(&self.scripts, "psychEndSoundName"),
+            sound: psych(&self.scripts, "deathSoundName"),
+            loop_music: psych(&self.scripts, "loopSoundName"),
+            end_music: psych(&self.scripts, "endSoundName"),
+            cam_from_feet: self.scripts.game_over_point("cameraFromFeet"),
+            cam_speed: self.scripts.game_over_value("cameraSpeed").map(|v| v.f()),
+            no_extras: self.scripts.game_over_value("extras").is_some_and(|v| !v.truthy()),
             ..Default::default()
         };
+        if let Some((look, alone)) = built_in {
+            cfg.cam_from_feet = Some(look);
+            cfg.no_extras |= alone;
+        }
         self.scripts.go_begin([0.0; 2]);
         if has_bf {
             let o = self.scripts.char_call(gfx, self.world.as_mut(), audio, 0, "getDeathCameraOffsets", vec![]);
@@ -992,6 +1197,7 @@ impl PlayScene {
         let d = crate::game_over::GameOver::new(w, cfg);
         self.scripts.go_set_follow(d.follow);
         self.death = Some(d);
+        self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onGameOver", &crate::scripting::event(vec![]));
         true
     }
 
@@ -1041,13 +1247,23 @@ impl PlayScene {
         }
     }
 
+    /// How long the game over screen has been up.
+    pub fn death_secs(&self) -> f64 {
+        self.death.as_ref().map_or(0.0, |d| d.time as f64)
+    }
+
     pub fn death_update(&mut self, gfx: &mut Gfx, dt: f32, audio: &Audio, assets: &Assets) -> crate::game_over::DeathAction {
         let (Some(d), Some(w)) = (&mut self.death, &mut self.world) else { return crate::game_over::DeathAction::None };
         let mut ctl = self.scripts.go_ctl();
         let added = self.scripts.go_added().to_vec();
         let mut reqs = Vec::new();
+        let was_ending = ctl.is_ending;
         let action = d.update(dt, w, audio, assets, &mut ctl, &added, &mut reqs);
+        let confirmed = ctl.is_ending && !was_ending;
         self.scripts.set_go_ctl(ctl);
+        if confirmed {
+            self.scripts.dispatch(gfx, self.world.as_mut(), audio, "rmRetry", crate::scripting::event(vec![]));
+        }
         self.death_pump(gfx, audio, assets, reqs);
         self.scripts.death_tick(gfx, self.world.as_mut(), audio, dt as f64);
         self.death_pump(gfx, audio, assets, Vec::new());
@@ -1182,100 +1398,25 @@ impl PlayScene {
         self.reset = true;
     }
 
-    /// Strumline layout: the centre x of each lane per side (None = hidden)
-    /// and each side's alpha.
-    /// The receptors' style offsets, scaled hitbox and scale (this song's
-    /// lanes, else the note style's).
-    fn receptor_geom(&self, skin: &NoteSkin) -> ([f32; 2], (f32, f32), f32) {
-        self.lanes.as_ref().map_or((skin.strum_off, skin.strum_size, skin.strum_scale), |l| (l.strum_off, l.strum_size, l.strum_scale))
-    }
-
-    fn layout(&self, skin: &NoteSkin) -> ([[Option<f32>; MAX_KEY_COUNT]; 2], [f32; 2]) {
-        let p = &self.prefs;
+    fn layout(&self, _skin: &NoteSkin) -> ([[Option<f32>; MAX_KEY_COUNT]; 2], [f32; 2]) {
         let xpos = |side: usize, i: usize| self.lanes.as_ref().and_then(|l| l.xpos[side].get(i).copied()).unwrap_or(i as f32 * NOTE_SPACING);
-        let lane = |base: f32, i: usize| base + i as f32 * NOTE_SPACING + STRUMLINE_SIZE / 2.0;
-        let mut xs = [[None; MAX_KEY_COUNT]; 2];
-        let mut alpha = [1.0, 1.0];
-        if self.keys != 4 {
-            for i in 0..self.keys {
-                xs[0][i] = Some(VIEW_W / 2.0 + STRUMLINE_X_OFFSET + xpos(0, i) + STRUMLINE_SIZE / 2.0);
-                xs[1][i] = Some(STRUMLINE_X_OFFSET + xpos(1, i) + STRUMLINE_SIZE / 2.0);
-            }
-        } else if p.middlescroll {
-            let base = (VIEW_W - 4.0 * NOTE_SPACING) / 2.0;
-            for i in 0..4 {
-                xs[0][i] = Some(lane(base, i));
-                // The opponent's lanes split to either side.
-                xs[1][i] = Some(if i < 2 {
-                    lane(STRUMLINE_X_OFFSET, i)
-                } else {
-                    lane(VIEW_W - STRUMLINE_X_OFFSET - 4.0 * NOTE_SPACING, i)
-                });
-            }
-            alpha[1] = 0.35;
-        } else {
-            // Psych Engine: `STRUM_X` 42 + 50, 44 px right of the base game's.
-            // Forever Engine: `Strumline`s centred on 25% and 75% across (each
-            // lane's x 25 px left of that, less two lanes, + 112 a lane), and
-            // each receptor drawn centred on its full-size `arrowLEFT` etc.
-            // frame (scaled 0.7 with its offset back at 0), not on the scaled
-            // hitbox. Here: the x that puts our receptor's middle there.
-            if p.forever_strums {
-                let (off, (rw, _), _) = self.receptor_geom(skin);
-                let ours = -STRUMLINE_SIZE / 2.0 + RECEPTOR_INITIAL_OFFSET + off[0] + rw / 2.0;
-                for i in 0..4 {
-                    let mid = -25.0 - 2.0 * NOTE_SPACING + NOTE_SPACING * i as f32 + FOREVER_ARROW_W[i] / 2.0;
-                    xs[0][i] = Some(VIEW_W * 0.75 + mid - ours);
-                    xs[1][i] = Some(VIEW_W * 0.25 + mid - ours);
-                }
-                if p.hide_opponent {
-                    xs[1] = [None; MAX_KEY_COUNT];
-                }
-                return (xs, alpha);
-            }
-            let dx = if p.psych_time_bar { 44.0 } else { 0.0 };
-            for i in 0..4 {
-                xs[0][i] = Some(VIEW_W / 2.0 + STRUMLINE_X_OFFSET + dx + xpos(0, i) + STRUMLINE_SIZE / 2.0);
-                xs[1][i] = Some(STRUMLINE_X_OFFSET + dx + xpos(1, i) + STRUMLINE_SIZE / 2.0);
-            }
-        }
-        if p.hide_opponent {
-            xs[1] = [None; MAX_KEY_COUNT];
-        }
-        (xs, alpha)
+        lane_layout(&self.prefs, self.keys, self.strum_x, &xpos)
     }
 
     /// The strumlines' y (`PlayState`): `STRUMLINE_Y_OFFSET` from the top, or
     /// in downscroll `height - strumline.height - STRUMLINE_Y_OFFSET - offsets[1]`,
     /// where the strumline's height is its receptors' hitbox height.
     ///
-    /// With the Psych Engine time bar on, Psych's placement is used instead:
-    /// the receptors' top at 50, or `height - 150` in downscroll.
+    /// With the time bar on, the receptors move away from it: their top at
+    /// 50, or `height - 190` in downscroll (the bar is at the bottom then).
     fn strum_y(&self, skin: &NoteSkin) -> f32 {
-        if self.prefs.psych_time_bar {
-            let top = if self.prefs.downscroll { VIEW_H - 150.0 } else { 50.0 };
-            return top - self.lanes.as_ref().map_or(skin.strum_off, |l| l.strum_off)[1];
-        }
-        // Forever Engine: the receptors' y 25 (or `height - 175` in
-        // downscroll), drawn centred on their full-size frames (about 155 px).
-        if self.prefs.forever_strums && self.keys == 4 && !self.prefs.middlescroll {
-            let (off, (_, rh), _) = self.receptor_geom(skin);
-            let top = if self.prefs.downscroll { VIEW_H - 175.0 } else { 25.0 };
-            return top + 155.0 / 2.0 - rh / 2.0 - off[1];
-        }
-        // Leather Engine: the receptors centred on its `strumLine` (y 100, or
-        // `height - 100` in downscroll).
-        if self.prefs.leather_time_bar {
-            let (off, size) = self.lanes.as_ref().map_or((skin.strum_off, skin.strum_size), |l| (l.strum_off, l.strum_size));
-            let centre = if self.prefs.downscroll { VIEW_H - 100.0 } else { 100.0 };
-            return centre - size.1 / 2.0 - off[1];
-        }
         let (off, size) = self.lanes.as_ref().map_or((skin.strum_off, skin.strum_size), |l| (l.strum_off, l.strum_size));
-        if self.prefs.downscroll {
-            VIEW_H - size.1 - STRUMLINE_Y_OFFSET - off[1]
-        } else {
-            STRUMLINE_Y_OFFSET
-        }
+        strum_y_of(&self.prefs, self.psych(), off, size)
+    }
+
+    /// A song converted from Psych Engine.
+    fn psych(&self) -> bool {
+        self.strum_x == PSYCH_STRUM_X
     }
 
     fn song_time(&self, audio: &Audio, at: Instant) -> f64 {
@@ -1287,12 +1428,16 @@ impl PlayScene {
     }
 
     pub fn key_down(&mut self, audio: &Audio, dir: NoteDirection, at: Instant) {
+        if self.scripts.state.keys_locked {
+            return;
+        }
         if self.keys != 4 {
             return;
         }
         let t = self.song_time(audio, at);
         self.session.press(dir, t);
         self.keys_held[dir.index()] = true;
+        self.key_events.push((dir.index(), true));
         self.strums[0][dir.index()] = StrumAnim::Press;
         self.strum_timer[0][dir.index()] = None;
     }
@@ -1302,9 +1447,31 @@ impl PlayScene {
             return;
         }
         self.session.release(dir);
+        self.key_events.push((dir.index(), false));
         self.keys_held[dir.index()] = false;
         self.strums[0][dir.index()] = StrumAnim::Static;
         self.strum_timer[0][dir.index()] = None;
+    }
+
+    /// Dev-only `perform`: the keys a player would press or let go of right now
+    /// (lane, pressed), skipping every `miss`th note (0: none).
+    pub fn performer_keys(&self, miss: usize) -> Vec<(usize, bool)> {
+        let pos = self.session.conductor.song_position;
+        let line = &self.session.player;
+        let mut out = vec![];
+        for lane in 0..4 {
+            let due = line.notes.iter().enumerate().skip(line.cursor()).take_while(|(_, n)| n.strum_time() <= pos).any(|(i, n)| {
+                n.direction.index() == lane && !n.has_been_hit && !n.has_missed && !n.flags.ignore && !n.flags.hit_causes_miss && (miss == 0 || (i + 1) % miss != 0)
+            });
+            let held = self.keys_held[lane];
+            if held && (due || !self.hold_active(0, lane, pos)) {
+                out.push((lane, false));
+            }
+            if due {
+                out.push((lane, true));
+            }
+        }
+        out
     }
 
     /// Is a sustain currently being held in `lane` on `side` (0 = player)?
@@ -1317,6 +1484,67 @@ impl PlayScene {
                 n.direction.index() == lane
                     && n.hold.as_ref().is_some_and(|h| h.alive && h.hit_note && !h.missed_note)
             })
+    }
+
+    /// Girlfriend is singing a hold (hers, not its side's character's).
+    fn gf_holding(&self, pos: f64) -> bool {
+        [&self.session.player, &self.session.opponent].into_iter().any(|line| {
+            line.notes[line.cursor()..].iter().take_while(|n| n.strum_time() <= pos).any(|n| {
+                n.hold.as_ref().is_some_and(|h| h.alive && h.hit_note && !h.missed_note) && gf_sings(n)
+            })
+        })
+    }
+
+    /// Tell scripts about something in a lane.
+    fn lane_event(&mut self, gfx: &mut Gfx, audio: &Audio, hook: &str, lane: usize) {
+        let ev = crate::scripting::event(vec![("dir", Value::Int(lane as i64))]);
+        self.scripts.dispatch(gfx, self.world.as_mut(), audio, hook, ev);
+    }
+
+    /// `unload`: the song is being left.
+    pub fn unload_scripts(&mut self, gfx: &mut Gfx, audio: &Audio) {
+        self.scripts.dispatch(gfx, self.world.as_mut(), audio, "rmUnload", crate::scripting::event(vec![]));
+        // Their music and sounds end with the song.
+        self.scripts.stop_sounds(audio);
+    }
+
+    /// `resume`: the pause menu closed and the song goes on.
+    pub fn script_resume(&mut self, gfx: &mut Gfx, audio: &Audio) {
+        self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onResume", crate::scripting::event(vec![]));
+    }
+
+    /// `hold_tick`: once per step of a hold's length while it's held.
+    fn tick_holds(&mut self, gfx: &mut Gfx, audio: &Audio, pos: f64, step_ms: f64) {
+        let mut due = Vec::new();
+        for (side, line) in [&self.session.player, &self.session.opponent].into_iter().enumerate() {
+            let from = line.cursor();
+            for (i, n) in line.notes[from..].iter().enumerate().take_while(|(_, n)| n.strum_time() <= pos) {
+                let Some(h) = n.hold.as_ref().filter(|h| h.alive && h.hit_note && !h.missed_note) else { continue };
+                let all = (h.full_sustain_length / step_ms).round() as u32;
+                let now = (((pos - n.strum_time()) / step_ms).floor() as u32 + 1).min(all);
+                let told = self.hold_ticks.entry((side, from + i)).or_insert(0);
+                due.extend((*told..now).map(|_| (side, from + i)));
+                *told = now.max(*told);
+            }
+        }
+        for (side, i) in due {
+            // Psych's sustain pieces sing and light their arrow again, one a step.
+            let suffix = self.note_suffix(side, i);
+            if let Some(w) = self.world.as_mut().filter(|w| w.psych) {
+                let n = &(if side == 0 { &self.session.player } else { &self.session.opponent }).notes[i];
+                let lane = n.direction.index();
+                self.strums[side][lane] = StrumAnim::Confirm { since: pos };
+                self.strum_timer[side][lane] = (side == 1 || self.session.config.botplay).then_some(pos);
+                let kind = n.data.kind.as_deref().unwrap_or_default();
+                if !n.flags.no_animation && !self.scripts.note_kind_no_anim(kind) {
+                    w.hold_tick(side == 0, n.direction, kind, gf_sings(n), suffix.as_deref());
+                }
+            }
+            self.take_script_health();
+            self.scripts.state.health = self.session.health;
+            let ev = self.note_event_ref(side, i, None);
+            self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onNoteHoldTick", ev);
+        }
     }
 
     /// `Strumline.playNoteSplash` + `NoteSplash.play`: a random variant at a
@@ -1456,6 +1684,9 @@ impl PlayScene {
             hold_u: (0..keys).map(|l| skin.hold_u[l % 4]).collect(),
             xpos: [0, 1].map(|s| (0..keys).map(|l| l as f32 * NOTE_SPACING * self.scripts.state.strum[s].spacing).collect()),
         };
+        if self.psych() {
+            (ln.strum_off, ln.strum_size) = psych_box(skin.strum_off, skin.strum_size, skin.strum_art);
+        }
         self.scripts.state.hold_tex = Some(skin.hold);
         let splash_size = skin.splash.as_ref().and_then(|sp| sp.atlas.frames.first()).map_or((0.0, 0.0), |f| (f.frame_w, f.frame_h));
         let look = |sp: &SplashSkin, s: f32| crate::scripting::SplashLook { fps: sp.framerate, variance: sp.variance, size: [splash_size.0 * s, splash_size.1 * s], scale: s };
@@ -1571,25 +1802,14 @@ impl PlayScene {
     }
 
     /// `applyScore` with `isComboBreak`: a broken combo of 10+ shows "000".
-    fn combo_break(&mut self, skin: &NoteSkin) {
+    fn combo_break(&mut self, gfx: &Gfx, skin: &NoteSkin) {
         if self.popup_combo >= 10 {
-            self.display_combo(skin, 0);
+            self.display_combo(gfx, skin, 0);
         }
         self.popup_combo = 0;
     }
 
     /// `PopUpStuff.displayRating`.
-    fn icon_bop(&self) -> crate::health_icon::EngineBop {
-        use crate::health_icon::EngineBop;
-        if self.prefs.psych_hud {
-            EngineBop::Psych
-        } else if self.prefs.forever_hud {
-            EngineBop::Forever
-        } else {
-            EngineBop::Base
-        }
-    }
-
     fn display_rating(&mut self, skin: &NoteSkin, j: Judgement) {
         let idx = match j {
             Judgement::Sick => 0,
@@ -1599,29 +1819,17 @@ impl PlayScene {
         };
         let tex = skin.ratings[idx];
         let (w, h) = skin.rating_sizes[idx];
-        let scale = skin.rating_scale;
-        let (w, h) = ((w * scale).abs(), (h * scale).abs());
+        let psych = self.world.as_ref().is_some_and(|w| w.psych);
+        // Psych's sizes: 0.7, or 0.85 of its pixel zoom.
+        let scale = if psych { if skin.popup_pixel { 5.1 } else { 0.7 } } else { skin.rating_scale };
+        let (raw_h, w, h) = (h, (w * scale).abs(), (h * scale).abs());
         let vy = -self.rand_int(140, 175);
         let vx = -self.rand_int(0, 10);
         let off = self.scripts.state.popup_offsets;
         let so = skin.rating_off[idx];
-        // Psych Engine (`popUpScore`): on the HUD at `placement` (35% across)
-        // - 40, 60 px above the centre, at 0.7 scale.
-        let psych = self.prefs.psych_hud && !skin.popup_pixel;
-        // screenCenter() comes before the 0.7 scale, so on the full height.
-        // Forever Engine (`generateRating`): a 500x163 frame centred, then at
-        // 55% across - 40 and 60 px up, sized to 0.7 with `updateHitbox`, so
-        // that spot is the scaled frame's top-left (350x114).
-        let forever = self.prefs.forever_hud && !skin.popup_pixel;
-        let (scale, x, y) = if psych {
-            (0.7, VIEW_W * 0.35 - 40.0 + off[0], (VIEW_H - skin.rating_sizes[idx].1) / 2.0 - 60.0 + off[1])
-        } else if forever {
-            let (sw, sh) = skin.rating_sizes[idx];
-            let (cx, cy) = (VIEW_W * 0.55 - 40.0 + 500.0 * 0.35, (VIEW_H - 163.0) / 2.0 - 60.0 + 163.0 * 0.35);
-            (0.7, cx - sw * 0.35 + off[0], cy - sh * 0.35 + off[1])
-        } else {
-            (scale, VIEW_W * 0.474 - w / 2.0 + off[0] + so[0], VIEW_H * 0.45 - 60.0 - h / 2.0 + off[1] + so[1])
-        };
+        let (x, y) = (VIEW_W * 0.474 - w / 2.0 + off[0] + so[0], VIEW_H * 0.45 - 60.0 - h / 2.0 + off[1] + so[1]);
+        // Its corner in Psych: centred before it's scaled, then 60 up.
+        let (x, y) = if psych { (VIEW_W * 0.35 - 40.0 + off[0], (VIEW_H - raw_h) / 2.0 - 60.0 + off[1]) } else { (x, y) };
         self.popups.push(Popup {
             tex,
             scale,
@@ -1631,43 +1839,36 @@ impl PlayScene {
             vy,
             ay: 550.0,
             age: 0.0,
-            delay: (self.beat_ms * if forever { 0.00125 } else { 0.001 }) as f32,
+            delay: (self.beat_ms * 0.001) as f32,
             pixel: skin.popup_pixel,
         });
     }
 
     /// `PopUpStuff.displayCombo`: at least three digits, ones digit rightmost.
-    fn display_combo(&mut self, skin: &NoteSkin, combo: u32) {
+    fn display_combo(&mut self, gfx: &Gfx, skin: &NoteSkin, combo: u32) {
+        let psych = self.world.as_ref().is_some_and(|w| w.psych);
         let mut digits = Vec::new();
         let mut c = combo;
         while c != 0 {
             digits.push((c % 10) as usize);
             c /= 10;
         }
-        let psych = self.prefs.psych_hud && !skin.popup_pixel;
-        // Forever Engine: just the combo's digits.
-        let forever = !psych && self.prefs.forever_hud && !skin.popup_pixel;
-        while digits.len() < if forever { 1 } else { 3 } {
+        while digits.len() < 3 {
             digits.push(0);
         }
         let off = self.scripts.state.popup_offsets;
-        let n = digits.len();
+        let count = digits.len();
         for (i, d) in digits.into_iter().enumerate() {
-            let ay = self.rand_int(if psych { 200 } else { 250 }, 300);
-            let vy = if psych { -self.rand_int(140, 160) } else { -self.rand_int(130, 150) };
+            let ay = if psych { self.rand_int(200, 300) } else { self.rand_int(250, 300) };
+            let vy = -if psych { self.rand_int(140, 160) } else { self.rand_int(130, 150) };
             let vx = self.rand_float(-5.0, 5.0);
-            // Psych Engine: left to right from `placement` - 90, 43 px apart,
-            // 80 px below the centre, at 0.5 scale.
-            let (scale, x, y) = if forever {
-                // A 100x140 frame centred, + 43 px a digit + 20, 60 down, then
-                // halved from its top-left.
-                (0.5, VIEW_W / 2.0 - 50.0 + 43.0 * (n - 1 - i) as f32 + 20.0 + off[0], VIEW_H / 2.0 - 70.0 + 60.0 + off[1])
-            } else if psych {
-                // screenCenter() before the 0.5 scale, so on the full height.
-                let dh = skin.digit_sizes[d].1;
-                (0.5, VIEW_W * 0.35 + 43.0 * (n - 1 - i) as f32 - 90.0 + off[0], (VIEW_H - dh) / 2.0 + 80.0 + off[1])
+            let (scale, x, y) = (skin.digit_scale, VIEW_W * 0.507 - 36.0 * (i + 1) as f32 - 65.0 + off[0] + skin.digit_off[d][0], VIEW_H * 0.44 + off[1] + skin.digit_off[d][1]);
+            let (scale, x, y) = if psych {
+                // Psych's: 43 apart from the left, centred before they're scaled, then 80 down.
+                let h = gfx.texture_size(skin.digits[d]).1;
+                (if skin.popup_pixel { 6.0 } else { 0.5 }, VIEW_W * 0.35 - 90.0 + 43.0 * (count - 1 - i) as f32 + off[0], (VIEW_H - h) / 2.0 + 80.0 + off[1])
             } else {
-                (skin.digit_scale, VIEW_W * 0.507 - 36.0 * (i + 1) as f32 - 65.0 + off[0] + skin.digit_off[d][0], VIEW_H * 0.44 + off[1] + skin.digit_off[d][1])
+                (scale, x, y)
             };
             self.popups.push(Popup {
                 tex: skin.digits[d],
@@ -1727,9 +1928,84 @@ impl PlayScene {
         }
     }
 
+    /// `sound.music_track.volume` and its fades, on the instrumental.
+    fn apply_music_volume(&mut self, dt: f32) {
+        let was = self.inst_scale;
+        if let Some(v) = self.scripts.state.music_volume_set.take() {
+            self.inst_scale = v;
+            self.inst_fade = None;
+        }
+        if let Some((from, to, dur)) = self.scripts.take_music_fade() {
+            self.inst_fade = Some([from.unwrap_or(self.inst_scale), to, 0.0, dur]);
+        }
+        if let Some([from, to, t, dur]) = &mut self.inst_fade {
+            *t += dt;
+            let k = if *dur > 0.0 { (*t / *dur).min(1.0) } else { 1.0 };
+            self.inst_scale = (*from + (*to - *from) * k).clamp(0.0, 1.0);
+            if k >= 1.0 {
+                self.inst_fade = None;
+            }
+        }
+        if self.inst_scale != was {
+            self.scripts.state.music_volume = Some(self.inst_scale);
+            if let Some(inst) = self.song_tracks.first() {
+                inst.set_volume(self.inst_base * self.inst_scale);
+            }
+        }
+    }
+
+    /// `song.voices_volume`: both sides' voices, a muted one staying muted.
+    fn apply_voices_volume(&mut self) {
+        if let Some([player, opponent]) = self.scripts.state.voices_off.filter(|v| *v != self.voices_off) {
+            self.voices_off = [player, opponent];
+            self.player_voices.iter().for_each(|t| t.set_muted(player));
+            self.opponent_voices.iter().for_each(|t| t.set_muted(opponent));
+        }
+        let Some(v) = self.scripts.state.voices_volume.filter(|v| *v != self.voices_scale) else { return };
+        let on = self.player_voices.first().is_some_and(|t| t.volume() > 0.0) || self.player_vocal_volume == 0.0;
+        self.voices_scale = v;
+        self.player_vocal_volume = self.voices_base[0] * v;
+        if on {
+            self.set_player_vocals(1.0);
+        }
+        for t in &self.opponent_voices {
+            t.set_volume(self.voices_base[1] * v);
+        }
+    }
+
     fn set_player_vocals(&self, v: f32) {
+        if v == 0.0 && self.scripts.state.keep_voices {
+            return;
+        }
         for t in &self.player_voices {
             t.set_volume(v * self.player_vocal_volume);
+        }
+    }
+
+    /// What each step since the last frame does: dances, camera bops, scripts.
+    fn run_steps(&mut self, gfx: &mut Gfx, audio: &Audio) {
+        let step = self.session.conductor.current_step;
+        if let Some(w) = &mut self.world {
+            if self.last_step == i64::MIN {
+                self.last_step = step - 1;
+            }
+            let from = (self.last_step + 1).max(step - 16);
+            for s in from..=step {
+                w.on_step(s);
+                let st = &mut self.scripts.state;
+                st.step = s;
+                st.beat = s.div_euclid(4);
+                let ev = |s: i64| crate::scripting::event(vec![("step", Value::Int(s)), ("beat", Value::Int(s.div_euclid(4)))]);
+                self.scripts.dispatch(gfx, Some(&mut *w), audio, "onStepHit", ev(s));
+                if s.rem_euclid(4) == 0 {
+                    self.scripts.dispatch(gfx, Some(&mut *w), audio, "onBeatHit", ev(s));
+                }
+                // Psych aims the camera again at every section, moved or not,
+                // until the song ends (a cutscene has the camera then).
+                if s >= 0 && s.rem_euclid(16) == 0 && !self.song_end_held && w.refocus() {
+                    self.camera_moved = true;
+                }
+            }
         }
     }
 
@@ -1758,7 +2034,7 @@ impl PlayScene {
             let mut map = std::collections::HashMap::new();
             for (kind, style) in self.scripts.note_kind_styles() {
                 let used = [&self.session.player, &self.session.opponent].iter().any(|l| l.notes.iter().any(|n| n.data.kind() == Some(kind.as_str())));
-                let exists = funkin_core::vfs::exists(&self.scripts.assets().root().join("data/notestyles").join(format!("{style}.json")));
+                let exists = funkin_core::vfs::exists(&self.scripts.assets().root().join("skins").join(&style).join("skin.json"));
                 if !used || !exists || style == skin.id {
                     continue;
                 }
@@ -1783,8 +2059,15 @@ impl PlayScene {
                 None
             });
         }
+        if self.scripts.state.screen_pauses {
+            return self.update_under_screen(gfx, audio, skin);
+        }
+        if std::mem::take(&mut self.screen_paused) && !self.held {
+            audio.set_paused(false);
+        }
         let now = Instant::now();
-        self.song_pos = self.song_time(audio, now);
+        // `song.time = x`: a script holds the song there for this frame.
+        self.song_pos = self.scripts.state.song_time_set.take().unwrap_or_else(|| self.song_time(audio, now));
         let pos = self.song_pos;
 
         // Countdown (beats -4..-1 before the song starts).
@@ -1799,6 +2082,8 @@ impl PlayScene {
                         audio.play_sfx(s.clone(), 0.6);
                     }
                     self.countdown_shown = (step > 0).then_some((step - 1, pos));
+                    self.scripts.state.countdown_picture = step.checked_sub(1);
+                    self.scripts.state.hud[crate::scripting::HUD_COUNTDOWN] = Default::default();
                     let name = ["THREE", "TWO", "ONE", "GO"][step];
                     let ev = crate::scripting::event(vec![("step", Value::str(name))]);
                     self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onCountdownStep", ev.clone());
@@ -1810,10 +2095,12 @@ impl PlayScene {
         } else if (-4..=-1).contains(&self.last_countdown_beat) && !self.countdown_paused {
             // countdownStep == AFTER.
             self.last_countdown_beat = 0;
+            self.scripts.state.countdown_picture = None;
             let ev = crate::scripting::event(vec![("step", Value::str("AFTER"))]);
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onCountdownEnd", ev);
         }
 
+        self.apply_voices_volume();
         self.update_temp_vocals();
         let mut events = std::mem::take(&mut self.events);
         if self.lanes.is_none() {
@@ -1821,6 +2108,10 @@ impl PlayScene {
         }
         self.apply_strum_actions(skin, &mut events);
         self.session.update(pos, &mut events);
+        // Psych's steps, beats and sections come before that frame's notes and events.
+        if self.world.as_ref().is_some_and(|w| w.psych) {
+            self.run_steps(gfx, audio);
+        }
         let mut outcome = PlayOutcome::Running;
         if std::mem::take(&mut self.reset) {
             outcome = PlayOutcome::Died;
@@ -1833,6 +2124,11 @@ impl PlayScene {
                     let s = if side == Side::Player { 0 } else { 1 };
                     let lane = direction.index();
                     self.strums[s][lane] = StrumAnim::Confirm { since: pos };
+                    // A `first_hit` stage's camera bop starts with the first note.
+                    // (in Psych, the opponent's first note).
+                    if let Some(w) = self.world.as_mut().filter(|w| !w.psych || s == 1) {
+                        w.camera.bops_started = true;
+                    }
                     // playConfirm: the opponent (and botplay) release after a timer.
                     self.strum_timer[s][lane] = (s == 1 || botplay).then_some(pos);
                     let line = if s == 0 { &self.session.player } else { &self.session.opponent };
@@ -1842,9 +2138,14 @@ impl PlayScene {
                     }
                     let line = if s == 0 { &self.session.player } else { &self.session.opponent };
                     let kind = line.notes[index].data.kind.clone().unwrap_or_default();
+                    let psych = self.world.as_ref().is_some_and(|w| w.psych);
                     // Opponent and botplay hits are a 'perfect' with nothing to score.
                     let jname = judgement.map_or("perfect", |j| ["sick", "good", "bad", "shit", "miss"][j as usize]);
+                    let rated = judgement.map_or("sick", |_| jname);
+                    self.scripts.state.note_ratings.insert((side as u64) << 32 | index as u64, Value::str(rated));
                     let params = line.notes[index].data.params.clone();
+                    // A script gave this note its own health.
+                    let health_change = self.scripts.state.strum[s].hit_health.get(&index).copied().filter(|_| scoreable).unwrap_or(health_change);
                     // goodNoteHit's HitNoteScriptEvent: `doesNotesplash` only on a sick.
                     self.event_extra = vec![
                         ("healthChange", Value::Float(health_change)),
@@ -1852,7 +2153,8 @@ impl PlayScene {
                         ("isComboBreak", Value::Bool(combo_break)),
                         ("comboCount", Value::Int(combo_count as i64)),
                         ("hitDiff", Value::Float(timing_ms as f64)),
-                        ("doesNotesplash", Value::Bool(judgement == Some(Judgement::Sick))),
+                        // (Psych's botplay hits are all sicks.)
+                        ("doesNotesplash", Value::Bool(judgement == Some(Judgement::Sick) || (s == 0 && botplay && judgement.is_none() && psych))),
                         ("playSound", Value::Bool(true)),
                     ];
                     let ev = self.note_script(gfx, audio, "onNoteHit", Some((s, index)), &kind, direction, s == 0, Some(jname), &params);
@@ -1894,22 +2196,42 @@ impl PlayScene {
                             self.session.tallies.total_notes_hit += 1;
                             self.session.apply_score(f("score", score as f64), j, f("healthChange", health_change), brk);
                             if brk {
-                                self.combo_break(skin);
+                                self.combo_break(gfx, skin);
                             }
                             let combo = self.session.tallies.combo;
                             if let Some(j) = j.filter(|j| *j != Judgement::Miss) {
-                                self.display_rating(skin, j);
-                                // Psych Engine shows the combo (3+ digits) on every hit.
-                                if combo >= 10 || ((self.prefs.psych_hud || self.prefs.forever_hud) && !skin.popup_pixel) {
-                                    self.display_combo(skin, combo);
+                                if !self.scripts.state.hide_ratings {
+                                    self.display_rating(skin, j);
                                 }
-                                if !self.session.config.botplay {
-                                    self.score_bop = Some(self.scene_time);
+                                // Psych counts from the first note, the base game from 10.
+                                if (combo >= 10 || psych) && !self.scripts.state.hide_combo {
+                                    self.display_combo(gfx, skin, combo);
                                 }
+                                while self.hit_times.front().is_some_and(|&h| self.scene_time - h >= 1.0) {
+                                    self.hit_times.pop_front();
+                                }
+                                self.hit_times.push_back(self.scene_time);
                             }
                             self.popup_combo = combo;
+                        } else if botplay && judgement.is_none() && psych {
+                            // Psych's botplay pops up a Sick for every note, and gains its health.
+                            // (Counted, but with no score, as Psych does.)
+                            let t = &mut self.session.tallies;
+                            t.combo += 1;
+                            t.max_combo = t.max_combo.max(t.combo);
+                            t.sick += 1;
+                            self.popup_combo = t.combo;
+                            let gain = self.session.config.rules.as_ref().map_or(0.02, |r| r.hit[0]);
+                            self.session.health += self.scripts.state.strum[s].hit_health.get(&index).copied().unwrap_or(gain);
+                            if !self.scripts.state.hide_ratings {
+                                self.display_rating(skin, Judgement::Sick);
+                            }
+                            if !self.scripts.state.hide_combo {
+                                self.display_combo(gfx, skin, self.popup_combo);
+                            }
                         }
                     }
+                    self.note_after(gfx, audio, "onNoteHit", &ev);
                 }
                 PlayEvent::NoteMiss { index, direction, combo_count, health_change } => {
                     let kind = self.session.player.notes[index].data.kind.clone().unwrap_or_default();
@@ -1925,13 +2247,14 @@ impl PlayScene {
                         // onNoteMiss (not in botplay): applyScore, then the sound.
                         if !botplay {
                             self.session.score_miss(ev.field("healthChange").map_or(health_change, |v| v.f()));
-                            self.combo_break(skin);
+                            self.combo_break(gfx, skin);
                             if ev.field("playSound").map_or(true, |v| v.truthy()) {
                                 self.set_player_vocals(0.0);
                                 self.miss_sound(skin, audio, 0.5, 0.6);
                             }
                         }
                     }
+                    self.note_after(gfx, audio, "onNoteMiss", &ev);
                 }
                 PlayEvent::GhostMiss { direction, penalized: true, has_possible_notes, health_change, score_change } => {
                     self.event_extra = vec![
@@ -1951,7 +2274,9 @@ impl PlayScene {
                             self.miss_sound(skin, audio, 0.1, 0.2);
                         }
                     }
+                    self.note_after(gfx, audio, "onNoteGhostMiss", &ev);
                 }
+                PlayEvent::GhostMiss { direction, .. } => self.lane_event(gfx, audio, "rmGhostTap", direction.index()),
                 PlayEvent::HoldDropped { index, direction, penalized, combo_count, health_change, score_change, .. } => {
                     self.covers[0][direction.index()] = None;
                     if penalized {
@@ -1974,13 +2299,14 @@ impl PlayScene {
                             let brk = ev.field("isComboBreak").is_none_or(|v| v.truthy());
                             self.session.apply_score(f("score", score_change), None, f("healthChange", health_change), brk);
                             if brk {
-                                self.combo_break(skin);
+                                self.combo_break(gfx, skin);
                             }
                             if ev.field("playSound").map_or(true, |v| v.truthy()) {
                                 self.set_player_vocals(0.0);
                                 self.miss_sound(skin, audio, 0.5, 0.6);
                             }
                         }
+                        self.note_after(gfx, audio, "onNoteHoldDrop", &ev);
                     }
                 }
                 PlayEvent::DrumRoll { direction, popped, .. } => {
@@ -1996,12 +2322,15 @@ impl PlayScene {
                 PlayEvent::HoldFinished { side, direction, .. } => {
                     let lane = direction.index();
                     let s = if side == Side::Player { 0 } else { 1 };
-                    self.strums[s][lane] = if s == 0 && !botplay && self.keys_held[lane] {
-                        StrumAnim::Press
-                    } else {
-                        StrumAnim::Static
-                    };
-                    self.strum_timer[s][lane] = None;
+                    // (Psych's arrow stays lit until its timer ends or the key is let go.)
+                    if !self.world.as_ref().is_some_and(|w| w.psych) {
+                        self.strums[s][lane] = if s == 0 && !botplay && self.keys_held[lane] {
+                            StrumAnim::Press
+                        } else {
+                            StrumAnim::Static
+                        };
+                        self.strum_timer[s][lane] = None;
+                    }
                     // The player cover plays its end animation; the CPU one just vanishes.
                     if s == 0 {
                         if let Some(c) = &mut self.covers[0][lane] {
@@ -2031,31 +2360,47 @@ impl PlayScene {
                         continue;
                     }
                     // A scripted event of the same id replaces the built-in one.
-                    if self.scripts.song_event(gfx, self.world.as_mut(), audio, &kind, data) {
+                    let value = self.session.events[i].value.clone();
+                    if self.scripts.song_event(gfx, self.world.as_mut(), audio, &kind, data) || self.scripts.prop_event(gfx, self.world.as_mut(), audio, &kind, &value) {
+                        self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onSongEvent", &sev);
                         continue;
                     }
+                    self.camera_moved |= kind == "FocusCamera";
                     self.handle_event(i, step_ms);
                     if let Some(w) = &mut self.world {
                         if let Some((slot, c)) = self.char_swaps.remove(&i) {
                             w.put_character(slot, c);
+                            // Psych's bar takes the characters' colours again.
+                            if w.psych {
+                                self.scripts.state.hud_bar_colors = None;
+                            }
                         }
                         w.handle_event(&self.session.events[i], step_ms);
                     }
                     if kind == "PlayAnimation" {
                         self.start_temp_vocals(i);
                     }
+                    self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onSongEvent", &sev);
                 }
                 PlayEvent::Died => outcome = PlayOutcome::Died,
                 _ => {}
             }
         }
         self.events = events;
+        for (lane, down) in std::mem::take(&mut self.key_events) {
+            if !self.session.config.botplay {
+                self.lane_event(gfx, audio, if down { "rmKeyPress" } else { "rmKeyRelease" }, lane);
+            }
+        }
 
         // Receptors (`Strumline.holdConfirm` / `StrumlineNote.update`).
         let confirm_len = self.lanes.as_ref().map_or(&skin.confirms[0], |l| &l.confirms[0]).duration(ANIM_FPS) as f64 * 1000.0;
+        let psych = self.world.as_ref().is_some_and(|w| w.psych);
         for side in 0..2 {
             for lane in 0..self.keys {
-                if self.hold_active(side, lane, pos) {
+                if psych {
+                    // (Hits and `tick_holds` light it, the timer or the key puts it out.)
+                } else if self.hold_active(side, lane, pos) {
                     match self.strums[side][lane] {
                         StrumAnim::ConfirmHold { .. } => {}
                         StrumAnim::Confirm { since } => {
@@ -2073,7 +2418,9 @@ impl PlayScene {
                     }
                 }
                 if let Some(t) = self.strum_timer[side][lane] {
-                    if pos - t >= CONFIRM_HOLD_MS {
+                    // (1.25 steps in Psych.)
+                    let lit = if psych { self.beat_ms as f64 / 4.0 * 1.25 } else { CONFIRM_HOLD_MS };
+                    if pos - t >= lit {
                         self.strum_timer[side][lane] = None;
                         self.strums[side][lane] = StrumAnim::Static;
                     }
@@ -2101,6 +2448,7 @@ impl PlayScene {
             .unwrap_or(0.0);
         self.last_frame = Some(now);
         self.scene_time += elapsed as f32;
+        self.apply_music_volume(elapsed as f32);
         if self.restart && self.vwoosh_cut.is_none() && self.scene_time >= (VWOOSH_DELAY_MS / 1000.0) as f32 {
             // vwooshTimer: the notes now on screen come in from 200 px out.
             let px_per_ms = PIXELS_PER_MS * self.scroll[0].at(pos).max(self.scroll[1].at(pos));
@@ -2116,26 +2464,25 @@ impl PlayScene {
             p.update(elapsed as f32);
         }
         self.popups.retain(|p| p.age < p.delay + 0.2);
-        self.popup_combo = self.session.tallies.combo;
+        // (Psych's botplay counts its own, see the hits above.)
+        if !(self.session.config.botplay && self.world.as_ref().is_some_and(|w| w.psych)) {
+            self.popup_combo = self.session.tallies.combo;
+        }
         let step = self.session.conductor.current_step;
         let holding = [
             (0..self.keys).any(|l| self.hold_active(0, l, pos)),
             (0..self.keys).any(|l| self.hold_active(1, l, pos)),
+            self.gf_holding(pos),
         ];
+        self.tick_holds(gfx, audio, pos, step_ms);
+        if !self.world.as_ref().is_some_and(|w| w.psych) {
+            self.run_steps(gfx, audio);
+        }
         if let Some(w) = &mut self.world {
-            if self.last_step == i64::MIN {
-                self.last_step = step - 1;
-            }
-            let from = (self.last_step + 1).max(step - 16);
-            for s in from..=step {
-                w.on_step(s);
-                let st = &mut self.scripts.state;
-                st.step = s;
-                st.beat = s.div_euclid(4);
-                let ev = |s: i64| crate::scripting::event(vec![("step", Value::Int(s)), ("beat", Value::Int(s.div_euclid(4)))]);
-                self.scripts.dispatch(gfx, Some(&mut *w), audio, "onStepHit", ev(s));
-                if s.rem_euclid(4) == 0 {
-                    self.scripts.dispatch(gfx, Some(&mut *w), audio, "onBeatHit", ev(s));
+            if std::mem::take(&mut self.camera_moved) && !w.cam_locked {
+                if let Some(t) = ["player", "opponent", "spectator"].get(w.focus_char.max(0) as usize).filter(|_| w.focus_char >= 0) {
+                    let ev = crate::scripting::event(vec![("target", Value::str(t))]);
+                    self.scripts.dispatch(gfx, Some(&mut *w), audio, "onCameraFocus", ev);
                 }
             }
             w.update(elapsed, step_ms, holding, self.keys_held.iter().any(|&k| k));
@@ -2144,6 +2491,23 @@ impl PlayScene {
         // Scripts: the countdown and song start, then tweens, timers and `onUpdate`.
         self.scripts.state.song_pos = pos;
         self.scripts.state.song_length = Some(self.song_length_ms);
+        // The modchart moves its lanes' arrows (scripts may move them after).
+        if let Some(m) = &self.modchart {
+            let beat = self.session.conductor.time_in_steps(pos) / 4.0;
+            for lane in 0..crate::modchart::LANES.min(self.keys * 2) {
+                let (side, l) = (lane / 4, lane % 4);
+                if m.lanes[lane].is_empty() || l >= self.keys {
+                    continue;
+                }
+                let p = m.pose(lane, beat);
+                let s = &mut self.scripts.state.strum[side];
+                s.lane_off[l] = [p.x, p.y];
+                s.lane_angle[l] = p.angle;
+                s.lane_alpha[l] = p.alpha;
+                s.lane_zoom[l] = p.scale;
+                s.notes_follow |= m.notes_follow;
+            }
+        }
         // Health icons scripts asked for (`initHealthIcon` on a fetched character).
         if let Some(w) = self.world.as_mut() {
             for (slot, id) in std::mem::take(&mut w.swapped) {
@@ -2154,6 +2518,9 @@ impl PlayScene {
                     }
                 }
             }
+        }
+        if let Some(on) = self.scripts.state.botplay_set.take() {
+            self.session.config.botplay = on;
         }
         self.scripts.state.botplay = self.session.config.botplay;
         self.scripts.state.practice = self.session.config.practice;
@@ -2170,7 +2537,8 @@ impl PlayScene {
                 // Starting part-way in (`--start`): scripts still get `onCountdownStart`,
                 // where many set up their HUD, as in V-Slice's playtest from a time.
                 let ev = crate::scripting::event(vec![]);
-                self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onCountdownStart", ev);
+                self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onCountdownStart", ev.clone());
+                self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onCountdownStart", &ev);
                 self.scripts.state.hud_hidden = false;
             }
         }
@@ -2183,6 +2551,15 @@ impl PlayScene {
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onNoteIncoming", ev);
         }
         self.apply_note_flags();
+        if std::mem::take(&mut self.scripts.state.clear_notes) {
+            for n in self.session.player.notes.iter_mut().chain(&mut self.session.opponent.notes) {
+                (n.has_been_hit, n.handled_miss, n.kept) = (true, true, false);
+                if let Some(h) = &mut n.hold {
+                    (h.alive, h.handled_miss) = (false, true);
+                }
+            }
+            self.covers = Default::default();
+        }
         // `onKeyDownPrecise` / `onKeyUpPrecise`: (key code, modifier, timestamp in ns).
         for (code, down, at) in std::mem::take(&mut self.precise) {
             let t = self.song_time(audio, at);
@@ -2208,6 +2585,13 @@ impl PlayScene {
             // Until the audio thread switches over, the clock holds at the new start.
             self.start_ms = 0.0;
             self.audio_id = audio.play(self.song_tracks.clone(), 0.0);
+            // Psych's arrows only fade in during a countdown.
+            if self.world.as_ref().is_some_and(|w| w.psych) {
+                self.scripts.state.skip_strum_intro = true;
+            }
+            // (An offset can put that a moment before 0: no "GO!" then.)
+            self.countdown_paused = true;
+            self.countdown_shown = None;
             // A script that cancelled the countdown and started the song itself
             // (`PlayState.instance.startSong()`): nothing holds it any more.
             if self.held {
@@ -2234,12 +2618,16 @@ impl PlayScene {
         }
         self.last_step = self.last_step.max(step);
         // Health bar: `updateHealthBar` (a per-frame lerp, as in the original) and the icons.
-        self.health_lerp = if botplay { HEALTH_MAX } else { self.health_lerp + (self.session.health - self.health_lerp) * 0.15 };
+        // (Psych's bar shows the health as it is.)
+        self.health_lerp = match self.world.as_ref().is_some_and(|w| w.psych) {
+            true => self.session.health,
+            false if botplay => HEALTH_MAX,
+            false => self.health_lerp + (self.session.health - self.health_lerp) * 0.15,
+        };
         if self.icon_step == i64::MIN {
             self.icon_step = step - 1;
         }
         let from = (self.icon_step + 1).max(step - 16);
-        let bop = self.icon_bop();
         let st = &mut self.scripts.state;
         st.hud_health = self.health_lerp;
         st.score_text = if self.session.config.botplay { "Bot Play Enabled".to_owned() } else { format!("Score: {}", format_thousands(self.session.score())) };
@@ -2260,13 +2648,18 @@ impl PlayScene {
             e.face = icon.face().to_owned();
             icon.bop_every = e.bop_every;
             icon.bop_angle = e.bop_angle;
+            icon.ease_out = psych;
             for s in from..=step {
-                icon.on_step(s, step_ms, None, bop);
+                icon.on_step(s, step_ms, None);
             }
             if let Some(face) = e.anim.take() {
                 icon.set_face(&face);
             }
-            icon.update(elapsed as f32, self.session.health, e.auto_update, bop);
+            // (Psych has no winning icon: it shows the first of a sheet's frames.)
+            icon.update(elapsed as f32, self.session.health, e.auto_update, !psych);
+            if let Some(h) = e.size[1] {
+                icon.hold_height(h);
+            }
         }
         self.icon_step = self.icon_step.max(step);
         // `onSongEnd`: a script may cancel it (an ending cutscene) and call `endSong` later.
@@ -2300,7 +2693,7 @@ impl PlayScene {
             *t += elapsed;
             return if *t >= RESULTS_FADE_SECS { PlayOutcome::Finished } else { PlayOutcome::Running };
         }
-        if matches!(outcome, PlayOutcome::Running) && pos > self.song_length_ms && !self.song_end_held {
+        if matches!(outcome, PlayOutcome::Running) && self.song_length_ms > 0.0 && pos > self.song_length_ms && !self.song_end_held {
             if self.song_end(gfx, audio) {
                 outcome = PlayOutcome::Finished;
             } else {
@@ -2311,18 +2704,65 @@ impl PlayScene {
             outcome = PlayOutcome::Finished;
         }
         // A Psych script's `triggerEvent` of an event the play scene handles.
-        for ev in std::mem::take(&mut self.scripts.state.psych_events) {
+        for ev in std::mem::take(&mut self.scripts.state.script_events) {
             let step = self.session.conductor.step_length_ms();
             self.handle_event_data(&ev, None, step);
         }
         if matches!(outcome, PlayOutcome::Running) {
-            if std::mem::take(&mut self.scripts.state.psych_exit) {
+            if std::mem::take(&mut self.scripts.state.quit_song) {
                 outcome = PlayOutcome::Exit;
-            } else if std::mem::take(&mut self.scripts.state.psych_restart) {
+            } else if let Some((id, d)) = self.scripts.state.load_song.take() {
+                outcome = PlayOutcome::Load(id, d);
+            } else if std::mem::take(&mut self.scripts.state.restart_song) {
                 outcome = PlayOutcome::Restart;
             }
         }
         outcome
+    }
+
+    /// A frame with the song paused under a pop-up screen (`screen.open(name,
+    /// #{ pause: true })`): the notes, the music and what was running stand still.
+    fn update_under_screen(&mut self, gfx: &mut Gfx, audio: &Audio, skin: &NoteSkin) -> PlayOutcome {
+        // (Each frame: the pause menu may have started the music again.)
+        audio.set_paused(true);
+        self.screen_paused = true;
+        let now = Instant::now();
+        let dt = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64().min(0.1));
+        self.last_frame = Some(now);
+        self.precise.clear();
+        if self.scripts.state.screen_moves {
+            let step_ms = self.session.conductor.step_length_ms();
+            if let Some(w) = &mut self.world {
+                w.update(dt, step_ms, [false; 3], false);
+            }
+        }
+        self.take_script_health();
+        self.scripts.state.health = self.session.health;
+        self.publish_strums(gfx, skin);
+        if self.scripts.state.screen_moves {
+            // The stage goes on under it, its scripts too.
+            self.scripts.update(gfx, self.world.as_mut(), audio, dt);
+        } else {
+            self.scripts.update_screen(gfx, self.world.as_mut(), audio, dt);
+        }
+        let st = &mut self.scripts.state;
+        st.keys_pressed.clear();
+        st.keys_released.clear();
+        st.pad_pressed.clear();
+        st.pad_released.clear();
+        self.take_script_health();
+        let st = &mut self.scripts.state;
+        if std::mem::take(&mut st.quit_song) {
+            PlayOutcome::Exit
+        } else if let Some((id, d)) = st.load_song.take() {
+            PlayOutcome::Load(id, d)
+        } else if std::mem::take(&mut st.restart_song) {
+            PlayOutcome::Restart
+        } else if std::mem::take(&mut st.end_song) && self.song_end(gfx, audio) {
+            PlayOutcome::Finished
+        } else {
+            PlayOutcome::Running
+        }
     }
 
     /// A script sub state (`FlxG.state.openSubState(ScriptedMusicBeatSubState.init(...))`,
@@ -2361,6 +2801,34 @@ impl PlayScene {
         judgement: Option<&str>,
         params: &[funkin_core::song::NoteParamData],
     ) -> Value {
+        let ev = self.note_script_engine(gfx, audio, name, at, kind, dir, must_hit, judgement, params);
+        // What they set counts before the engine adds this note's own.
+        self.take_script_health();
+        ev
+    }
+
+    /// ... then the RM scripts' `after` blocks, once the engine has scored it:
+    /// they see the new combo, score and health.
+    fn note_after(&mut self, gfx: &mut Gfx, audio: &Audio, name: &str, ev: &Value) {
+        self.take_script_health();
+        self.scripts.state.health = self.session.health;
+        self.scripts.rm_after(gfx, self.world.as_mut(), audio, name, ev);
+        self.take_script_health();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_script_engine(
+        &mut self,
+        gfx: &mut Gfx,
+        audio: &Audio,
+        name: &str,
+        at: Option<(usize, usize)>,
+        kind: &str,
+        dir: NoteDirection,
+        must_hit: bool,
+        judgement: Option<&str>,
+        params: &[funkin_core::song::NoteParamData],
+    ) -> Value {
         self.take_script_health();
         self.scripts.state.health = self.session.health;
         let ev = match at {
@@ -2377,26 +2845,36 @@ impl PlayScene {
             return ev;
         }
         // Psych's `noAnimation` / `noMissAnimation` on the note.
+        let mut gf = sung_by_gf(kind, params);
         if let Some((side, idx)) = at {
             let line = if side == 0 { &self.session.player } else { &self.session.opponent };
             if let Some(n) = line.notes.get(idx) {
                 if if name == "onNoteHit" { n.flags.no_animation } else { n.flags.no_miss_animation } {
                     return ev;
                 }
+                gf = n.flags.spectator.unwrap_or(gf);
             }
         }
+        let suffix = at.and_then(|(side, idx)| self.note_suffix(side, idx));
         if let Some(w) = &mut self.world {
             let psych = w.psych;
-            for (slot, ct) in [(1, CharType::Dad), (0, CharType::Bf)] {
+            for (slot, ct) in [(1, CharType::Dad), (0, CharType::Bf), (2, CharType::Gf)] {
                 if !handled[slot] {
                     if let Some(c) = w.char_mut(ct) {
-                        c.on_note(name == "onNoteHit", must_hit, dir, kind, psych);
+                        c.on_note(name == "onNoteHit", must_hit, dir, kind, psych, gf, suffix.as_deref());
                     }
                 }
             }
-            w.singers_note(name == "onNoteHit", must_hit, dir, kind);
+            let but = std::mem::take(&mut self.scripts.state.no_anim_props);
+            w.singers_note(name == "onNoteHit", must_hit, dir, kind, &but);
         }
         ev
+    }
+
+    /// The ending a script gave this note's sing animation (`note.anim_suffix`).
+    fn note_suffix(&self, side: usize, idx: usize) -> Option<String> {
+        let id = (side as u64) << 32 | idx as u64;
+        self.scripts.state.note_flag_vals.get(&(id, "animSuffix".to_owned())).map(|v| if v.is_null() { String::new() } else { v.to_string() })
     }
 
     /// `BaseCharacter.playComboDropAnimation` for GF.
@@ -2407,12 +2885,20 @@ impl PlayScene {
     }
 
     pub fn draw(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&TtfFont>) {
+        let vcr = self.hud_font.as_ref().or(vcr);
         match &self.world {
             Some(w) => {
-                gfx.begin([0.0, 0.0, 0.0, 1.0]);
+                let [r, g, b] = self.scripts.state.world_back.unwrap_or([0.0; 3]);
+                gfx.begin([r, g, b, 1.0]);
                 // Script cameras listed before camGame draw under it.
                 for c in w.extra_cams_around_game(true) {
                     self.draw_cam(gfx, w, c, skin);
+                }
+                // Narrowed by a script: its shaders work on its own picture alone.
+                let narrow = self.scripts.state.game_view.filter(|_| !self.scripts.state.filters_off[0] && !self.scripts.state.cam_filters.is_empty()).map(|r| r.map(|v| v as f32));
+                if let Some([x, y, cw, ch]) = narrow {
+                    gfx.begin_layer();
+                    gfx.rect(x, y, cw, ch, [r, g, b, 1.0]);
                 }
                 if !self.scripts.state.game_hidden {
                     // `camGame.angle` / `camGame.x, y` from scripts.
@@ -2437,7 +2923,9 @@ impl PlayScene {
                     gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 1.0 - k.clamp(0.0, 1.0)]);
                 }
                 // `FlxG.camera.filters = [new ShaderFilter(shader)]`.
-                if !self.scripts.state.filters_off[0] {
+                if narrow.is_some() {
+                    with_filters(gfx, &self.scripts.state.cam_filters, |gfx, chain| gfx.end_layer_in(chain, narrow));
+                } else if !self.scripts.state.filters_off[0] {
                     with_filters(gfx, &self.scripts.state.cam_filters, |gfx, chain| gfx.post_filters(chain));
                 }
                 self.scripts.draw_fade(gfx, 0);
@@ -2476,7 +2964,9 @@ impl PlayScene {
             if hud_filtered {
                 gfx.begin_layer();
             }
-            gfx.alpha_mul = (1.0 - self.scripts.state.hud_fade) * (1.0 - results_k);
+            // (A Psych mod may cover its stage from the HUD: that stays up under the fade.)
+            let fading = if self.world.as_ref().is_some_and(|w| w.psych) { 0.0 } else { results_k };
+            gfx.alpha_mul = (1.0 - self.scripts.state.hud_fade) * (1.0 - fading);
             self.draw_hud_layer(gfx, skin, font, vcr);
             gfx.alpha_mul = 1.0;
             if hud_filtered {
@@ -2491,10 +2981,26 @@ impl PlayScene {
             }
         }
         // camCutscene: script sprites, the conversation, the cutscene fade, then videos.
-        if let Some(w) = &self.world {
-            w.draw_screen(gfx);
+        let top_filters = self.scripts.state.other_filters.get(&2).filter(|f| !f.is_empty());
+        if top_filters.is_some() {
+            gfx.begin_layer();
         }
-        self.scripts.draw_texts(gfx);
+        let prev = gfx.alpha_mul;
+        if let Some(w) = &self.world {
+            gfx.set_transform(w.top.transform());
+            gfx.alpha_mul *= w.top.alpha as f32;
+            if !w.top.hidden {
+                w.draw_screen(gfx);
+            }
+        }
+        if !self.world.as_ref().is_some_and(|w| w.top.hidden) {
+            self.scripts.draw_texts(gfx);
+        }
+        gfx.alpha_mul = prev;
+        gfx.set_transform(Affine::IDENTITY);
+        if let Some(f) = top_filters {
+            with_filters(gfx, f, |gfx, chain| gfx.end_layer(chain));
+        }
         self.scripts.draw_dialogue(gfx);
         self.scripts.draw_fade(gfx, 1);
         self.scripts.draw_flx_fade(gfx, 2);
@@ -2529,14 +3035,23 @@ impl PlayScene {
     /// A script FlxCamera: strumlines moved onto it (in world space), then its sprites.
     fn draw_cam(&self, gfx: &mut Gfx, w: &World, cam: u64, skin: &NoteSkin) {
         // A camera smaller than the screen shows only inside its rectangle.
-        let clip = w.extra_cam_rect(cam);
+        let rect = w.extra_cam_rect(cam);
+        let filters = self.scripts.state.other_filters.get(&cam).filter(|f| !f.is_empty());
+        // (Filtered, it is a picture of its own size: nothing to cut.)
+        let clip = rect.filter(|_| filters.is_none());
         if let Some([x, y, cw, ch]) = clip {
             gfx.set_transform(Affine::IDENTITY);
             gfx.mask(crate::gfx::MaskOp::Begin);
             gfx.rect(x, y, cw, ch, [1.0; 4]);
             gfx.mask(crate::gfx::MaskOp::Content);
         }
+        if filters.is_some() {
+            gfx.begin_layer();
+        }
         self.draw_cam_content(gfx, w, cam, skin);
+        if let Some(f) = filters {
+            with_filters(gfx, f, |gfx, chain| gfx.end_layer_in(chain, rect));
+        }
         if let Some([x, y, cw, ch]) = clip {
             gfx.set_transform(Affine::IDENTITY);
             gfx.mask(crate::gfx::MaskOp::End);
@@ -2559,6 +3074,14 @@ impl PlayScene {
             }
         }
         w.draw_extra_cam(gfx, cam);
+        if let Some((m, alpha)) = w.extra_cam_view(cam) {
+            gfx.set_transform(m);
+            let prev = gfx.alpha_mul;
+            gfx.alpha_mul *= alpha;
+            self.scripts.draw_cam_texts(gfx, cam);
+            gfx.alpha_mul = prev;
+            gfx.set_transform(Affine::IDENTITY);
+        }
     }
 
     fn draw_hud_layer(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&TtfFont>) {
@@ -2567,6 +3090,7 @@ impl PlayScene {
         enum Item {
             Health,
             Icon(usize),
+            Stats,
             Popup,
             Strum(usize),
             Prop(usize),
@@ -2577,6 +3101,8 @@ impl PlayScene {
             (z(crate::scripting::HUD_BAR_BG, 800), Item::Health),
             (z(crate::scripting::HUD_ICON_P1, 850), Item::Icon(0)),
             (z(crate::scripting::HUD_ICON_P2, 850), Item::Icon(1)),
+            // The stats line over the icons, so they never hide it.
+            (z(crate::scripting::HUD_SCORE, 860), Item::Stats),
             (900, Item::Popup),
             (1000, Item::Strum(1)),
             (1001, Item::Strum(0)),
@@ -2589,6 +3115,10 @@ impl PlayScene {
             match it {
                 Item::Health => self.draw_hud(gfx, skin, font, vcr),
                 Item::Icon(k) => self.draw_icon(gfx, k),
+                Item::Stats => {
+                    let [bx, by, bw, _] = hud[crate::scripting::HUD_BAR_BG].rect.get();
+                    self.draw_stats(gfx, font, vcr, bx, by, bw);
+                }
                 Item::Popup => self.draw_popup(gfx, skin),
                 Item::Strum(side) if self.scripts.state.strum[side].cam < 3 => self.draw_strumline(gfx, skin, side),
                 Item::Strum(_) => {}
@@ -2599,6 +3129,7 @@ impl PlayScene {
                 }
             }
         }
+        self.scripts.draw_hud_texts(gfx);
         if self.prefs.drum {
             self.draw_drum_counter(gfx, font, vcr);
         }
@@ -2629,7 +3160,7 @@ impl PlayScene {
         if !ss.visible || ss.alpha <= 0.0 || self.ghost.is_some() {
             return;
         }
-        let fade = |side: usize| if self.restart { 1.0 } else { arrow_fade(self.scene_time, 0).0 } * self.scripts.state.strum[side].alpha;
+        let fade = |side: usize| if self.restart || self.scripts.state.skip_strum_intro { 1.0 } else { self.arrow_intro(0).0 } * self.scripts.state.strum[side].alpha;
         let a0 = fade(0);
         let cy = if self.prefs.downscroll { VIEW_H - DRUM_Y } else { DRUM_Y } + ss.off[1];
 
@@ -3086,6 +3617,7 @@ impl PlayScene {
             }
             _ => None,
         };
+        let psych = self.world.as_ref().is_some_and(|w| w.psych);
         // Receptors and notes: upright, or (Angled Highway Notes) lying on
         // the board like the hold trails.
         let lying = warp.map(|w| crate::gfx::Warp { billboard: false, grid: 4, ..w });
@@ -3112,17 +3644,10 @@ impl PlayScene {
                 let ul = user_lane(lane);
                 lo = [lo[0] + ul[0], lo[1] + ul[1]];
                 let mut la = sa * ss.lane_alpha[lane] * ss.part_alpha[crate::scripting::SG_STRUMS];
-                if !self.restart {
-                    let (fa, fy) = arrow_fade(self.scene_time, lane);
+                if !self.restart && !self.scripts.state.skip_strum_intro {
+                    let (fa, fy) = self.arrow_intro(lane);
                     la *= fa;
-                    // Psych Engine fades the arrows in without the drop.
-                    if !self.prefs.psych_time_bar {
-                        lo[1] += fy;
-                    }
-                }
-                // Forever Engine: receptors at 0.8 alpha (`setAlpha`) but when confirming.
-                if self.prefs.forever_strums && matches!(self.strums[side][lane], StrumAnim::Static | StrumAnim::Press) {
-                    la *= 0.8;
+                    lo[1] += fy;
                 }
                 let (anim, t) = match self.strums[side][lane] {
                     StrumAnim::Static => (&ln.statics[lane], 0.0),
@@ -3132,8 +3657,9 @@ impl PlayScene {
                     }
                 };
                 if let Some(f) = anim.frame_at(t, ANIM_FPS, false) {
-                    let [scx, scy] = ss.lane_scale[lane].unwrap_or(strum_scale);
-                    skin.strum.draw_centered_xf(gfx, f, lane_x(cx) + receptor_dx + lo[0], receptor_cy + lo[1], scx, scy, ss.lane_angle[lane], [1.0, 1.0, 1.0, la]);
+                    let [scx, scy] = ss.lane_scale[lane].unwrap_or(strum_scale).map(|v| v * ss.lane_zoom[lane]);
+                    let lf = ss.lane_fit[lane];
+                    skin.strum.draw_centered_xf(gfx, f, lane_x(cx) + receptor_dx + lo[0] + lf[0], receptor_cy + lo[1] + lf[1], scx, scy, ss.lane_angle[lane], [1.0, 1.0, 1.0, la]);
                 }
             }
 
@@ -3154,7 +3680,8 @@ impl PlayScene {
                 }
                 let hold_w = hold_tex_w * (ln.hold_u[lane][1] - ln.hold_u[lane][0]) * ln.hold_scale;
                 let Some(cx) = xs[side][lane] else { continue };
-                let [fx, fy] = if ss.notes_follow { ss.lane_off[lane] } else { [0.0, 0.0] };
+                let [fx, fy] = if ss.notes_follow { [ss.lane_off[lane][0] + ss.lane_fit[lane][0], ss.lane_off[lane][1] + ss.lane_fit[lane][1]] } else { [0.0, 0.0] };
+                let sa = if ss.notes_fade { sa * ss.lane_alpha[lane] } else { sa };
                 let ul = user_lane(lane);
                 let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
                 let dist = |t: f64| ((t - pos) as f32) * px_per_ms;
@@ -3169,16 +3696,36 @@ impl PlayScene {
                     if h.alive && !dropped && ss.part_visible[crate::scripting::SG_HOLDS] && ss.hold_visible.get(&idx).copied().unwrap_or(true) {
                         let end_t = n.strum_time() + h.full_sustain_length;
                         let near = if h.hit_note { dist(n.strum_time()).max(0.0) } else { dist(n.strum_time()) };
-                        let far = dist(end_t);
+                        let far = if skin.hold_stretch || (psych && !skin.hold_pixel) {
+                            // Psych's trail is a piece per step, and the last one
+                            // (the end) keeps its own height: it stops short.
+                            let c = &self.session.conductor;
+                            let len = c.time_in_steps(end_t) - c.time_in_steps(n.strum_time());
+                            let pieces = len.round();
+                            let [_, _, cv0, cv1] = skin.hold_v[lane % 4];
+                            // (The end of Psych's own notes: 64 pixels, at 0.7.)
+                            let end_h = if skin.hold_stretch { (cv1 - cv0) * gfx.texture_size(skin.hold).1 * ln.hold_scale } else { 44.8 };
+                            if pieces < 1.0 { near } else { dist(n.strum_time() + h.full_sustain_length * (pieces - 1.0) / len) + end_h }
+                        } else {
+                            dist(end_t)
+                        };
                         if far > near {
                             // Strumline: y = strum.y - INITIAL_OFFSET + noteY + STRUMLINE_SIZE / 2
                             // (the trail's near end), drawn at minus the style's offsets.
                             let near_y = sy - RECEPTOR_INITIAL_OFFSET + sign * near + STRUMLINE_SIZE / 2.0 - ln.hold_off[1] + ss.hold_dy.get(&idx).copied().unwrap_or(0.0) + vw;
-                            let x = match ss.hold_x.get(&idx) {
+                            let mut x = match ss.hold_x.get(&idx) {
                                 Some(&x) => x + hold_w / 2.0,
                                 None => cx - ln.hold_off[0],
                             };
-                            let a = sa * ss.hold_alpha.get(&idx).copied().unwrap_or(1.0) * ss.part_alpha[crate::scripting::SG_HOLDS];
+                            let wide = ss.trail_scale.get(&idx).map_or(1.0, |s| s[0] / ln.note_scale.max(1e-3));
+                            // Placed by a script: from the note's left edge (its middle is where it goes otherwise).
+                            let [ox, oy] = ss.trail_off.get(&idx).copied().unwrap_or_default();
+                            if let Some(ox) = ox {
+                                let note_w = skin.notes.frames[ln.note_frames[lane]].frame_w * ss.note_scale.get(&idx).map_or(ln.note_scale, |s| s[0]);
+                                x += ox - (note_w - hold_w * wide) / 2.0;
+                            }
+                            let near_y = near_y + oy.unwrap_or(0.0);
+                            let a = sa * ss.hold_alpha.get(&idx).copied().unwrap_or(self.hold_alpha) * ss.part_alpha[crate::scripting::SG_HOLDS];
                             // Quant Notes: the trail in its note's colour.
                             let mut quant_params = crate::gfx::shader::ShaderParams::default();
                             let quant_shader = if self.quant_notes.as_ref().is_some_and(|q| q.is_some()) {
@@ -3195,10 +3742,10 @@ impl PlayScene {
                             if warp.is_some() {
                                 // A trail lies on the highway: every corner projected.
                                 gfx.set_warp(lying);
-                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a);
+                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a, wide);
                                 gfx.set_warp(upright);
                             } else {
-                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a);
+                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a, wide);
                             }
                             if quant_shader.is_some() {
                                 gfx.set_shader(None);
@@ -3282,14 +3829,15 @@ impl PlayScene {
                 let t = ((pos - c.since) / 1000.0) as f32;
                 let Some(f) = anim.frame_at(t, ANIM_FPS, looped) else { continue };
                 // Strumline.playNoteHoldCover (the cover's top-left).
-                let [fx, fy] = if ss.notes_follow { ss.lane_off[lane] } else { [0.0, 0.0] };
+                let [fx, fy] = if ss.notes_follow { [ss.lane_off[lane][0] + ss.lane_fit[lane][0], ss.lane_off[lane][1] + ss.lane_fit[lane][1]] } else { [0.0, 0.0] };
                 let ul = user_lane(lane);
                 let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
                 let s = skin.cover_scale;
                 let w = atlas.frames[0].frame_w * s;
                 let x = lane_x(cx) + STRUMLINE_SIZE / 2.0 - w / 2.0 + skin.cover_off[0] * s - 12.0;
                 let y = sy + RECEPTOR_INITIAL_OFFSET + STRUMLINE_SIZE / 2.0 + skin.cover_off[1] * s - 96.0;
-                atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, self.prefs.splash_alpha * side_alpha[side]]);
+                let fade = if ss.notes_fade { ss.lane_alpha[lane] } else { 1.0 };
+                atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, self.prefs.splash_alpha * side_alpha[side] * fade]);
             }
         }
 
@@ -3323,6 +3871,14 @@ impl PlayScene {
                 let y = sy - RECEPTOR_INITIAL_OFFSET + sp.offsets[1] * s;
                 let dx = x - fw * s * 0.3 + fw / 2.0 * (1.0 - s);
                 let dy = y - fh * s * 0.3 + fh / 2.0 * (1.0 - s);
+                let (dx, dy) = match sp.corners[p.lane % 4].get(p.variant) {
+                    // From the middle of the arrow, scaled about the frame's own middle.
+                    Some(Some(c)) => {
+                        let mid = [lane_x(cx) + RECEPTOR_INITIAL_OFFSET + skin.strum_off[0] + skin.strum_size.0 / 2.0, sy + skin.strum_off[1] + skin.strum_size.1 / 2.0];
+                        (mid[0] + c[0] + fw / 2.0 * (1.0 - s), mid[1] + c[1] + fh / 2.0 * (1.0 - s))
+                    }
+                    _ => (dx, dy),
+                };
                 sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * side_alpha[side]]);
             }
             gfx.set_blend(crate::gfx::Blend::Normal);
@@ -3355,6 +3911,8 @@ impl PlayScene {
                 "lowPriority" => f.low_priority = v.truthy(),
                 "noAnimation" => f.no_animation = v.truthy(),
                 "noMissAnimation" => f.no_miss_animation = v.truthy(),
+                "blockHit" => f.blocked = v.truthy(),
+                "gfNote" => f.spectator = Some(v.truthy()),
                 _ => {}
             }
         }
@@ -3367,6 +3925,10 @@ impl PlayScene {
         // `PlayState.instance.songScore += ...` (Sonic Jam's taunt bonus).
         if std::mem::take(&mut self.scripts.state.score_set) {
             self.session.song_score = self.scripts.state.song_score;
+        }
+        if let Some([s, g, b, x]) = self.scripts.state.tallies_set.take() {
+            let t = &mut self.session.tallies;
+            (t.sick, t.good, t.bad, t.shit) = (s, g, b, x);
         }
         self.scripts.state.song_score = self.session.song_score;
         self.scripts.state.tallies = self.session.tallies;
@@ -3423,6 +3985,11 @@ impl PlayScene {
     }
 
     /// A script cancelled the countdown (a cutscene): the song's audio stays paused.
+    /// The song position (ms) as last updated.
+    pub fn song_pos_ms(&self) -> f64 {
+        self.song_pos
+    }
+
     pub fn song_held(&self) -> bool {
         self.held
     }
@@ -3461,12 +4028,31 @@ impl PlayScene {
     /// `onPause` for scripts. True when one cancelled it to show its own
     /// pause screen (a script substate), or one is already up.
     pub fn script_pause(&mut self, gfx: &mut Gfx, audio: &Audio) -> bool {
+        // A dialogue has the game's own pause menu (with its Skip Dialogue).
+        if self.scripts.state.psych_dialogue.is_some() {
+            return false;
+        }
         if self.scripts.state.sub_state.is_some() || self.scripts.state.open_sub.is_some() {
             return true;
         }
+        // The song stands still under a script's pausing screen: its own keys work there.
+        if self.scripts.state.screen_pauses {
+            return true;
+        }
+        let was_open = self.scripts.state.rm_screen.is_some();
         let ev = crate::scripting::event(vec![("gitaroo", Value::Bool(false))]);
         self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onPause", ev.clone());
-        ev.field("eventCanceled").is_some_and(|v| v.truthy())
+        let cancelled = ev.field("eventCanceled").is_some_and(|v| v.truthy());
+        if !cancelled {
+            self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onPause", &ev);
+        }
+        // A screen that opened starts on the next frame: the press that opened
+        // it isn't one made in it (Enter would choose its first item at once).
+        if !was_open && self.scripts.state.rm_screen.is_some() {
+            self.scripts.state.keys_pressed.clear();
+            self.scripts.state.pad_pressed.clear();
+        }
+        cancelled
     }
 
     /// A script has set `isInCutscene` (its own cutscene or dialogue is up).
@@ -3561,7 +4147,7 @@ impl PlayScene {
         for side in 0..2 {
             let line = if side == 0 { &self.session.player } else { &self.session.opponent };
             let st = &mut self.scripts.state.strum[side];
-            let fallback = if side == 0 { VIEW_W / 2.0 + STRUMLINE_X_OFFSET } else { STRUMLINE_X_OFFSET };
+            let fallback = if side == 0 { VIEW_W / 2.0 + self.strum_x } else { self.strum_x };
             let cxs: [f32; MAX_KEY_COUNT] = std::array::from_fn(|l| xs[side][l].unwrap_or(fallback + ln.xpos[side].get(l).copied().unwrap_or(l as f32 * NOTE_SPACING) + STRUMLINE_SIZE / 2.0));
             st.keys = keys;
             st.base = [lane_x(cxs[0]), sy];
@@ -3613,6 +4199,7 @@ impl PlayScene {
                 if let Some(hd) = &n.hold {
                     let near = if hd.hit_note { dist.max(0.0) } else { dist };
                     v.has_hold = hd.full_sustain_length > 0.0;
+                    v.hold_w = hold_w;
                     v.hold_x = cx - ln.hold_off[0] - hold_w / 2.0 + ox;
                     v.hold_y = sy - RECEPTOR_INITIAL_OFFSET + sign * near + STRUMLINE_SIZE / 2.0 - ln.hold_off[1] + oy;
                     v.sustain = hd.sustain_length;
@@ -3641,10 +4228,28 @@ impl PlayScene {
     /// Before the HUD's first draw, give `healthBarBG.y` etc. their spots so
 /// scripts that lay out around them in `onCountdownStart` read real values.
 fn seed_hud_rects(&self, gfx: &Gfx, skin: &NoteSkin) {
-    seed_hud(&self.scripts.state.hud, gfx, skin.health_bar, self.prefs.psych_health_bar, self.prefs.leather_health_bar, self.prefs.forever_health_bar, self.prefs.downscroll, &self.icons, self.health_lerp);
+    seed_hud(&self.scripts.state.hud, gfx, skin.health_bar, self.prefs.downscroll, &self.icons, self.health_lerp, self.world.as_ref().is_some_and(|w| w.psych));
+}
+
+/// An arrow's fade-in (alpha, y). Psych makes the arrows when the countdown
+/// starts, so none show while a script holds it.
+fn arrow_intro(&self, lane: usize) -> (f32, f32) {
+    if self.held && self.world.as_ref().is_some_and(|w| w.psych) {
+        return (0.0, 0.0);
+    }
+    arrow_fade(self.scene_time - self.arrows_from, lane)
 }
 
 fn start_countdown(&mut self, gfx: &mut Gfx, audio: &Audio) {
+    // `song.on_start`: the script's own opening, instead of the countdown.
+    let own = std::mem::take(&mut self.scripts.state.rm_on_start);
+    if !own.is_null() {
+        self.held = true;
+        audio.set_paused(true);
+        self.scripts.state.start_countdown = false;
+        self.scripts.run_callback(gfx, self.world.as_mut(), audio, &own);
+        return;
+    }
     let ev = crate::scripting::event(vec![]);
     self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onCountdownStart", ev.clone());
     let mut cancelled = ev.field("eventCanceled").is_some_and(|v| v.truthy());
@@ -3658,20 +4263,38 @@ fn start_countdown(&mut self, gfx: &mut Gfx, audio: &Audio) {
         self.scripts.state.skip_countdown = true;
     }
     if !cancelled {
+        self.scripts.state.countdown_started = true;
         self.scripts.state.hud_hidden = false;
     }
     if cancelled != self.held {
+        if !cancelled && self.world.as_ref().is_some_and(|w| w.psych) {
+            self.arrows_from = self.scene_time;
+        }
         self.held = cancelled;
         audio.set_paused(cancelled);
+    }
+    if !cancelled {
+        self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onCountdownStart", &ev);
     }
 }
 
 /// Script cutscene requests: videos and restarting the countdown.
 /// Dispatch `onSongEnd`; `false` if a script cancelled it.
 fn song_end(&mut self, gfx: &mut Gfx, audio: &Audio) -> bool {
+    self.scripts.state.ending = true;
+    // `song.on_end`: the script's own ending first.
+    let own = std::mem::take(&mut self.scripts.state.rm_on_end);
+    if !own.is_null() {
+        self.scripts.run_callback(gfx, self.world.as_mut(), audio, &own);
+        return false;
+    }
     let ev = crate::scripting::event(vec![]);
     self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onSongEnd", ev.clone());
-    !ev.field("eventCanceled").is_some_and(|v| v.truthy())
+    let cancelled = ev.field("eventCanceled").is_some_and(|v| v.truthy());
+    if !cancelled {
+        self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onSongEnd", &ev);
+    }
+    !cancelled
 }
 
 /// `VideoCutscene`: open requested videos, play them, then fade out and run
@@ -3710,7 +4333,7 @@ fn update_cutscene(&mut self, gfx: &mut Gfx, audio: &Audio, elapsed: f64) {
         self.video_key = Some(key.clone());
         let file = if key.contains('.') { key.clone() } else { format!("{key}.mp4") };
         let file = file.rsplit(':').next().unwrap_or(&file).trim_start_matches("videos/").to_owned();
-        let path = self.scripts.assets().root().join("videos").join("videos").join(&file);
+        let path = self.scripts.assets().shared("videos").join("videos").join(&file);
         self.video = None;
         self.video_fade = None;
         match funkin_core::vfs::read(&path).map_err(|e| e.to_string()).and_then(crate::video::Video::open) {
@@ -3814,232 +4437,115 @@ fn draw_countdown(&self, gfx: &mut Gfx, skin: &NoteSkin) {
         let s = skin.countdown_scale;
         let fade = if skin.countdown_pixel { stepped(age as f32, 8.0) } else { cube_in_out(age as f32) };
         let o = skin.countdown_off[i];
-        gfx.sprite(t, (VIEW_W - w * s) / 2.0 + o[0], (VIEW_H - h * s) / 2.0 + o[1], s, [1.0, 1.0, 1.0, 1.0 - fade]);
+        let (x, y) = ((VIEW_W - w * s) / 2.0 + o[0], (VIEW_H - h * s) / 2.0 + o[1]);
+        let e = &self.scripts.state.hud[crate::scripting::HUD_COUNTDOWN];
+        e.rect.set([x, y, w * s, h * s]);
+        if e.visible && !e.removed {
+            gfx.sprite(t, e.pos[0].unwrap_or(x), e.pos[1].unwrap_or(y), s, [1.0, 1.0, 1.0, (1.0 - fade) * e.alpha]);
+        }
     }
 }
 
-/// Psych Engine's time bar (`timeBar` + `timeTxt`, "Time Left" mode): a
-/// 400x19 bar filling white with the song's progress, with the time left in
-/// VCR 32 over it. It fades in over 0.5 s (`circOut`) when the song starts.
-fn draw_psych_time_bar(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>) {
+/// Options > HUD > Time Bar: a bar filling white with the song's progress,
+/// with the time left (or the song's name) in VCR 32 over it, at the top
+/// (bottom in downscroll). It fades in over 0.5 s when the song starts.
+fn draw_time_bar(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>) {
     let pos = self.song_pos;
     if pos < 0.0 || self.song_length_ms <= 0.0 {
         return;
     }
     let t = (pos / 500.0).min(1.0) as f32;
     let alpha = (1.0 - (t - 1.0) * (t - 1.0)).sqrt();
-    // timeTxt: x = STRUM_X + width / 2 - 248, y = 19 (height - 44 in downscroll).
     let txt_y = if self.prefs.downscroll { VIEW_H - 44.0 } else { 19.0 };
     let txt_h = vcr.map(|v| v.text_height(32.0, 1)).unwrap_or(40.0);
-    let (bw, bh) = (400.0, 19.0);
+    let (bw, bh) = ((VIEW_W * self.prefs.time_bar_length).floor(), 19.0);
     let bx = ((VIEW_W - bw) / 2.0).floor();
     let by = (txt_y + txt_h / 4.0).floor();
     let k = (pos / self.song_length_ms).clamp(0.0, 1.0) as f32;
-    let (ix, iy, iw, ih) = (bx + 3.0, by + 3.0, bw - 6.0, bh - 6.0);
-    gfx.rect(bx, by, bw, bh, [0.0, 0.0, 0.0, alpha]);
-    gfx.rect(ix, iy, (iw * k).round(), ih, [1.0, 1.0, 1.0, alpha]);
-    let Some(v) = vcr else { return };
-    // FlxStringUtil.formatTime(seconds left, false): "m:ss".
-    let left = ((self.song_length_ms - pos) / 1000.0).floor().max(0.0) as u64;
-    let text = format!("{}:{:02}", left / 60, left % 60);
-    let w = v.width(gfx, &text, 32.0);
-    let x = 42.0 + VIEW_W / 2.0 - 248.0 + (400.0 - w) / 2.0 - 2.0;
-    crate::menus::options::draw_outlined_alpha(gfx, v, &text, x, txt_y, 32.0, 2.0, alpha);
-}
-
-/// Leather Engine's time bar (`timeBarBG` + `infoTxt`, the "leather engine"
-/// style): the health bar's graphic at the top of the screen (1 px down, or
-/// at the bottom in downscroll), filling left to right in the colour of the
-/// character the camera follows, with "Song ~ DIFFICULTY (m:ss left)" in VCR 16
-/// over its top edge.
-fn draw_leather_time_bar(&self, gfx: &mut Gfx, skin: &NoteSkin, vcr: Option<&TtfFont>) {
-    let (bw, bh) = gfx.texture_size(skin.health_bar);
-    let bx = ((VIEW_W - bw) / 2.0).floor();
-    let by = if self.prefs.downscroll { VIEW_H - (bh + 1.0) } else { 1.0 };
-    gfx.sprite(skin.health_bar, bx, by, 1.0, WHITE);
-    let (ix, iy, iw, ih) = (bx + 4.0, by + 4.0, bw - 8.0, bh - 8.0);
-    gfx.rect(ix, iy, iw, ih, [0.0, 0.0, 0.0, 1.0]);
-    let k = if self.song_length_ms > 0.0 { (self.song_pos / self.song_length_ms).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    // `timeBar.color` on each beat: the player's colour on their sections.
-    let focus = self.world.as_ref().map_or(0, |w| w.focus_char);
-    let c = self.icons[if focus == 1 { 1 } else { 0 }].as_ref().map(|c| c.color).unwrap_or([1.0; 3]);
-    gfx.rect(ix, iy, ((iw * k * 400.0).floor() / 400.0).round(), ih, [c[0], c[1], c[2], 1.0]);
-    let Some(v) = vcr else { return };
-    let diff = self.request.difficulty.to_uppercase();
-    let bot = if self.session.config.botplay { " (BOT)" } else { "" };
-    let text = if self.song_pos < 0.0 || self.song_length_ms <= 0.0 {
-        format!("{} - {diff}{bot}", self.song_name)
-    } else {
-        let left = ((self.song_length_ms - self.song_pos) / 1000.0).floor().max(0.0) as u64;
-        format!("{} ~ {diff} ({}:{:02})", self.song_name, left / 60, left % 60)
-    };
-    let w = text_w(gfx, v, &text);
-    draw_score_text(gfx, v, &text, (VIEW_W - w) / 2.0, by, 1.0);
-}
-
-/// Psych Engine's `scoreTxt` ("Score: N | Misses: N | Rating: Name (pct%) -
-/// FC", VCR 20, centred, 40 px below the bar's top, bopping to 1.075x on each
-/// hit) and the flashing "BOTPLAY" over the bar.
-fn draw_psych_score(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>, by: f32) {
-    let Some(v) = vcr else { return };
-    let t = &self.session.tallies;
-    let text = format!("Score: {} | Misses: {} | Rating: {}", self.session.score(), t.missed, psych_rating(t));
+    // Scripts may move, scale, recolour or hide the bar and its text.
     let hud = &self.scripts.state.hud;
-    let se = &hud[crate::scripting::HUD_SCORE];
-    // doScoreBop: 1.075 back to 1 over 0.2 s.
-    let k = self.score_bop.map_or(1.0, |at| ((self.scene_time - at) / 0.2).clamp(0.0, 1.0));
-    let s = 1.075 - 0.075 * k;
-    let size = 20.0 * s;
+    let (be, te) = (&hud[crate::scripting::HUD_TIME_BAR], &hud[crate::scripting::HUD_TIME_TEXT]);
+    let (cw, ch) = (bw * be.scale[0], bh * be.scale[1]);
+    let bx = be.pos[0].unwrap_or(bx);
+    let by = be.pos[1].unwrap_or(by);
+    be.rect.set([bx, by, bw, bh]);
+    if be.visible && !be.removed {
+        let a = alpha * be.alpha;
+        let (x, y) = (bx + (bw - cw) / 2.0, by + (bh - ch) / 2.0);
+        let (fill, empty) = self.scripts.state.hud_time_colors.unwrap_or(([1.0; 3], [0.0; 3]));
+        gfx.rect(x, y, cw, ch, [0.0, 0.0, 0.0, a]);
+        gfx.rect(x + 3.0, y + 3.0, cw - 6.0, ch - 6.0, [empty[0], empty[1], empty[2], a]);
+        gfx.rect(x + 3.0, y + 3.0, ((cw - 6.0) * k).round(), ch - 6.0, [fill[0], fill[1], fill[2], a]);
+    }
+    let Some(v) = te.font.as_deref().or(vcr) else { return };
+    let text = if let Some(t) = &te.text {
+        t.clone()
+    } else if self.prefs.time_bar == 2 {
+        self.song_name.clone()
+    } else {
+        let left = ((self.song_length_ms - pos) / 1000.0).floor().max(0.0) as u64;
+        format!("{}:{:02}", left / 60, left % 60)
+    };
+    let size = 32.0 * te.scale[1];
     let w = v.width(gfx, &text, size);
-    let lh = v.line_height(20.0);
-    let (sx, sy) = (se.pos[0].unwrap_or(0.0), se.pos[1].unwrap_or(by + 40.0));
-    se.rect.set([sx, sy, VIEW_W, lh]);
-    if se.visible && !se.removed && se.alpha > 0.0 {
-        let x = sx + (VIEW_W - w) / 2.0;
-        let y = sy + lh * (1.0 - s) / 2.0;
-        crate::menus::options::draw_outlined_alpha(gfx, v, &text, x, y, size, 1.25, se.alpha);
-    }
-    if self.session.config.botplay {
-        // botplaySine: alpha = 1 - sin(pi * t), clamped.
-        let a = (1.0 - (std::f32::consts::PI * self.scene_time).sin()).clamp(0.0, 1.0);
-        let label = "BOTPLAY";
-        let w = v.width(gfx, label, 32.0);
-        let y = if self.prefs.downscroll { by + 70.0 } else { by - 90.0 };
-        crate::menus::options::draw_outlined_alpha(gfx, v, label, 400.0 + (VIEW_W - 800.0 - w) / 2.0, y, 32.0, 1.25, a);
+    let (tx, ty) = (te.pos[0].unwrap_or((VIEW_W - w) / 2.0), te.pos[1].unwrap_or(txt_y));
+    te.rect.set([tx, ty, w, v.text_height(size, 1)]);
+    if te.visible && !te.removed {
+        crate::menus::options::draw_outlined_alpha(gfx, v, &text, tx, ty, size, 2.0, alpha * te.alpha);
     }
 }
 
-/// Forever Engine's `ClassHUD` text: the score line ("Score: N • Accuracy:
-/// N% [FC] • Combo Breaks: N • Rank: X", VCR 16, centred 40 px under the
-/// bar's top), "- Song [DIFFICULTY] -" (VCR 20) at the top (bottom in
-/// downscroll), "RM ENGINE v<ours>" (a parody of "FOREVER ENGINE v0.3.2h") top-right, and the
-/// pulsing "[AUTOPLAY]" under the title.
-fn draw_forever_hud(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>, by: f32) {
-    use crate::menus::options::draw_outlined_alpha;
-    let Some(v) = vcr else { return };
+/// The stats line under the health bar and the judgement counter, as the HUD
+/// options set them. Only the score: the base game's spot at the bar's right.
+fn draw_stats(&self, gfx: &mut Gfx, font: &Font, vcr: Option<&TtfFont>, bx: f32, by: f32, bw: f32) {
+    use crate::menus::options_preview::{judgement_lines, stats_line, Stats};
     let t = &self.session.tallies;
-    let judged = t.sick + t.good + t.bad + t.shit + t.missed;
-    let mut text = format!("Score: {}", self.session.score());
-    // Timings: sick 100, good 75, bad 25, shit and miss 0 a note (from 0.001).
-    let acc = if judged == 0 { 0.0 } else { (0.001 + t.sick as f64 * 100.0 + t.good as f64 * 75.0 + t.bad as f64 * 25.0) / judged as f64 };
-    // The best rank reached so far that the accuracy still clears; it keeps
-    // the last one when it drops under all of them.
-    const RANKS: [(f64, &str); 8] = [(100.0, "S+"), (95.0, "S"), (90.0, "A"), (85.0, "B"), (80.0, "C"), (75.0, "D"), (70.0, "E"), (65.0, "F")];
-    if judged > 0 {
-        if let Some((_, r)) = RANKS.iter().find(|(min, _)| acc >= *min) {
-            self.forever_rank.set(r);
-        }
-    }
-    // The worst judgement so far's label: SFC, GFC, FC, else SDCB under 10 misses.
-    let fc = if judged == 0 {
-        ""
-    } else if t.missed == 0 && t.shit == 0 {
-        if t.bad > 0 {
-            "FC"
-        } else if t.good > 0 {
-            "GFC"
-        } else {
-            "SFC"
-        }
-    } else if t.missed < 10 {
-        "SDCB"
-    } else {
-        ""
-    };
-    let fc = if fc.is_empty() { String::new() } else { format!(" [{fc}] ") };
-    text += &format!(" • Accuracy: {}%{fc}", fmt_haxe_float((acc * 100.0).floor() / 100.0));
-    text += &format!(" • Combo Breaks: {}", t.missed);
-    text += &format!(" • Rank: {}", self.forever_rank.get());
-    let se = &self.scripts.state.hud[crate::scripting::HUD_SCORE];
-    let w = v.width(gfx, &text, 16.0);
-    let (sx, sy) = (se.pos[0].unwrap_or(0.0), se.pos[1].unwrap_or((by + 40.0).floor()));
-    se.rect.set([sx, sy, VIEW_W, v.line_height(16.0)]);
-    if se.visible && !se.removed && se.alpha > 0.0 {
-        draw_outlined_alpha(gfx, v, &text, sx + (VIEW_W - w) / 2.0, sy, 16.0, 1.5, se.alpha);
-    }
-    let mark = concat!("RM ENGINE v", env!("CARGO_PKG_VERSION"));
-    let w = v.width(gfx, mark, 16.0);
-    draw_outlined_alpha(gfx, v, mark, VIEW_W - (w + 5.0), 5.0, 16.0, 2.0, 1.0);
-    let title = format!("- {} [{}] -", self.song_name.replace('-', " "), self.request.difficulty.to_uppercase());
-    let w = v.width(gfx, &title, 20.0);
-    let ty = if self.prefs.downscroll { VIEW_H - 40.0 } else { 10.0 };
-    draw_outlined_alpha(gfx, v, &title, (VIEW_W - w) / 2.0, ty, 20.0, 2.0, 1.0);
-    if self.session.config.botplay {
-        // autoplaySine += 45 a second; alpha = 1 - sin(pi * sine / 80).
-        let a = (1.0 - (std::f32::consts::PI * 45.0 * self.scene_time / 80.0).sin()).clamp(0.0, 1.0);
-        let label = "[AUTOPLAY]";
-        let w = v.width(gfx, label, 32.0);
-        let y = if self.prefs.downscroll { ty - 60.0 } else { ty + 60.0 };
-        draw_outlined_alpha(gfx, v, label, (VIEW_W - w) / 2.0, y, 32.0, 2.0, a);
-    }
-}
-
-/// Leather Engine's score line under the health bar, "<  Score:N ~ Misses:N ~
-/// Accuracy:N% ~ RANK  >" (VCR 16, centred, 45 px below the bar), and its
-/// ratings count down the left side.
-fn draw_leather_score(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>, bx: f32, by: f32, bw: f32) {
-    let Some(v) = vcr else { return };
-    let t = &self.session.tallies;
-    let acc = leather_accuracy(t);
-    let text = format!("<  Score:{} ~ Misses:{} ~ Accuracy:{}% ~ {}  >", self.session.score(), t.missed, fmt_haxe_float(acc), leather_rank(acc, t));
+    let now = self.scene_time;
+    let nps = self.hit_times.iter().filter(|&&h| now - h < 1.0).count() as u32;
+    let st = Stats { score: self.session.score() as i64, sick: t.sick, good: t.good, bad: t.bad, shit: t.shit, missed: t.missed, combo: t.combo, nps, botplay: self.session.config.botplay };
+    let show = self.prefs.stats;
+    let only_score = show.score && !(show.misses || show.accuracy || show.rating || show.fc || show.combo || show.nps);
+    let text = if only_score && st.botplay { "Bot Play Enabled".to_owned() } else { stats_line(&show, &st) };
     let hud = &self.scripts.state.hud;
     let se = &hud[crate::scripting::HUD_SCORE];
-    let w = text_w(gfx, v, &text);
-    let (sx, sy) = (se.pos[0].unwrap_or((VIEW_W - w) / 2.0), se.pos[1].unwrap_or(by + 45.0));
-    se.rect.set([sx, sy, w.max(bw), 20.0]);
-    let _ = bx;
-    if se.visible && !se.removed && se.alpha > 0.0 {
-        draw_score_text(gfx, v, &text, sx, sy, se.alpha);
+    let text = se.text.clone().unwrap_or(text);
+    let vcr = se.font.as_deref().or(vcr);
+    if !text.is_empty() {
+        let w = vcr.map_or(380.0, |v| text_w(gfx, v, &text));
+        let (sx, sy) = if only_score { (bx + bw - 190.0, by + 30.0) } else { (((VIEW_W - w) / 2.0).floor(), by + 30.0) };
+        let (sx, sy) = (se.pos[0].unwrap_or(sx), se.pos[1].unwrap_or(sy));
+        se.rect.set([sx, sy, w.max(380.0), 20.0]);
+        if se.visible && !se.removed && se.alpha > 0.0 {
+            match vcr {
+                Some(v) => draw_score_text(gfx, v, &text, sx, sy, se.alpha),
+                None => {
+                    font.draw(gfx, &text.to_uppercase(), sx, sy, 0.35, [1.0, 1.0, 1.0, se.alpha]);
+                }
+            }
+        }
     }
-    // `ratingText`: x 4, centred vertically.
-    let mut lines = vec![format!("Sick: {}", t.sick), format!("Good: {}", t.good), format!("Bad: {}", t.bad), format!("Shit: {}", t.shit), format!("Misses: {}", t.missed)];
-    let rest = t.good + t.bad + t.shit;
-    if t.sick > 0 && rest > 0 {
-        lines.push(format!("PA: {}", fmt_haxe_float(((t.sick as f64 / rest as f64) * 100.0).round() / 100.0)));
-    }
-    let lh = v.line_height(16.0);
-    let top = ((VIEW_H - lh * lines.len() as f32) / 2.0).floor();
-    for (i, l) in lines.iter().enumerate() {
-        draw_score_text(gfx, v, l, 4.0, top + i as f32 * lh, 1.0);
+    if show.judgements {
+        if let Some(v) = vcr {
+            let lines = judgement_lines(&st);
+            let lh = v.line_height(16.0);
+            let top = ((VIEW_H - lh * lines.len() as f32) / 2.0).floor();
+            for (i, l) in lines.iter().enumerate() {
+                draw_score_text(gfx, v, l, 4.0, top + i as f32 * lh, 1.0);
+            }
+        }
     }
 }
 
 /// `healthBarBG`, `healthBar` (an `FlxBar`, RIGHT_TO_LEFT, 100 divisions),
 /// `scoreText` and the two health icons.
 fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&TtfFont>) {
-    if self.prefs.psych_time_bar {
-        self.draw_psych_time_bar(gfx, vcr);
+    if self.prefs.time_bar != 0 {
+        self.draw_time_bar(gfx, vcr);
     }
-    if self.prefs.leather_time_bar {
-        self.draw_leather_time_bar(gfx, skin, vcr);
-    }
-    let leather = self.prefs.leather_health_bar;
+    let colored = self.prefs.colored_health_bar;
     let (bw, bh) = gfx.texture_size(skin.health_bar);
     let frac = (self.health_lerp / HEALTH_MAX).clamp(0.0, 1.0) as f32;
-    let (bx, by, _, _, _) = if self.prefs.psych_health_bar {
-        // Psych Engine's `Bar`: 601x19 at 89% of the height (11% in downscroll),
-        // a 3 px black border, the opponent's colour on the left and the
-        // player's on the right, from the icons' dominant colours.
-        let (bw, bh): (f32, f32) = (601.0, 19.0);
-        let by: f32 = (if self.prefs.downscroll { 720.0f32 * 0.11 } else { 720.0f32 * 0.89 }).floor();
-        let bx = ((1280.0 - bw) / 2.0).floor();
-        let (ix, iy, iw, ih) = (bx + 3.0, by + 3.0, bw - 6.0, bh - 6.0);
-        gfx.rect(bx, by, bw, bh, [0.0, 0.0, 0.0, 1.0]);
-        let color = |i: usize| self.icons[i].as_ref().map(|c| c.color).unwrap_or([161.0 / 255.0; 3]);
-        let (p, o) = (color(0), color(1));
-        let left = (iw * (1.0 - frac)).round();
-        if self.scripts.state.hud[crate::scripting::HUD_BAR].flip == Some(true) {
-            // A flipped bar (`healthBar.flipX`): the player's side fills from the left.
-            gfx.rect(ix, iy, iw - left, ih, [p[0], p[1], p[2], 1.0]);
-            gfx.rect(ix + iw - left, iy, left, ih, [o[0], o[1], o[2], 1.0]);
-        } else {
-            gfx.rect(ix, iy, left, ih, [o[0], o[1], o[2], 1.0]);
-            gfx.rect(ix + left, iy, iw - left, ih, [p[0], p[1], p[2], 1.0]);
-        }
-        self.scripts.state.hud[crate::scripting::HUD_BAR_BG].rect.set([bx, by, bw, bh]);
-        self.scripts.state.hud[crate::scripting::HUD_BAR].rect.set([ix, iy, iw, ih]);
-        (bx, by, ix, iy, iw)
-    } else {
+    let (bx, by, _, _, _) = {
         let hud = &self.scripts.state.hud;
         let (bg, bar) = (&hud[crate::scripting::HUD_BAR_BG], &hud[crate::scripting::HUD_BAR]);
         // A script's `healthBarBG.loadGraphic(..)`, position and bar size win.
@@ -4060,7 +4566,7 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
         let (dw, dh) = bg.gsize.map_or((tw, th), |g| (g[0], g[1]));
         // A script putting the backing image over the bar (a frame with a hole).
         let bg_front = bg.z.unwrap_or(800) > bar.z.unwrap_or(801);
-        let by = bg.pos[1].unwrap_or(leather_bar_y(leather, self.prefs.forever_health_bar, self.prefs.downscroll));
+        let by = bg.pos[1].unwrap_or(bar_y(self.prefs.downscroll, self.world.as_ref().is_some_and(|w| w.psych)));
         let bx = bg.pos[0].unwrap_or(((1280.0 - bw) / 2.0).floor());
         bg.rect.set([bx, by, bw, bh]);
         let ix = bar.pos[0].unwrap_or(bx + 4.0);
@@ -4086,10 +4592,10 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
             draw_bg(gfx);
         }
         if bar.visible && !bar.removed {
-            // Leather Engine: `createFilledBar(dad.barColor, boyfriend.barColor)`.
+            // Colored Health Bar: the opponent's colour on the left, the player's on the right.
             let (empty, fill) = if let Some(c) = self.scripts.state.hud_bar_colors {
                 c
-            } else if leather {
+            } else if colored {
                 let color = |i: usize| self.icons[i].as_ref().map(|c| c.color).unwrap_or([161.0 / 255.0; 3]);
                 let (p, o) = (color(0), color(1));
                 ([o[0], o[1], o[2]], [p[0], p[1], p[2]])
@@ -4108,35 +4614,7 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
         (bx, by, ix, iy, iw)
     };
 
-    if leather {
-        self.draw_leather_score(gfx, vcr, bx, by, bw);
-        return;
-    }
-    if self.prefs.psych_health_bar {
-        self.draw_psych_score(gfx, vcr, by);
-        return;
-    }
-    if self.prefs.forever_health_bar {
-        self.draw_forever_hud(gfx, vcr, by);
-        return;
-    }
-    let score = if self.session.config.botplay {
-        "Bot Play Enabled".to_owned()
-    } else {
-        format!("Score: {}", format_thousands(self.session.score()))
-    };
-    let hud = &self.scripts.state.hud;
-    let se = &hud[crate::scripting::HUD_SCORE];
-    let (sx, sy) = (se.pos[0].unwrap_or(bx + bw - 190.0), se.pos[1].unwrap_or(by + 30.0));
-    se.rect.set([sx, sy, 380.0, 20.0]);
-    if se.visible && !se.removed && se.alpha > 0.0 {
-        match vcr {
-            Some(v) => draw_score_text(gfx, v, &score, sx, sy, se.alpha),
-            None => {
-                font.draw(gfx, &score.to_uppercase(), sx, sy, 0.35, [1.0, 1.0, 1.0, se.alpha]);
-            }
-        }
-    }
+    let _ = (bx, by, font);
 }
 
 /// `iconP1` (k = 0) / `iconP2` on the health bar, or where a script put it.
@@ -4147,11 +4625,7 @@ fn draw_icon(&self, gfx: &mut Gfx, k: usize) {
     // A resized bar: the icons ride on what's drawn.
     let [ix, iw] = hud[crate::scripting::HUD_BAR].drawn_x.get().unwrap_or([ix, iw]);
     let e = &hud[crate::scripting::HUD_ICON_P1 + k];
-    let mut r = if self.prefs.psych_health_bar {
-        icon.place_psych(ix, hud[crate::scripting::HUD_BAR_BG].rect.get()[1], iw, self.health_lerp)
-    } else {
-        icon.place(ix, iy, iw, self.health_lerp)
-    };
+    let mut r = icon.place(ix, iy, iw, self.health_lerp, self.world.as_ref().is_some_and(|w| w.psych));
     // A script's position sticks while `autoUpdate` is off.
     if !e.auto_update || e.pos.iter().any(Option::is_some) {
         r[0] = e.pos[0].unwrap_or(r[0]);
@@ -4159,7 +4633,7 @@ fn draw_icon(&self, gfx: &mut Gfx, k: usize) {
     }
     e.rect.set(r);
     if e.visible && !e.removed && e.alpha > 0.0 {
-        icon.draw_at(gfx, r[0], r[1], e.alpha, e.flip);
+        icon.draw_at(gfx, r[0], r[1], [e.color[0], e.color[1], e.color[2], e.alpha], e.flip);
     }
 }
 }
@@ -4178,6 +4652,9 @@ pub const HURT_NOTE: &str = "Hurt Note";
 
 /// How a note kind plays: Psych's Hurt Note is a note to avoid.
 fn note_flags(n: &funkin_core::song::SongNoteData) -> NoteKindFlags {
+    if n.kind() == Some("No Animation") {
+        return NoteKindFlags { no_animation: true, no_miss_animation: true, ..Default::default() };
+    }
     if n.kind() == Some(HURT_NOTE) {
         NoteKindFlags { scoreable: false, low_priority: true, ignore: true, hit_causes_miss: true, miss_health: Some(0.3), ..Default::default() }
     } else {
@@ -4185,12 +4662,12 @@ fn note_flags(n: &funkin_core::song::SongNoteData) -> NoteKindFlags {
     }
 }
 
-fn draw_hold(gfx: &mut Gfx, skin: &NoteSkin, ln: &Lanes, lane: usize, cx: f32, near_y: f32, len: f32, sign: f32, alpha: f32) {
+fn draw_hold(gfx: &mut Gfx, skin: &NoteSkin, ln: &Lanes, lane: usize, cx: f32, near_y: f32, len: f32, sign: f32, alpha: f32, wide: f32) {
 let (tw, th) = gfx.texture_size(skin.hold);
 let zoom = ln.hold_scale;
 let [b0, b1, c0, c1] = ln.hold_u[lane];
 let [bv0, bv1, cv0, cv1] = skin.hold_v[lane % 4];
-let w = tw * (b1 - b0) * zoom;
+let w = tw * (b1 - b0) * zoom * wide;
 let color = [1.0, 1.0, 1.0, alpha];
 let (x0, x1) = (cx - w / 2.0, cx + w / 2.0);
 let (u_body, u_cap) = ((b0 * tw, (b1 - b0) * tw), (c0 * tw, (c1 - c0) * tw));
@@ -4227,6 +4704,96 @@ if part > 0.0 {
 }
 let cap_v0 = if part > 0.0 { 0.0 } else { (bottom_h - len) / tile };
 seg(u_cap, part.max(0.0), len + tile * (bottom_clip - end_offset), cap_v0, bottom_clip);
+}
+
+/// Each strumline's lane centres (none: hidden) and opacity.
+fn lane_layout(p: &PlayPrefs, keys: usize, ox: f32, xpos: &dyn Fn(usize, usize) -> f32) -> ([[Option<f32>; MAX_KEY_COUNT]; 2], [f32; 2]) {
+    let lane = |base: f32, i: usize| base + i as f32 * NOTE_SPACING + STRUMLINE_SIZE / 2.0;
+    let mut xs = [[None; MAX_KEY_COUNT]; 2];
+    let mut alpha = [1.0, 1.0];
+    if keys != 4 {
+        for i in 0..keys {
+            xs[0][i] = Some(VIEW_W / 2.0 + ox + xpos(0, i) + STRUMLINE_SIZE / 2.0);
+            xs[1][i] = Some(ox + xpos(1, i) + STRUMLINE_SIZE / 2.0);
+        }
+    } else if p.middlescroll {
+        let base = (VIEW_W - 4.0 * NOTE_SPACING) / 2.0;
+        for i in 0..4 {
+            xs[0][i] = Some(lane(base, i));
+            // The opponent's lanes split to either side.
+            xs[1][i] = Some(if i < 2 {
+                lane(STRUMLINE_X_OFFSET, i)
+            } else {
+                lane(VIEW_W - STRUMLINE_X_OFFSET - 4.0 * NOTE_SPACING, i)
+            });
+        }
+        alpha[1] = 0.35;
+    } else {
+        for i in 0..4 {
+            xs[0][i] = Some(VIEW_W / 2.0 + ox + xpos(0, i) + STRUMLINE_SIZE / 2.0);
+            xs[1][i] = Some(ox + xpos(1, i) + STRUMLINE_SIZE / 2.0);
+        }
+    }
+    if p.hide_opponent {
+        xs[1] = [None; MAX_KEY_COUNT];
+    }
+    (xs, alpha)
+}
+
+/// The strumlines' y (see [`PlayScene::strum_y`]). Psych songs have it where
+/// Psych does, whatever the HUD shows: their scripts count on it.
+fn strum_y_of(p: &PlayPrefs, psych: bool, off: [f32; 2], size: (f32, f32)) -> f32 {
+    if psych {
+        return if p.downscroll { VIEW_H - 150.0 } else { 50.0 } - off[1];
+    }
+    if p.time_bar != 0 {
+        return if p.downscroll { VIEW_H - 190.0 } else { 50.0 } - off[1];
+    }
+    if p.downscroll {
+        VIEW_H - size.1 - STRUMLINE_Y_OFFSET - off[1]
+    } else {
+        STRUMLINE_Y_OFFSET
+    }
+}
+
+/// Psych's receptor hitbox is the arrow itself: the same middle, without the
+/// room V-Slice's sheets leave around it.
+fn psych_box(off: [f32; 2], size: (f32, f32), art: (f32, f32)) -> ([f32; 2], (f32, f32)) {
+    ([off[0] + (size.0 - art.0) / 2.0, off[1] + (size.1 - art.1) / 2.0], art)
+}
+
+/// Where the receptors and the time bar will be, for scripts that read it as
+/// they load, before the first frame places them.
+fn seed_places(st: &mut crate::scripting::HostState, assets: &Assets, style: &str, p: &PlayPrefs, strum_x: f32) {
+    let psych = strum_x == PSYCH_STRUM_X;
+    if let Some((off, size, art, scale)) = crate::notestyle::receptor_box(assets, style) {
+        let (off, size) = if psych { psych_box(off, size, art) } else { (off, size) };
+        let sy = strum_y_of(p, psych, off, size);
+        let (xs, _) = lane_layout(p, 4, strum_x, &|_, i| i as f32 * NOTE_SPACING);
+        for (side, s) in st.strum.iter_mut().enumerate() {
+            let line_x = if side == 0 { VIEW_W / 2.0 + strum_x } else { strum_x };
+            let x = |l: usize| xs[side][l].map_or(line_x + l as f32 * NOTE_SPACING, |cx| cx - STRUMLINE_SIZE / 2.0);
+            s.base = [x(0), sy];
+            s.width = x(3) - x(0) + STRUMLINE_SIZE;
+            s.height = size.1;
+            s.skin_scale = scale;
+            s.downscroll = p.downscroll;
+            for l in 0..4 {
+                s.receptors[l] = [x(l) + RECEPTOR_INITIAL_OFFSET + off[0], sy + off[1], size.0, size.1];
+            }
+        }
+    }
+    let text_y = if p.downscroll { VIEW_H - 44.0 } else { 19.0 };
+    let w = (VIEW_W * p.time_bar_length).floor();
+    st.hud[crate::scripting::HUD_TIME_BAR].rect.set([((VIEW_W - w) / 2.0).floor(), text_y + 10.0, w, 19.0]);
+    st.hud[crate::scripting::HUD_TIME_TEXT].rect.set([(VIEW_W - 400.0) / 2.0, text_y, 400.0, 40.0]);
+}
+
+impl PlayScene {
+    /// The script console (~): run a line of Mixtape in this song's scripts.
+    pub fn console_eval(&mut self, gfx: &mut Gfx, audio: &Audio, src: &str) -> Result<Value, String> {
+        self.scripts.console_eval(Some(gfx), self.world.as_mut(), audio, src)
+    }
 }
 
 impl PlayScene {
@@ -4284,89 +4851,17 @@ fn handle_event_data(&mut self, ev: &funkin_core::song::SongEventData, i: Option
 /// `scoreText`: an `FlxBitmapText` in `vcr-bmp` (VCR at 16 px, whole-pixel
 /// advances) with `letterSpacing = -1` and a 1 px black outline. Drawn from
 /// the TrueType VCR, which sits a pixel right of and below the bitmap glyphs.
-/// Psych Engine's rating: `?` before any note, then the name for the hit
-/// percentage (sick 1, good 0.67, bad 0.34, shit 0 of every note hit or
-/// missed), the percentage floored to 2 decimals, and the combo label.
-fn psych_rating(t: &funkin_core::scoring::Tallies) -> String {
-    let played = t.sick + t.good + t.bad + t.shit + t.missed;
-    if played == 0 {
-        return "?".into();
-    }
-    let hit = t.sick as f64 + t.good as f64 * 0.67 + t.bad as f64 * 0.34;
-    let pct = (hit / played as f64).clamp(0.0, 1.0);
-    const NAMES: [(&str, f64); 9] = [("You Suck!", 0.2), ("Shit", 0.4), ("Bad", 0.5), ("Bruh", 0.6), ("Meh", 0.69), ("Nice", 0.7), ("Good", 0.8), ("Great", 0.9), ("Sick!", 1.0)];
-    let name = if pct >= 1.0 { "Perfect!!" } else { NAMES.iter().find(|(_, max)| pct < *max).map_or("Perfect!!", |(n, _)| n) };
-    let fc = if t.missed == 0 {
-        if t.bad > 0 || t.shit > 0 {
-            "FC"
-        } else if t.good > 0 {
-            "GFC"
-        } else if t.sick > 0 {
-            "SFC"
-        } else {
-            ""
-        }
-    } else if t.missed < 10 {
-        "SDCB"
-    } else {
-        "Clear"
-    };
-    format!("{name} ({}%) - {fc}", fmt_haxe_float((pct * 10000.0).floor() / 100.0))
-}
-
-/// The health bar's y: 90% down (10% in downscroll; Leather Engine's is 60
-/// px). Forever Engine's: 87.5% down, or 64 px in downscroll.
-fn leather_bar_y(leather: bool, forever: bool, downscroll: bool) -> f32 {
-    match (downscroll, leather, forever) {
-        (true, true, _) => 60.0,
-        (true, false, true) => 64.0,
-        (false, false, true) => 720.0 * 0.875,
-        (true, false, false) => 720.0 * 0.1,
-        _ => 720.0 * 0.9,
-    }
+/// The health bar's y: 90% down (10% in downscroll); a percent higher
+/// (lower) in a converted Psych song, as there.
+fn bar_y(downscroll: bool, psych: bool) -> f32 {
+    let edge = if psych { 0.11 } else { 0.1 };
+    720.0 * if downscroll { edge } else { 1.0 - edge }
 }
 
 /// How wide `draw_score_text` draws `text`.
 fn text_w(gfx: &mut Gfx, v: &TtfFont, text: &str) -> f32 {
     let mut buf = [0u8; 4];
     text.chars().map(|ch| v.width(gfx, ch.encode_utf8(&mut buf), 16.0).ceil() - 1.0).sum()
-}
-
-/// Leather Engine's accuracy: each hit counts 1 (sick), 0.8 (good), 0.3
-/// (bad) or 0 (shit) out of every note hit or missed, to 2 decimals; 100
-/// before the first.
-fn leather_accuracy(t: &funkin_core::scoring::Tallies) -> f64 {
-    let total = t.sick + t.good + t.bad + t.shit + t.missed;
-    if total == 0 {
-        return 100.0;
-    }
-    let hit = t.sick as f64 + t.good as f64 * 0.8 + t.bad as f64 * 0.3;
-    (100.0 * hit / total as f64 * 100.0).round() / 100.0
-}
-
-/// `Ratings.getRank` with Leather Engine's default ("complex") rating type: a
-/// combo label, then a letter grade.
-fn leather_rank(acc: f64, t: &funkin_core::scoring::Tallies) -> String {
-    let grade = [(100.0, "SSSS"), (98.0, "SSS"), (95.0, "SS"), (92.0, "S"), (89.0, "AA"), (85.0, "A"), (80.0, "B+"), (70.0, "B"), (65.0, "C"), (50.0, "D"), (10.0, "E"), (5.0, "F")]
-        .iter()
-        .find(|(min, _)| if *min == 100.0 { acc >= 100.0 } else { acc >= *min })
-        .map_or("G", |(_, g)| g);
-    let combo = match t.missed {
-        0 if t.good == 0 && t.bad == 0 && t.shit == 0 => "PFC",
-        0 if t.bad == 0 && t.shit == 0 && t.good < 10 => "SDG",
-        0 if t.bad == 0 && t.shit == 0 => "GFC",
-        0 if t.bad + t.shit < 10 => "SDB",
-        0 => "FC",
-        1..=9 => "SDCB",
-        _ => "CLEAR",
-    };
-    format!("{combo} ~ {grade}")
-}
-
-/// A float as Haxe prints it: no trailing ".0" (100, 95.5, 87.25).
-fn fmt_haxe_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn draw_score_text(gfx: &mut Gfx, v: &TtfFont, text: &str, x: f32, y: f32, alpha: f32) {
@@ -4393,8 +4888,18 @@ for &(gx, ch) in &xs {
 }
 }
 
+/// [`sung_by_gf`], unless a script changed it.
+fn gf_sings(n: &funkin_core::play::PlayNote) -> bool {
+    n.flags.spectator.unwrap_or_else(|| sung_by_gf(n.data.kind().unwrap_or(""), &n.data.params))
+}
+
+/// Girlfriend sings this note instead of its side's own character.
+fn sung_by_gf(kind: &str, params: &[funkin_core::song::NoteParamData]) -> bool {
+    funkin_core::rmformat::song::is_gf_kind(kind) || params.iter().any(|p| p.name == "gf" && p.value.as_bool() == Some(true))
+}
+
 /// The base game's song events, and whether each sets `processOldEvents`.
-const BUILTIN_EVENTS: [(&str, bool); 12] = [
+const BUILTIN_EVENTS: [(&str, bool); 13] = [
 ("AddCameraZoom", false),
 ("AltIdleAnimation", true),
 ("Alt Idle Animation", true),
@@ -4407,6 +4912,7 @@ const BUILTIN_EVENTS: [(&str, bool); 12] = [
 ("PlayAnimation", false),
 ("SetTargetBopSpeed", false),
 ("ChangeCharacter", true),
+("prop.set", true),
 ];
 
 /// `FlxStringUtil.formatMoney(n, false, true)`: 1234567 -> "1,234,567".
@@ -4467,35 +4973,22 @@ f(gfx, &chain);
 /// scripts that lay out around them in `onCountdownStart` read real values.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-fn seed_hud(hud: &[crate::scripting::HudElem], gfx: &Gfx, bar_tex: TexId, psych: bool, leather: bool, forever: bool, downscroll: bool, icons: &[Option<HealthIcon>; 2], health: f64) {
+fn seed_hud(hud: &[crate::scripting::HudElem], gfx: &Gfx, bar_tex: TexId, downscroll: bool, icons: &[Option<HealthIcon>; 2], health: f64, psych: bool) {
     use crate::scripting::{HUD_BAR, HUD_BAR_BG, HUD_ICON_P1, HUD_SCORE};
     // Unplaced until it has a spot (`loadGraphic` may have set its size).
     if hud[HUD_BAR_BG].rect.get()[1] != 0.0 {
         return;
     }
-    let (bg, bar) = if psych {
-        let (bw, bh) = (601.0f32, 19.0f32);
-        let by = (if downscroll { 720.0f32 * 0.11 } else { 720.0 * 0.89 }).floor();
-        let bx = ((1280.0 - bw) / 2.0).floor();
-        ([bx, by, bw, bh], [bx + 3.0, by + 3.0, bw - 6.0, bh - 6.0])
-    } else {
-        let (bw, bh) = gfx.texture_size(hud[HUD_BAR_BG].graphic.unwrap_or(bar_tex));
-        let by = leather_bar_y(leather, forever, downscroll);
-        let bx = ((1280.0 - bw) / 2.0).floor();
-        ([bx, by, bw, bh], [bx + 4.0, by + 4.0, (bw - 8.0).floor(), (bh - 8.0).floor()])
-    };
+    let (bw, bh) = gfx.texture_size(hud[HUD_BAR_BG].graphic.unwrap_or(bar_tex));
+    let by = bar_y(downscroll, psych);
+    let bx = ((1280.0 - bw) / 2.0).floor();
+    let (bg, bar) = ([bx, by, bw, bh], [bx + 4.0, by + 4.0, (bw - 8.0).floor(), (bh - 8.0).floor()]);
     hud[HUD_BAR_BG].rect.set(bg);
     hud[HUD_BAR].rect.set(bar);
-    if leather {
-        hud[HUD_SCORE].rect.set([bg[0], bg[1] + 45.0, bg[2], 20.0]);
-    } else if forever {
-        hud[HUD_SCORE].rect.set([0.0, (bg[1] + 40.0).floor(), VIEW_W, 20.0]);
-    } else {
-        hud[HUD_SCORE].rect.set([bg[0] + bg[2] - 190.0, bg[1] + 30.0, 380.0, 20.0]);
-    }
+    hud[HUD_SCORE].rect.set([bg[0] + bg[2] - 190.0, bg[1] + 30.0, 380.0, 20.0]);
     for (k, icon) in icons.iter().enumerate() {
         if let Some(icon) = icon {
-            hud[HUD_ICON_P1 + k].rect.set(icon.place(bar[0], bar[1], bar[2], health));
+            hud[HUD_ICON_P1 + k].rect.set(icon.place(bar[0], bar[1], bar[2], health, psych));
         }
     }
 }

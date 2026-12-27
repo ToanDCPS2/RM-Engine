@@ -1,0 +1,17 @@
+{
+  "namespace": "screen",
+  "doc": "The game window and pop-up screens.",
+  "items": [
+    {"name": "width", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The screen's width (1280).", "from": {"psych": ["screenWidth"]}},
+    {"name": "height", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The screen's height (720).", "from": {"psych": ["screenHeight"]}},
+    {"name": "icon", "kind": "field", "type": "string", "status": "native", "doc": "The window's icon: a picture of the mod, by its path. The game's own comes back after the song.", "from": {"psych": ["Application.window.setIcon(image)"]}},
+    {"name": "title", "kind": "field", "type": "string", "status": "native", "doc": "The window's title.", "from": {"psych": ["Application.window.title"]}},
+    {"name": "fullscreen", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Full screen or windowed.", "from": {}},
+    {"name": "fps_visible", "kind": "field", "type": "bool", "read_only": true, "status": "planned", "doc": "Show the frame counter.", "from": {}},
+    {"name": "open", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "opts", "type": "#{ pause? }", "optional": true}], "status": "native", "doc": "Open a pop-up screen over the song. With `pause: true` the song and the stage stand still until it closes. Scripts get on screen_open / screen_update / screen_close.", "from": {"psych": ["openCustomSubstate(name)"], "codename": ["openSubState(new ModSubState(name))"]}},
+    {"name": "stage_moves", "kind": "field", "type": "bool", "status": "native", "doc": "Under a screen that paused the song: true lets the stage and characters keep moving (the music stays paused).", "from": {"psych": ["persistentUpdate"]}},
+    {"name": "close", "kind": "fn", "args": [], "status": "native", "doc": "Close the pop-up screen.", "from": {"psych": ["closeCustomSubstate()"]}},
+    {"name": "add", "kind": "fn", "args": [{"name": "s", "type": "sprite | text"}], "status": "native", "doc": "Show a sprite or text on the pop-up screen.", "from": {"psych": ["insertToCustomSubstate(tag)"]}},
+    {"name": "dt", "kind": "field", "type": "number", "read_only": true, "status": "native", "doc": "This frame's seconds.", "from": {"vslice": ["FlxG.elapsed"]}}
+  ]
+}

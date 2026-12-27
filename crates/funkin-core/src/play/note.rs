@@ -41,6 +41,9 @@ pub struct NoteKindFlags {
     pub ignore: bool,
     /// Psych's `hitCausesMiss`: hitting it counts as a miss.
     pub hit_causes_miss: bool,
+    /// Psych's `blockHit`: the player can't hit it (it passes, and is missed
+    /// unless it's also ignored).
+    pub blocked: bool,
     /// Psych's `missHealth`: health lost missing it (or hitting it, with
     /// `hit_causes_miss`), instead of the usual penalty.
     pub miss_health: Option<f64>,
@@ -48,6 +51,8 @@ pub struct NoteKindFlags {
     /// (or miss) for it.
     pub no_animation: bool,
     pub no_miss_animation: bool,
+    /// Psych's `gfNote`, when a script set it: whether Girlfriend sings it.
+    pub spectator: Option<bool>,
 }
 
 impl Default for NoteKindFlags {
@@ -57,9 +62,11 @@ impl Default for NoteKindFlags {
             low_priority: false,
             ignore: false,
             hit_causes_miss: false,
+            blocked: false,
             miss_health: None,
             no_animation: false,
             no_miss_animation: false,
+            spectator: None,
         }
     }
 }
@@ -147,7 +154,9 @@ impl PlayNote {
     }
 
     /// Port of `GRhythmUtil.processWindow`.
-    pub fn process_window(&mut self, song_position: f64, is_controlled: bool) -> WindowResult {
+    /// `since`: the position of the frame before. A note nobody presses (botplay,
+    /// the opponent) that this frame jumped clean over is still hit.
+    pub fn process_window(&mut self, song_position: f64, is_controlled: bool, since: f64) -> WindowResult {
         let start = self.strum_time() - HIT_WINDOW_MS;
         let center = self.strum_time();
         let end = self.strum_time() + HIT_WINDOW_MS;
@@ -158,7 +167,8 @@ impl PlayNote {
                 cont: false,
             };
         }
-        if song_position > end {
+        let jumped = !is_controlled && center >= since && song_position - since < 1000.0;
+        if song_position > end && !jumped {
             self.too_early = false;
             self.has_missed = true;
             self.may_hit = false;

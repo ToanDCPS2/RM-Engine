@@ -66,7 +66,7 @@ pub fn resolve_pack(assets: &Assets, chart_pack: Option<&str>, player: &str) -> 
     if let Some(p) = chart_pack.filter(|p| !p.is_empty()) {
         return p.to_owned();
     }
-    let dir = assets.root().join("data").join("players");
+    let dir = assets.data_dir().join("players");
     let mut owner_pack = None;
     let mut default_pack = None;
     if let Ok(entries) = funkin_core::vfs::read_dir(&dir) {
@@ -87,7 +87,7 @@ pub fn resolve_pack(assets: &Assets, chart_pack: Option<&str>, player: &str) -> 
 
 fn pack_stickers(assets: &Assets, id: &str) -> Vec<String> {
     let read = |id: &str| -> Option<Vec<String>> {
-        let p = assets.root().join("data").join("stickerpacks").join(format!("{id}.json"));
+        let p = assets.data_dir().join("stickerpacks").join(format!("{id}.json"));
         let v: serde_json::Value = serde_json::from_str(&funkin_core::vfs::read_to_string(&p).ok()?).ok()?;
         let list: Vec<String> = v.get("stickers")?.as_array()?.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect();
         (!list.is_empty()).then_some(list)
@@ -97,7 +97,7 @@ fn pack_stickers(assets: &Assets, id: &str) -> Vec<String> {
 
 /// One random folder of `shared/sounds/stickersounds/`, all its sounds.
 fn load_sounds(assets: &Assets) -> Vec<Arc<Pcm>> {
-    let dir: PathBuf = assets.root().join("shared").join("sounds").join("stickersounds");
+    let dir: PathBuf = assets.shared("sounds").join("stickersounds");
     let Ok(sets) = funkin_core::vfs::read_dir(&dir) else { return Vec::new() };
     let mut sets: Vec<_> = sets.into_iter().filter(|e| e.is_dir).collect();
     sets.sort_by(|a, b| a.name.cmp(&b.name));

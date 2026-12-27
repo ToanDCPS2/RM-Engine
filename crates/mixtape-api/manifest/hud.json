@@ -1,0 +1,26 @@
+{
+  "namespace": "hud",
+  "doc": "The HUD: health bar, icons, score and anything you add to it.",
+  "items": [
+    {"name": "add", "kind": "fn", "args": [{"name": "obj", "type": "sprite | text"}], "status": "native", "doc": "Show a sprite or text on the HUD camera.", "example": "hud.add(label);", "from": {"psych": ["setObjectCamera(tag, 'hud')"], "vslice": ["obj.cameras = [camHUD]"]}},
+    {"name": "visible", "kind": "field", "type": "bool", "status": "native", "doc": "Show or hide the whole HUD.", "from": {"psych": ["setProperty('camHUD.visible')"], "vslice": ["camHUD.visible"]}},
+    {"name": "alpha", "kind": "field", "type": "float", "status": "native", "doc": "Fade the whole HUD.", "from": {"psych": ["setProperty('camHUD.alpha')"], "vslice": ["camHUD.alpha"]}},
+    {"name": "health_bar", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The health bar: x, y, alpha, visible, and color (both its sides; hud.health_colors sets each).", "from": {"psych": ["healthBar"]}},
+    {"name": "info", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "Everything on the HUD but the notes, at once: alpha, visible.", "example": "tween.to(hud.info, #{ alpha: 0 }, 1);", "from": {"psych": ["uiGroup"]}},
+    {"name": "icon_player", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The player's health icon: x, y, alpha, visible, color. Set its height to hold it at a size (it stops bopping).", "from": {"psych": ["iconP1"]}},
+    {"name": "icon_opponent", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The opponent's health icon. Set its height to hold it at a size (it stops bopping).", "from": {"psych": ["iconP2"]}},
+    {"name": "score", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The score text.", "from": {"psych": ["scoreTxt"]}},
+    {"name": "time_bar", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The time bar (when the HUD option shows it).", "from": {"psych": ["timeBar"]}},
+    {"name": "time_text", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The time bar's text.", "from": {"psych": ["timeTxt"]}},
+    {"name": "botplay_text", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The BOTPLAY text.", "from": {"psych": ["botplayTxt"]}},
+    {"name": "count_ready", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The countdown's Ready picture: x, y, alpha, visible. None while it isn't up, so change it on countdown_tick 1.", "from": {"psych": ["countdownReady"]}},
+    {"name": "count_set", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The countdown's Set picture (countdown_tick 2).", "from": {"psych": ["countdownSet"]}},
+    {"name": "count_go", "kind": "field", "type": "hud part", "read_only": true, "status": "native", "doc": "The countdown's Go picture (countdown_tick 3).", "from": {"psych": ["countdownGo"]}},
+    {"name": "show_ratings", "kind": "field", "type": "bool", "status": "native", "doc": "Whether a hit pops up its rating (Sick!, Good, ...).", "from": {"psych": ["showRating"]}},
+    {"name": "show_combo", "kind": "field", "type": "bool", "status": "native", "doc": "Whether a hit pops up the combo number.", "from": {"psych": ["showComboNum"]}},
+    {"name": "reset_health_colors", "kind": "fn", "args": [], "status": "native", "doc": "Give the health bar back the characters' own colours.", "from": {"psych": ["reloadHealthBarColors()"]}},
+    {"name": "health_colors", "kind": "fn", "args": [{"name": "left", "type": "color"}, {"name": "right", "type": "color"}], "status": "native", "doc": "Colour the health bar's two sides (opponent, player).", "from": {"psych": ["setHealthBarColors(l, r)"]}},
+    {"name": "time_colors", "kind": "fn", "args": [{"name": "left", "type": "color"}, {"name": "right", "type": "color"}], "status": "native", "doc": "Colour the time bar: filled, empty.", "from": {"psych": ["setTimeBarColors(l, r)"]}},
+    {"name": "rating_offset", "kind": "field", "type": "[x, y]", "status": "native", "doc": "How far ratings and combos sit from their place.", "from": {"vslice": ["comboPopUps.offsets"]}}
+  ]
+}

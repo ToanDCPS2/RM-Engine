@@ -1,39 +1,24 @@
-//! Pack (or reference) the assets of a validated installation.
+//! Make the game folder from a validated installation.
 //!
-//! The default import reads every file of the installation's `assets/` folder,
-//! plus the TrueType fonts embedded in its executable, into one `assets.pak`
-//! next to this program (see [`funkin_core::vfs`]). Text data (JSON, XML,
-//! scripts) is zstd-compressed; audio, images and video are already compressed
-//! and are stored as they are, so nothing loses quality or load speed.
+//! The installation's `assets/`, the TrueType fonts and the few files its
+//! executable embeds are converted straight into `game/` next to this program
+//! (see [`crate::convert`]). The installation itself is only read.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::marker::{write_marker, InstallMarker, MARKER_SCHEMA};
+use crate::convert::{convert_base, ConvertReport};
+use crate::marker::{game_dir, write_marker, InstallMarker, MARKER_SCHEMA};
 use crate::paths;
-use crate::validate::{validate_installation, Installation, ValidationError};
-
-/// How to make the assets available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImportMode {
-    /// Pack `assets/` into `assets.pak` next to the executable. Survives the
-    /// original installation being moved, updated or uninstalled.
-    Pack,
-    /// Older imports: a loose copy in the port's data directory.
-    Copy,
-    /// Read directly from the original installation (no extra disk space).
-    Reference,
-}
+use crate::validate::{validate_installation, ValidationError};
 
 /// Progress callback payload.
 #[derive(Debug, Clone, Copy)]
 pub struct ImportProgress {
     pub files_done: u64,
     pub files_total: u64,
-    pub bytes_done: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +31,6 @@ pub enum ImportError {
         #[source]
         source: io::Error,
     },
-    #[error("the imported copy failed validation: {0}")]
-    PostCheck(ValidationError),
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> ImportError + '_ {
@@ -57,217 +40,54 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> ImportError + '_ {
     }
 }
 
-/// Validate `source`, import its assets, and write the first-boot marker.
-pub fn import_installation(
-    source: &Path,
-    mode: ImportMode,
-    mut progress: impl FnMut(ImportProgress),
-) -> Result<InstallMarker, ImportError> {
+/// Validate `source`, convert it into `game/`, and write the first-boot marker.
+pub fn import_installation(source: &Path, mut progress: impl FnMut(ImportProgress)) -> Result<InstallMarker, ImportError> {
     let inst = validate_installation(source)?;
     let data_dir = paths::data_dir();
     fs::create_dir_all(&data_dir).map_err(io_err(&data_dir))?;
 
-    let (asset_root, file_count, total_bytes) = match mode {
-        ImportMode::Reference => (inst.asset_root.clone(), 0, 0),
-        ImportMode::Pack => {
-            let (pack, count, bytes) = build_pack(&inst, &mut progress)?;
-            // The pack replaces any loose copy from an older import.
-            for old in [paths::imported_assets_dir(), paths::fonts_dir()] {
-                if old.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(&old) {
-                        log::warn!("could not remove {}: {e}", old.display());
-                    }
-                }
-            }
-            (pack, count, bytes)
-        }
-        ImportMode::Copy => {
-            let dest = paths::imported_assets_dir();
-            let staging = data_dir.join("assets.importing");
-            if staging.exists() {
-                fs::remove_dir_all(&staging).map_err(io_err(&staging))?;
-            }
-            let files = collect_files(&inst.asset_root).map_err(io_err(&inst.asset_root))?;
-            let total = files.len() as u64;
-            let mut bytes = 0u64;
-            for (i, rel) in files.iter().enumerate() {
-                let from = inst.asset_root.join(rel);
-                let to = staging.join(rel);
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent).map_err(io_err(parent))?;
-                }
-                bytes += convert_file(&from, &to).map_err(io_err(&from))?;
-                // The game's scripts become Mixtape, in the same place.
-                let key = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-                if key.ends_with(".hxc") {
-                    if let Some((_, tape)) = fs::read(&to).ok().and_then(|d| translate_script(&key, &d)) {
-                        fs::write(to.with_extension("tape"), tape).map_err(io_err(&to))?;
-                        fs::remove_file(&to).map_err(io_err(&to))?;
-                    }
-                }
-                progress(ImportProgress {
-                    files_done: i as u64 + 1,
-                    files_total: total,
-                    bytes_done: bytes,
-                });
-            }
-            // Swap in atomically-ish: only replace the old copy once the new one is complete.
-            if dest.exists() {
-                fs::remove_dir_all(&dest).map_err(io_err(&dest))?;
-            }
-            fs::rename(&staging, &dest).map_err(io_err(&dest))?;
-            (dest, total, bytes)
-        }
-    };
-
-    post_check(&asset_root, &inst)?;
-
-    // The game's TrueType fonts live inside the executable; pull them out too
-    // (a pack already holds them under `fonts/`).
-    if mode != ImportMode::Pack {
-        match crate::fonts::extract_embedded_fonts(&inst.executable, &paths::fonts_dir()) {
-            Ok(n) => log::info!("extracted {n} fonts from {}", inst.executable.display()),
-            Err(e) => log::warn!("could not extract fonts: {e}"),
-        }
+    // What the executable embeds: fonts, audio and the credits.
+    let work = data_dir.join("importing");
+    let _ = fs::remove_dir_all(&work);
+    let (fonts_dir, embedded) = (work.join("fonts"), work.join("embedded"));
+    match crate::fonts::extract_embedded_fonts(&inst.executable, &fonts_dir) {
+        Ok(n) => log::info!("extracted {n} fonts from {}", inst.executable.display()),
+        Err(e) => log::warn!("could not extract fonts: {e}"),
     }
+    crate::embedded::extract_all(&inst.install_dir, &embedded);
+    let extra: Vec<(String, PathBuf)> = fs::read_dir(&fonts_dir)
+        .map(|rd| rd.flatten().map(|e| (format!("shared/fonts/{}", e.file_name().to_string_lossy()), e.path())).collect())
+        .unwrap_or_default();
 
-    // Audio and credits the executable embeds, extracted afresh for this install.
-    let _ = fs::remove_file(crate::embedded::embedded_dir().join(".extracted"));
-    let _ = fs::remove_file(crate::embedded::embedded_dir().join(".credits"));
-    let _ = fs::remove_file(crate::embedded::embedded_dir().join("data").join("credits.json"));
-    crate::embedded::prepare(&inst.install_dir, &asset_root);
+    let game = game_dir();
+    let overlay = embedded.is_dir().then_some(embedded.as_path());
+    let result = convert_base(&inst.asset_root, overlay, &game, &extra, |p| progress(ImportProgress { files_done: p.done as u64, files_total: p.total as u64 }));
+    let _ = fs::remove_dir_all(&work);
+    let report = result.map_err(io_err(&game))?;
+    finish(game, &report, inst.install_dir.clone(), inst.version_hint.clone()).map_err(io_err(&paths::marker_path()))
+}
 
+/// Log a finished conversion and write the marker for it.
+pub(crate) fn finish(game: PathBuf, report: &ConvertReport, source_install_dir: PathBuf, version_hint: Option<String>) -> io::Result<InstallMarker> {
+    log::info!(
+        "made {}: {} songs, {} characters, {} stages, {} files ({} notes)",
+        game.display(),
+        report.songs,
+        report.characters,
+        report.stages,
+        report.files,
+        report.notes.len()
+    );
     let marker = InstallMarker {
         schema: MARKER_SCHEMA,
-        mode,
-        source_install_dir: inst.install_dir.clone(),
-        asset_root,
-        imported_at_unix: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        file_count,
-        total_bytes,
-        song_count: inst.song_count,
-        version_hint: inst.version_hint.clone(),
+        source_install_dir,
+        asset_root: game,
+        imported_at_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        file_count: report.files as u64,
+        total_bytes: report.bytes,
+        song_count: report.songs,
+        version_hint,
     };
-    write_marker(&marker).map_err(io_err(&paths::marker_path()))?;
+    write_marker(&marker)?;
     Ok(marker)
-}
-
-/// The copied tree must still contain loadable song data.
-fn post_check(asset_root: &Path, inst: &Installation) -> Result<(), ImportError> {
-    // Songs setup leaves out (Spaghetti) aren't expected in the copy.
-    let kept = |root: &Path| {
-        let ids = funkin_core::song::SongRegistry::new(root).list_song_ids();
-        ids.iter().filter(|id| !funkin_core::song::DROPPED_SONGS.contains(&id.to_ascii_lowercase().as_str())).count()
-    };
-    if kept(asset_root) != kept(&inst.asset_root) {
-        return Err(ImportError::PostCheck(ValidationError::MissingFolder(
-            asset_root.join("data").join("songs"),
-        )));
-    }
-    Ok(())
-}
-
-/// Extensions worth compressing (text); everything else is stored as is.
-const TEXT_EXTENSIONS: &[&str] = &["json", "xml", "txt", "hxc", "tape", "hx", "hxs", "frag", "vert", "srt", "csv", "ini", "md", "lua", "fnt"];
-
-pub(crate) fn is_text(rel: &Path) -> bool {
-    rel.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| TEXT_EXTENSIONS.iter().any(|t| t.eq_ignore_ascii_case(e)))
-}
-
-/// Write `assets/` and the executable's fonts into `assets.pak` (via a temporary
-/// file, so a failed import never leaves a broken pack). Mounts the new pack.
-fn build_pack(inst: &Installation, progress: &mut impl FnMut(ImportProgress)) -> Result<(PathBuf, u64, u64), ImportError> {
-    use funkin_core::vfs;
-    let dest = paths::pack_path();
-    let tmp = dest.with_extension("pak.tmp");
-    let files = collect_files(&inst.asset_root).map_err(io_err(&inst.asset_root))?;
-    let total = files.len() as u64 + 1;
-    let mut w = vfs::PackWriter::create(&tmp).map_err(io_err(&tmp))?;
-    let mut bytes = 0u64;
-    for (i, rel) in files.iter().enumerate() {
-        let from = inst.asset_root.join(rel);
-        let data = fs::read(&from).map_err(io_err(&from))?;
-        bytes += data.len() as u64;
-        let key: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        let key = key.join("/");
-        match translate_script(&key, &data) {
-            Some((tape_key, tape)) => w.add(&tape_key, tape.as_bytes(), true).map_err(io_err(&tmp))?,
-            None => w.add(&key, &data, is_text(rel)).map_err(io_err(&tmp))?,
-        }
-        progress(ImportProgress { files_done: i as u64 + 1, files_total: total, bytes_done: bytes });
-    }
-    match fs::read(&inst.executable) {
-        Ok(exe) => {
-            for (name, data) in crate::fonts::embedded_fonts(&exe) {
-                w.add(&format!("fonts/{name}"), data, true).map_err(io_err(&tmp))?;
-            }
-        }
-        Err(e) => log::warn!("could not read {} for fonts: {e}", inst.executable.display()),
-    }
-    w.finish().map_err(io_err(&tmp))?;
-    progress(ImportProgress { files_done: total, files_total: total, bytes_done: bytes });
-    let dest = install_pack(&tmp, &dest).map_err(io_err(&dest))?;
-    Ok((dest, files.len() as u64, bytes))
-}
-
-/// The game's own `.hxc` script at `key` (under `scripts/`), translated to
-/// Mixtape: the `.tape` that takes its place, at the same path. `None` keeps
-/// the original (it isn't a script, or it didn't translate).
-pub(crate) fn translate_script(key: &str, data: &[u8]) -> Option<(String, String)> {
-    let stem = key.strip_suffix(".hxc")?;
-    if !key.starts_with("scripts/") {
-        return None;
-    }
-    let src = std::str::from_utf8(data).ok()?.trim_start_matches('\u{feff}');
-    match hx2tape::translate(src, key) {
-        Ok(tape) => Some((format!("{stem}.tape"), tape)),
-        Err(e) => {
-            log::warn!("{key} stays a .hxc script: {e}");
-            None
-        }
-    }
-}
-
-/// Swap a finished pack at `tmp` in as `dest` and mount it.
-pub(crate) fn install_pack(tmp: &Path, dest: &Path) -> io::Result<PathBuf> {
-    use funkin_core::vfs;
-    // Windows can't replace a file that is open: drop the old mount first.
-    vfs::unmount();
-    if dest.exists() {
-        fs::remove_file(dest)?;
-    }
-    fs::rename(tmp, dest)?;
-    vfs::mount(dest)?;
-    Ok(dest.to_owned())
-}
-
-/// Recursively list files under `root` as relative paths (sorted for determinism).
-fn collect_files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut stack = vec![PathBuf::new()];
-    while let Some(rel) = stack.pop() {
-        for entry in fs::read_dir(root.join(&rel))? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            let child = rel.join(entry.file_name());
-            if ty.is_dir() {
-                stack.push(child);
-            } else if ty.is_file() && !funkin_core::song::is_dropped_asset(&child.to_string_lossy()) {
-                out.push(child);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// Copy or convert a single file. Returns bytes written.
-/// Hook point for future per-format conversion.
-fn convert_file(from: &Path, to: &Path) -> io::Result<u64> {
-    fs::copy(from, to)
 }

@@ -76,21 +76,47 @@ fn read_mod_list() -> ModList {
             changed = true;
         }
     }
+    changed |= keep_one_codename(&mut l, &codename_mods(&mods_dir()));
     if changed {
         write_mod_list(&l);
     }
     l
 }
 
-/// Folders in the mods folder whose metadata has `"rm_engine_off_by_default": true`.
+/// The converted Codename mods in `dir`, and when each was put there.
+fn codename_mods(dir: &Path) -> Vec<(String, std::time::SystemTime)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && crate::rm_mod::from_codename(&e.path()))
+        .map(|e| {
+            let at = e.metadata().and_then(|m| m.created().or_else(|_| m.modified())).unwrap_or(std::time::UNIX_EPOCH);
+            (e.file_name().to_string_lossy().into_owned(), at)
+        })
+        .collect()
+}
+
+/// Only one Codename mod is on at a time, as in Codename Engine: such a mod
+/// replaces the game's own HUD, menus and shared art, so two of them mix.
+/// With more on (a new one was installed), the newest stays. True if any was switched off.
+fn keep_one_codename(l: &mut ModList, codename: &[(String, std::time::SystemTime)]) -> bool {
+    let mut on: Vec<_> = codename.iter().filter(|(f, _)| !l.disabled.iter().any(|d| d.eq_ignore_ascii_case(f))).collect();
+    on.sort_by_key(|(f, at)| (*at, f.to_lowercase()));
+    let Some((keep, _)) = on.pop() else { return false };
+    for (f, _) in &on {
+        log::info!("{f} switched off: only one Codename mod is on at a time ({keep})");
+        l.disabled.push(f.clone());
+    }
+    !on.is_empty()
+}
+
+/// Folders in the mods folder whose metadata has `"off_by_default": true`
+/// (`rm_engine_off_by_default` in the older `_polymod_meta.json`).
 fn off_by_default_mods() -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(mods_dir()) else { return Vec::new() };
     rd.flatten()
         .filter(|e| {
-            std::fs::read_to_string(e.path().join("_polymod_meta.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
-                .is_some_and(|j| j.get("rm_engine_off_by_default").and_then(|v| v.as_bool()) == Some(true))
+            let j = crate::rm_mod::info(&e.path());
+            ["off_by_default", "rm_engine_off_by_default"].iter().any(|k| j.get(*k).and_then(|v| v.as_bool()) == Some(true))
         })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect()
@@ -119,13 +145,6 @@ pub fn disabled_mods() -> std::collections::HashSet<String> {
     read_mod_list().disabled.into_iter().collect()
 }
 
-fn save_disabled(d: &std::collections::HashSet<String>) {
-    let mut l = read_mod_list();
-    l.disabled = d.iter().cloned().collect();
-    l.disabled.sort();
-    write_mod_list(&l);
-}
-
 fn save_order(order: Vec<String>) {
     let mut l = read_mod_list();
     l.order = order;
@@ -143,7 +162,7 @@ pub fn enabled_mod_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| crate::rm_mod::is_rm_mod(p))
+        .filter(|p| crate::rm_mod::is_rm_mod(p) && crate::rm_mod::old_layout(p).is_none())
         .filter(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             only.as_ref().is_none_or(|o| o.contains(&name)) && !disabled.iter().any(|d| d.to_lowercase() == name)
@@ -161,14 +180,33 @@ pub fn list_in_order() -> Vec<ModInfo> {
     mods
 }
 
-/// Switch a mod folder on or off (saved to `mods.json`).
-pub fn set_enabled(folder: &str, on: bool) {
-    let mut d = disabled_mods();
-    d.retain(|x| !x.eq_ignore_ascii_case(folder));
+/// Switch a mod folder on or off (saved to `mods.json`). Switching a Codename
+/// mod on switches the one that was on off; returns the folders that went off.
+pub fn set_enabled(folder: &str, on: bool) -> Vec<String> {
+    let mut l = read_mod_list();
+    let off = switch(&mut l, folder, on, &codename_mods(&mods_dir()));
+    l.disabled.sort();
+    write_mod_list(&l);
+    off
+}
+
+fn switch(l: &mut ModList, folder: &str, on: bool, codename: &[(String, std::time::SystemTime)]) -> Vec<String> {
+    l.disabled.retain(|x| !x.eq_ignore_ascii_case(folder));
     if !on {
-        d.insert(folder.to_owned());
+        l.disabled.push(folder.to_owned());
+        return Vec::new();
     }
-    save_disabled(&d);
+    if !codename.iter().any(|(f, _)| f.eq_ignore_ascii_case(folder)) {
+        return Vec::new();
+    }
+    let off: Vec<String> = codename.iter().map(|(f, _)| f.clone()).filter(|f| !f.eq_ignore_ascii_case(folder) && !l.disabled.iter().any(|d| d.eq_ignore_ascii_case(f))).collect();
+    l.disabled.extend(off.iter().cloned());
+    off
+}
+
+/// Is the mod in `folder` a converted Codename mod?
+pub fn is_codename(folder: &str) -> bool {
+    crate::rm_mod::from_codename(&mods_dir().join(folder))
 }
 
 /// Save the load order (folder names, first loads first).
@@ -188,6 +226,11 @@ fn sort_for_menu(mods: &mut [ModInfo], order: &[String]) {
 pub enum ModKind {
     /// An RM Engine mod: the only kind that loads.
     Rm,
+    /// An RM Engine mod in the layout from before 0.7.0: converting moves its files.
+    OldRm,
+    /// One converted from Psych or Codename Engine by 0.6.0 or older: its
+    /// original has to be converted again.
+    OldConverted,
     /// A V-Slice (Polymod) mod: its scripts are HScript, so it's converted first.
     VSlice,
     Psych,
@@ -200,6 +243,7 @@ impl ModKind {
     pub fn label(self) -> &'static str {
         match self {
             ModKind::Rm => "RM Engine",
+            ModKind::OldRm | ModKind::OldConverted => "RM Engine 0.6 or older",
             ModKind::VSlice => "V-Slice",
             ModKind::Psych => "Psych Engine",
             ModKind::Codename => "Codename Engine",
@@ -208,7 +252,7 @@ impl ModKind {
     }
 
     /// The menu's accent for a mod of this kind with no colour of its own:
-    /// RM Engine mods have theirs (between orange and rust).
+    /// RM Engine mods have the logo's green.
     pub fn accent(self) -> Color {
         match self {
             ModKind::Rm => RM_ACCENT,
@@ -218,14 +262,14 @@ impl ModKind {
 
     /// Can it be converted into an RM Engine mod?
     pub fn convertible(self) -> bool {
-        matches!(self, ModKind::VSlice | ModKind::Psych | ModKind::Codename)
+        matches!(self, ModKind::OldRm | ModKind::VSlice | ModKind::Psych | ModKind::Codename)
     }
 }
 
-/// Convert the mod at `src` (V-Slice or Psych) into a new RM Engine mod next to it.
+/// Convert the mod at `src` into a new RM Engine mod next to it.
 pub fn convert(kind: ModKind, src: &Path, assets_root: &Path, progress: &Progress) -> Result<Outcome, String> {
     match kind {
-        ModKind::VSlice => crate::rm_mod::convert_vslice(src, progress),
+        ModKind::VSlice | ModKind::OldRm => crate::rm_mod::convert_vslice(src, progress),
         ModKind::Psych => crate::psych::convert_mod(src, assets_root, progress),
         ModKind::Codename => crate::codename::convert_mod(src, assets_root, progress),
         _ => Err("this folder isn't a mod RM Engine can convert".into()),
@@ -258,6 +302,8 @@ struct PolymodMeta {
     id: Option<String>,
     description: Option<String>,
     author: Option<String>,
+    /// `mod.json`'s name for it.
+    version: Option<String>,
     mod_version: Option<String>,
     api_version: Option<String>,
     license: Option<String>,
@@ -300,9 +346,14 @@ pub fn read_mod(dir: &Path) -> ModInfo {
     };
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let nonempty = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    if let Some(text) = read("_polymod_meta.json") {
-        m.kind = if crate::rm_mod::is_rm_mod(dir) { ModKind::Rm } else { ModKind::VSlice };
-        match serde_json::from_str::<PolymodMeta>(&text) {
+    if crate::rm_mod::is_rm_mod(dir) || dir.join("_polymod_meta.json").is_file() {
+        m.kind = match crate::rm_mod::old_layout(dir) {
+            Some(crate::rm_mod::OldLayout::Update) => ModKind::OldRm,
+            Some(crate::rm_mod::OldLayout::ConvertOriginal) => ModKind::OldConverted,
+            None if crate::rm_mod::is_rm_mod(dir) => ModKind::Rm,
+            None => ModKind::VSlice,
+        };
+        match serde_json::from_value::<PolymodMeta>(crate::rm_mod::info(dir).into()) {
             Ok(p) => {
                 if let Some(t) = nonempty(p.title) {
                     m.title = t;
@@ -310,17 +361,17 @@ pub fn read_mod(dir: &Path) -> ModInfo {
                 m.id = nonempty(p.id);
                 m.description = p.description.unwrap_or_default();
                 m.author = nonempty(p.author);
-                m.version = nonempty(p.mod_version);
+                m.version = nonempty(p.version.or(p.mod_version));
                 m.api_version = nonempty(p.api_version);
                 m.license = nonempty(p.license);
                 m.contributors = p.contributors.into_iter().filter(|c| !c.name.is_empty()).map(|c| (c.name, nonempty(c.role))).collect();
             }
-            Err(e) => log::warn!("{}: _polymod_meta.json: {e}", dir.display()),
+            Err(e) => log::warn!("{}: its metadata: {e}", dir.display()),
         }
         m.icon_path = Some(dir.join("_polymod_icon.png")).filter(|p| p.is_file());
     } else if let Some(text) = read("pack.json") {
         m.kind = ModKind::Psych;
-        match serde_json::from_str::<PsychPack>(&text) {
+        match serde_json::from_str::<PsychPack>(&crate::psych::tolerant_json(&text)) {
             Ok(p) => {
                 if let Some(t) = nonempty(p.name) {
                     m.title = t;
@@ -369,8 +420,8 @@ const ICON: f32 = 144.0;
 /// The details panel's left edge.
 const PANEL_X: f32 = 676.0;
 const ACCENT: Color = [0.55, 0.36, 1.0, 1.0];
-/// RM Engine mods' colour: halfway between orange (#FF8C00) and rust (#B7410E).
-const RM_ACCENT: Color = [0.86, 0.4, 0.03, 1.0];
+/// RM Engine mods' colour: the green of the logo.
+const RM_ACCENT: Color = [0.20, 0.66, 0.11, 1.0];
 
 /// A conversion running on another thread.
 struct Job {
@@ -483,6 +534,8 @@ impl ModMenu {
         self.selected = folder.and_then(|f| self.mods.iter().position(|m| m.folder == f)).unwrap_or(0).min(self.mods.len().saturating_sub(1));
         self.open = (!self.mods.is_empty()).then_some(self.selected);
         self.hover = None;
+        // A new Codename mod switches the one that was on off.
+        self.disabled = disabled_mods();
         // A new (enabled) mod: leaving restarts with it loaded.
         self.changed = true;
     }
@@ -621,7 +674,7 @@ impl ModMenu {
     }
 
     fn enabled(&self, i: usize) -> bool {
-        self.mods[i].kind == ModKind::Rm && !self.disabled.contains(&self.mods[i].folder)
+        self.mods[i].kind == ModKind::Rm && !self.disabled.iter().any(|d| d.eq_ignore_ascii_case(&self.mods[i].folder))
     }
 
     /// Switch a mod on or off (RM Engine mods only; the others can't load).
@@ -632,10 +685,12 @@ impl ModMenu {
             return;
         }
         let f = m.folder.clone();
-        if !self.disabled.remove(&f) {
-            self.disabled.insert(f);
+        let off = set_enabled(&f, self.disabled.iter().any(|d| d.eq_ignore_ascii_case(&f)));
+        self.disabled = disabled_mods();
+        if !off.is_empty() {
+            let names: Vec<&str> = self.mods.iter().filter(|m| off.contains(&m.folder)).map(|m| m.title.as_str()).collect();
+            self.prompt = Some(Prompt::Message(format!("Only one Codename mod can be on at a time, so {} was switched off.", names.join(", "))));
         }
-        save_disabled(&self.disabled);
         self.changed = true;
         self.play(audio, &self.confirm_sfx.clone(), 0.7);
     }
@@ -947,10 +1002,11 @@ impl ModMenu {
             gfx.rect(ix, cy, ICON, ICON, [0.0, 0.0, 0.0, 0.35 * a]);
             let on = self.enabled(i);
             self.draw_icon(gfx, font, i, ix, cy, ICON, if on { a } else { 0.35 * a });
-            if m.kind.convertible() {
+            if m.kind.convertible() || m.kind == ModKind::OldConverted {
                 let label = match m.kind {
                     ModKind::Psych => "PSYCH",
                     ModKind::Codename => "CODENAME",
+                    ModKind::OldRm | ModKind::OldConverted => "OLD",
                     _ => "V-SLICE",
                 };
                 let bw = font.width(gfx, label, 14.0) + 12.0;
@@ -1130,6 +1186,8 @@ impl ModMenu {
         let (label, c) = match (m.kind, self.enabled(i)) {
             (ModKind::Rm, true) => ("Enabled  (Space to switch off)", [0.16, 0.6, 0.3, a]),
             (ModKind::Rm, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
+            (ModKind::OldRm, _) => ("Update to this version's mod format  (C)", [0.42, 0.28, 0.78, a]),
+            (ModKind::OldConverted, _) => ("Converted by an old version: convert the original mod again", [0.55, 0.36, 0.1, a]),
             (ModKind::VSlice | ModKind::Psych | ModKind::Codename, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
             _ => ("Can't be loaded (not a mod RM Engine knows)", [0.4, 0.18, 0.2, a]),
         };
@@ -1311,6 +1369,13 @@ mod tests {
         let r = root.join("rm");
         std::fs::create_dir_all(&r).unwrap();
         std::fs::write(r.join("_polymod_meta.json"), r#"{"title":"Rm Mod","rm_engine":"0.4.0"}"#).unwrap();
+        // Still in the old layout, it can be updated; converted from Psych, its original has to be.
+        std::fs::create_dir_all(r.join("scripts")).unwrap();
+        assert_eq!(read_mod(&r).kind, ModKind::OldRm);
+        std::fs::write(r.join("conversion-report.txt"), "Converted from the Psych Engine mod \"x\" by RM Engine.").unwrap();
+        assert_eq!(read_mod(&r).kind, ModKind::OldConverted);
+        std::fs::write(r.join("mod.json"), r#"{"title":"Rm Mod","version":"2.0.0","rm_engine":"0.7.0"}"#).unwrap();
+        assert_eq!(read_mod(&r).version.as_deref(), Some("2.0.0"));
         let mods = scan(&root);
         assert_eq!(mods.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["plain", "Psych One", "Rm Mod", "Test Mod"]);
         assert_eq!(mods[2].kind, ModKind::Rm);
@@ -1325,6 +1390,46 @@ mod tests {
         assert_eq!(ps.icon_fps, 5.0);
         assert_eq!(mods[0].kind, ModKind::Unknown);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two Codename mods never run together; every other mod can.
+    #[test]
+    fn one_codename_mod_at_a_time() {
+        let root = temp("codename");
+        let make = |folder: &str, info: &str| {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("mod.json"), info).unwrap();
+        };
+        make("yoshi", r#"{"rm_engine":"0.6.0","converted_from":"codename"}"#);
+        make("clash", r#"{"rm_engine":"0.6.0","converted_from":"codename"}"#);
+        make("9 key", r#"{"rm_engine":"0.6.0","converted_from":"psych"}"#);
+        make("own", r#"{"rm_engine":"0.6.0"}"#);
+        make(".x.converting", r#"{"rm_engine":"0.6.0","converted_from":"codename"}"#);
+        // Converted before `mod.json` had the key.
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        std::fs::write(root.join("old/_polymod_meta.json"), r#"{"rm_engine":"0.5.4"}"#).unwrap();
+        std::fs::write(root.join("old/conversion-report.txt"), "Converted from the Codename Engine mod \"Old\" by RM Engine.").unwrap();
+        let mut found: Vec<String> = codename_mods(&root).into_iter().map(|(f, _)| f).collect();
+        found.sort();
+        assert_eq!(found, ["clash", "old", "yoshi"]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let list = vec![("yoshi".to_owned(), at(5)), ("clash".to_owned(), at(9)), ("old".to_owned(), at(1))];
+        // All on: the newest stays, once.
+        let mut l = ModList::default();
+        assert!(keep_one_codename(&mut l, &list));
+        l.disabled.sort();
+        assert_eq!(l.disabled, ["old", "yoshi"]);
+        assert!(!keep_one_codename(&mut l, &list));
+        // Switching another on swaps them, and the older one stays picked.
+        assert_eq!(switch(&mut l, "Yoshi", true, &list), ["clash"]);
+        assert!(!keep_one_codename(&mut l, &list));
+        assert_eq!(l.disabled, ["old", "clash"]);
+        // Mods of other kinds switch nothing off; none on is fine.
+        assert!(switch(&mut l, "9 key", true, &list).is_empty());
+        assert!(switch(&mut l, "yoshi", false, &list).is_empty());
+        assert!(!keep_one_codename(&mut l, &list));
     }
 
     #[test]

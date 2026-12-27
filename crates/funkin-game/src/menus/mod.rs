@@ -6,11 +6,13 @@ mod album_roll;
 mod backing_card;
 pub mod char_select;
 pub mod credits;
+pub mod mod_credits;
 pub mod debug_menu;
 pub mod mods;
 pub mod freeplay;
 pub mod main_menu;
 pub mod options;
+pub mod options_preview;
 pub mod players;
 pub mod story;
 mod note_skin;
@@ -73,6 +75,8 @@ pub enum MenuAction {
     /// Fade out, then open the credits.
     OpenCredits,
     OpenCreditsNow,
+    /// From the mods' people to the game's own credits.
+    CreditsScroll,
     /// Fade out of the credits back to the main menu.
     CloseCredits,
     /// Tab on the main menu: the mod list, over it.

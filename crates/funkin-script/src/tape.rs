@@ -354,6 +354,37 @@ impl mt::Host for Bridge<'_> {
     }
 
     fn call(&mut self, vm: &mut mt::Vm, obj: &mt::Value, method: &str, args: &[mt::Value]) -> Result<mt::Value, mt::Error> {
+        // What Mixtape's lists can do and the engine's can't by themselves.
+        let is_fn = |v: Option<&mt::Value>| v.is_some_and(|v| matches!(v, mt::Value::Func(_) | mt::Value::Native(_)));
+        let mixtape_only = match method {
+            "extend" | "any" | "all" | "for_each" | "sum" | "min" | "max" | "enumerate" | "random" | "shuffle" => true,
+            "sort" => args.is_empty(),
+            "count" => args.len() == 1 && !is_fn(args.first()),
+            _ => false,
+        };
+        if mixtape_only {
+            let list = self.lend(vm, |b| match b.to_funkin(obj)? {
+                Value::Array(a) => {
+                    let items = a.borrow().iter().map(|v| b.back(v.clone())).collect();
+                    Ok(Some((a, mt::Value::list(items))))
+                }
+                _ => Ok(None),
+            })?;
+            if let Some((a, list)) = list {
+                // (A list from the engine given to `extend`.)
+                let args = args.iter().map(|x| if method == "extend" && !matches!(x, mt::Value::List(_)) { Ok(mt::Value::list(self.iter(vm, x)?)) } else { Ok(x.clone()) }).collect::<Result<Vec<_>, mt::Error>>()?;
+                let v = mt::list_method(&mut mt::Ctx { vm: &mut *vm, host: &mut *self }, &list, method, &args)?;
+                if matches!(method, "extend" | "sort" | "shuffle") {
+                    self.lend(vm, |b| {
+                        let mt::Value::List(l) = &list else { return Ok(()) };
+                        let items = l.borrow().iter().map(|x| b.to_funkin(x)).collect::<Result<Vec<_>, _>>()?;
+                        *a.borrow_mut() = items;
+                        Ok(())
+                    })?;
+                }
+                return Ok(v);
+            }
+        }
         self.lend(vm, |b| {
             let args = b.args(args)?;
             // `x.to_float()` (how the translator writes Haxe's `/`) on an
@@ -368,6 +399,8 @@ impl mt::Host for Bridge<'_> {
                 return Ok(b.back(v));
             }
             let o = b.to_funkin(obj)?;
+            // Haxe's `remove` (by value, on a list) as class scripts write it.
+            let method = if method == "remove_value" && !matches!(o, Value::Array(_)) { "remove" } else { method };
             let v = match b.interp.call_method_inner(b.host, &o, method, args.clone()) {
                 Ok(v) => v,
                 Err(e) => match b.unknown_name(&o, method, &e) {
@@ -407,7 +440,14 @@ impl mt::Host for Bridge<'_> {
     fn iter(&mut self, vm: &mut mt::Vm, obj: &mt::Value) -> Result<Vec<mt::Value>, mt::Error> {
         self.lend(vm, |b| {
             let o = b.to_funkin(obj)?;
-            let items = b.interp.iterate(b.host, &o).map_err(flow)?;
+            let items = match b.interp.iterate(b.host, &o) {
+                Ok(l) => l,
+                // A group: the sprites in it.
+                Err(e) => match b.interp.get_field(b.host, &o, "members", false) {
+                    Ok(m @ Value::Array(_)) => b.interp.iterate(b.host, &m).map_err(flow)?,
+                    _ => return Err(flow(e)),
+                },
+            };
             Ok(items.into_iter().map(|(_, v)| b.back(v)).collect())
         })
     }
@@ -452,6 +492,10 @@ impl mt::Host for Bridge<'_> {
                     let mut l = l.borrow_mut();
                     return Ok(Some(if l.is_empty() { mt::Value::None } else { l.remove(0) }));
                 }
+                "remove_value" => {
+                    let at = l.borrow().iter().position(|v| args.first().is_some_and(|x| v.equals(x)));
+                    return Ok(Some(mt::Value::Bool(at.map(|i| l.borrow_mut().remove(i)).is_some())));
+                }
                 "unshift" => {
                     l.borrow_mut().insert(0, args.first().cloned().unwrap_or_default());
                     return Ok(Some(mt::Value::None));
@@ -470,6 +514,12 @@ impl mt::Host for Bridge<'_> {
                 }
                 _ => {}
             }
+        }
+        if let (mt::Value::Map(m), "remove_value") = (obj, method) {
+            return Ok(Some(match args.first() {
+                Some(k) => mt::Value::Bool(mt::MapKey::from_value(k).is_ok_and(|k| m.borrow_mut().remove(&k).is_some())),
+                None => mt::Value::Bool(false),
+            }));
         }
         self.lend(vm, |b| {
             let o = b.to_funkin(obj)?;
@@ -674,5 +724,180 @@ impl Interp {
         }
         self.link_some(host, &names);
         Ok(names)
+    }
+}
+
+/// A plain Mixtape script (no class): its top level, helper functions and
+/// `on`/`after` blocks. Mixtape API scripts are these.
+pub struct ModuleScript {
+    pub file: Rc<str>,
+    id: mt::ScriptId,
+    /// (phase, event, function), in the order they're written.
+    handlers: Vec<(String, String, mt::Value)>,
+}
+
+impl ModuleScript {
+    /// Does the script have a block for this phase (`on`/`after`) and event?
+    pub fn handles(&self, phase: &str, event: &str) -> bool {
+        self.handlers.iter().any(|(p, e, _)| p == phase && e == event)
+    }
+    /// The events the script has blocks for.
+    pub fn events(&self) -> Vec<(String, String)> {
+        self.handlers.iter().map(|(p, e, _)| (p.clone(), e.clone())).collect()
+    }
+}
+
+impl Interp {
+    fn tape_rt(&mut self) -> Rc<TapeRt> {
+        match &self.tape {
+            Some(rt) => rt.clone(),
+            None => {
+                let rt = Rc::new(TapeRt::new());
+                self.tape = Some(rt.clone());
+                rt
+            }
+        }
+    }
+
+    /// Add (or replace) a name every Mixtape script compiled from now on can
+    /// read: the Mixtape API's namespaces (`cam`, `song`, ...) and functions.
+    /// Script names (locals, a script's own top-level names) win over these.
+    pub fn set_tape_builtin(&mut self, host: &mut dyn Host, name: &str, v: Value) {
+        let rt = self.tape_rt();
+        let tv = to_tape(&rt, host, v);
+        // SAFETY: called by the engine between script calls (nothing runs on the machine).
+        unsafe { (*rt.vm.get()).set_builtin(name, tv) };
+    }
+
+    /// Load a plain script: compile it and run its top level with the engine
+    /// ready. Its classes, if any, join the script classes as with `load_tape`.
+    pub fn load_module(&mut self, host: &mut dyn Host, src: &str, file: &str) -> Result<ModuleScript, String> {
+        let m = self.load_module_apart(host, src, file)?;
+        self.list_module(&m);
+        Ok(m)
+    }
+
+    /// `m` answers `scripts.call` and the engine's own events from now on.
+    pub fn list_module(&mut self, m: &ModuleScript) {
+        if !self.modules.iter().any(|(id, _)| *id == m.id) {
+            self.modules.push((m.id, m.handlers.clone()));
+            self.module_files.push(m.file.clone());
+        }
+    }
+
+    /// Stop the plain scripts from files `which` picks: none of their blocks run
+    /// again. How many there were.
+    pub fn stop_modules(&mut self, which: impl Fn(&str) -> bool) -> usize {
+        let gone: Vec<usize> = (0..self.modules.len()).filter(|&i| which(&self.module_files[i])).collect();
+        for &i in gone.iter().rev() {
+            self.stopped.push(self.modules.remove(i).0);
+            self.module_files.remove(i);
+        }
+        gone.len()
+    }
+
+    /// The files of the plain scripts running, in load order.
+    pub fn module_files(&self) -> &[Rc<str>] {
+        &self.module_files
+    }
+
+    /// [`Self::load_module`] for a script only its caller runs: `scripts.call`
+    /// and [`Self::run_in_modules`] pass it by until [`Self::list_module`].
+    pub fn load_module_apart(&mut self, host: &mut dyn Host, src: &str, file: &str) -> Result<ModuleScript, String> {
+        let rt = self.tape_rt();
+        let cur = CUR_VM.with(|c| c.get());
+        let vm = if cur.is_null() { rt.vm.get() } else { cur };
+        let mut b = Bridge { interp: self, host, rt: rt.clone() };
+        // SAFETY: as in `call_tape`: `cur` when a script asked for this one
+        // (`scripts.load`), else nothing is running on the machine.
+        let id = unsafe { (*vm).load(&mut b, file, src) }.map_err(|e| one_line(&e))?;
+        let handlers = unsafe { (*vm).handlers(id) };
+        if unsafe { !(*vm).classes(id).is_empty() } {
+            return Err(format!("{file}: a plain script can't define a `class`; put classes in their own file"));
+        }
+        Ok(ModuleScript { file: file.into(), id, handlers })
+    }
+
+    /// Call the top-level function `name` in every plain script that has one
+    /// (`scripts.call`), in load order. Returns each result; errors are logged.
+    pub fn call_in_modules(&mut self, host: &mut dyn Host, name: &str, args: Vec<Value>) -> Vec<Value> {
+        self.call_in(host, name, args, None)
+    }
+
+    /// [`Self::call_in_modules`], but not in the script that's asking.
+    pub fn call_in_others(&mut self, host: &mut dyn Host, name: &str, args: Vec<Value>) -> Vec<Value> {
+        let cur = CUR_VM.with(|c| c.get());
+        // SAFETY: the machine that called into the host, between instructions.
+        let own = if cur.is_null() { None } else { unsafe { (*cur).running() } };
+        self.call_in(host, name, args, own)
+    }
+
+    /// Call `name` in the first plain script whose file `which` picks. `None`
+    /// when no such script runs, or it has no such function.
+    pub fn call_in_file(&mut self, host: &mut dyn Host, which: impl Fn(&str) -> bool, name: &str, args: Vec<Value>) -> Option<Value> {
+        let i = self.module_files.iter().position(|f| which(f))?;
+        let id = self.modules[i].0;
+        self.call_in_ids(host, name, args, vec![id]).pop()
+    }
+
+    fn call_in(&mut self, host: &mut dyn Host, name: &str, args: Vec<Value>, skip: Option<mt::ScriptId>) -> Vec<Value> {
+        let ids: Vec<mt::ScriptId> = self.modules.iter().map(|(id, _)| *id).filter(|id| Some(*id) != skip).collect();
+        self.call_in_ids(host, name, args, ids)
+    }
+
+    fn call_in_ids(&mut self, host: &mut dyn Host, name: &str, args: Vec<Value>, ids: Vec<mt::ScriptId>) -> Vec<Value> {
+        let Some(rt) = self.tape.clone() else { return vec![] };
+        let vm = rt.vm.get();
+        let mut out = vec![];
+        for id in ids {
+            // SAFETY: reading a global between instructions.
+            let f = unsafe { (*vm).global(id, name).cloned() };
+            let Some(f) = f.filter(|f| matches!(f, mt::Value::Func(_) | mt::Value::Native(_))) else { continue };
+            let mut targs: Vec<mt::Value> = args.iter().map(|a| to_tape(&rt, host, a.clone())).collect();
+            // Each script takes as many of the arguments as its function names.
+            if let Some(n) = mt::Vm::arity_of(&f) {
+                targs.resize(n, mt::Value::None);
+            }
+            match call_tape(self, host, &rt, &f, targs) {
+                Ok(v) => out.push(v),
+                Err(e) => self.warn_once(e),
+            }
+        }
+        out
+    }
+
+    /// Run every plain script's blocks for `phase` + `event` (an event the
+    /// engine raises from inside a script, like a pop-up screen opening).
+    pub fn run_in_modules(&mut self, host: &mut dyn Host, phase: &str, event: &str, ev: &Value) {
+        let Some(rt) = self.tape.clone() else { return };
+        let all: Vec<mt::Value> = self.modules.iter().flat_map(|(_, h)| h.iter().filter(|(p, e, _)| p == phase && e == event).map(|(_, _, f)| f.clone())).collect();
+        for f in all {
+            let args = if mt::Vm::arity_of(&f) == Some(0) { vec![] } else { vec![to_tape(&rt, host, ev.clone())] };
+            if let Err(e) = call_tape(self, host, &rt, &f, args) {
+                self.warn_once(e);
+            }
+        }
+    }
+
+    /// Run a script's blocks for `phase` + `event` with the event object.
+    /// Returns the first error (the other blocks still run).
+    pub fn run_handlers(&mut self, host: &mut dyn Host, m: &ModuleScript, phase: &str, event: &str, ev: &Value) -> Result<(), String> {
+        let Some(rt) = self.tape.clone() else { return Ok(()) };
+        if self.stopped.contains(&m.id) {
+            return Ok(());
+        }
+        let mut first = Ok(());
+        for (p, e, f) in &m.handlers {
+            if p != phase || e != event {
+                continue;
+            }
+            let args = if mt::Vm::arity_of(f) == Some(0) { vec![] } else { vec![to_tape(&rt, host, ev.clone())] };
+            if let Err(err) = call_tape(self, host, &rt, f, args) {
+                if first.is_ok() {
+                    first = Err(err);
+                }
+            }
+        }
+        first
     }
 }

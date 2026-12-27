@@ -1,0 +1,19 @@
+{
+  "namespace": "game_over",
+  "doc": "The game over screen.",
+  "items": [
+    {"name": "locked", "kind": "field", "type": "bool", "status": "native", "doc": "The player can neither retry nor leave.", "from": {"vslice": ["GameOverSubState.instance.mustNotExit"]}},
+    {"name": "quote_played", "kind": "field", "type": "bool", "status": "native", "doc": "The death's spoken line has played.", "from": {"vslice": ["GameOverSubState.instance.hasPlayedDeathQuote"]}},
+    {"name": "music_suffix", "kind": "field", "type": "string", "status": "native", "doc": "Added to the music's file name.", "from": {"vslice": ["GameOverSubState.musicSuffix"]}},
+    {"name": "sound_suffix", "kind": "field", "type": "string", "status": "native", "doc": "Added to the death sound's file name.", "from": {"vslice": ["GameOverSubState.blueBallSuffix"]}},
+    {"name": "anim_suffix", "kind": "field", "type": "string", "status": "native", "doc": "Added to the death animations' names.", "from": {"vslice": ["GameOverSubState.animationSuffix"]}},
+    {"name": "focus", "kind": "field", "type": "[x, y]", "status": "native", "doc": "Where the camera goes.", "from": {"vslice": ["GameOverSubState.instance.cameraFollowPoint"]}},
+    {"name": "focus_x", "kind": "field", "type": "number", "status": "native", "doc": "Where the camera goes, across."},
+    {"name": "focus_y", "kind": "field", "type": "number", "status": "native", "doc": "Where the camera goes, down."},
+    {"name": "start_music", "kind": "fn", "args": [{"name": "opts", "type": "#{ volume?, force? }", "optional": true}], "status": "native", "doc": "Start the game over music.", "from": {"vslice": ["startDeathMusic"]}},
+    {"name": "play_quote", "kind": "fn", "args": [], "status": "native", "doc": "Play one of the opponent's lines.", "from": {"vslice": ["playDeathQuote"]}},
+    {"name": "play_sound", "kind": "fn", "args": [], "status": "native", "doc": "Play the death sound.", "from": {"vslice": ["playBlueBalledSFX"]}},
+    {"name": "reset_zoom", "kind": "fn", "args": [], "status": "native", "doc": "Put the camera's zoom back to the stage's.", "from": {"vslice": ["resetCameraZoom"]}},
+    {"name": "add", "kind": "fn", "args": [{"name": "sprite", "type": "sprite"}], "status": "native", "doc": "Show a sprite on the game over screen.", "from": {"vslice": ["GameOverSubState.instance.add"]}}
+  ]
+}

@@ -14,7 +14,7 @@ use winit::keyboard::KeyCode;
 
 use crate::assets::Assets;
 use crate::gfx::atlas::Atlas;
-use crate::gfx::{Gfx, TexId, VIEW_H, VIEW_W};
+use crate::gfx::{Gfx, TexId};
 use crate::note_skins::{SkinEntry, Source};
 use crate::play::NoteSkin;
 use crate::settings::{Settings, PSYCH_ARROW_RGB};
@@ -70,6 +70,8 @@ pub struct NoteSkinPage {
     hsv: [f32; 3],
     /// Hex digits being typed on the Hex Colour row.
     hex: Option<String>,
+    /// The mouse is dragging on the wheel (1) or the brightness bar (2).
+    drag: u8,
     pub shift: bool,
     ctrl: bool,
     time: f32,
@@ -130,6 +132,7 @@ impl NoteSkinPage {
             skins: vec![],
             note: 0,
             part: 0,
+            drag: 0,
             hsv: [0.0; 3],
             hex: None,
             shift: false,
@@ -141,6 +144,71 @@ impl NoteSkinPage {
         };
         p.load_hsv(settings);
         p
+    }
+
+    pub fn sel(&self) -> usize {
+        self.sel
+    }
+
+    pub fn set_sel(&mut self, i: usize) {
+        self.sel = i.min(ROWS.len() - 1);
+    }
+
+    /// Typing a hex colour (every key goes to the page).
+    pub fn typing(&self) -> bool {
+        self.hex.is_some()
+    }
+
+    /// The rows as the options list shows them: name, value, description,
+    /// kind (0 a switch Enter flips, 1 a value left / right change, 2 Enter
+    /// runs it) and whether it can be changed now.
+    pub fn ui_rows(&self, settings: &Settings) -> Vec<(String, String, &'static str, u8, bool)> {
+        let p = &settings.note_skin;
+        let entry = self.entry(settings);
+        let colour = p.colors[self.note][self.part];
+        const DESC: [&str; 10] = [
+            "Use your own note skin instead of the one each song or mod picks.",
+            "The note skin to use while Override Skin is on.",
+            "Whether pixel songs (like Week 6) use this skin too, or keep their pixel notes.",
+            "Which note's colours to change.",
+            "Which part of the note to colour: its body, highlight or outline.",
+            "The colour's hue. Hold Shift for fine steps.",
+            "How strong the colour is. Hold Shift for fine steps.",
+            "How bright the colour is. Hold Shift for fine steps.",
+            "Type a colour as six hex digits. Ctrl+C and Ctrl+V copy and paste it; R resets the part.",
+            "Puts every note's colours back to the defaults.",
+        ];
+        ROWS.iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let (value, kind) = match i {
+                    ROW_OVERRIDE => ((if p.override_on { "On" } else { "Off" }).to_owned(), 0),
+                    ROW_SKIN => (
+                        match entry {
+                            Some(e) => e.name.clone(),
+                            None if self.skins.is_empty() => "No skins found".to_owned(),
+                            None => format!("{} (missing)", p.skin),
+                        },
+                        1,
+                    ),
+                    ROW_PIXEL => ((if p.pixel_songs { "Use this skin" } else { "Keep pixel notes" }).to_owned(), 1),
+                    ROW_NOTE => (NOTES[self.note].to_owned(), 1),
+                    ROW_PART => (PARTS[self.part].to_owned(), 1),
+                    ROW_HUE => (format!("{:.0}", self.hsv[0]), 1),
+                    ROW_SAT => (format!("{:.0}%", self.hsv[1] * 100.0), 1),
+                    ROW_BRI => (format!("{:.0}%", self.hsv[2] * 100.0), 1),
+                    ROW_HEX => (
+                        match &self.hex {
+                            Some(b) => format!("#{b}{}", if (self.time * 2.0) as i32 % 2 == 0 { "_" } else { " " }),
+                            None => format!("#{colour:06X}"),
+                        },
+                        2,
+                    ),
+                    _ => (String::new(), 2),
+                };
+                ((*name).to_owned(), value, DESC[i], kind, self.row_on(i, settings))
+            })
+            .collect()
     }
 
     /// Fill the skin list (needs the assets, which `update` has).
@@ -181,6 +249,50 @@ impl NoteSkinPage {
         settings.note_skin.colors[self.note][self.part] = c;
         self.load_hsv(settings);
         self.changed = true;
+    }
+
+    /// The mouse on the colour picker, in the preview's coordinates
+    /// (`draw_preview`'s): `pressed` / released, or a move (`None`).
+    /// Dragging on the wheel picks hue and saturation; on the bar, brightness.
+    pub fn mouse(&mut self, x: f32, y: f32, button: Option<bool>, settings: &mut Settings) -> bool {
+        let (wx, wy, r) = (WHEEL.0, WHEEL.1, WHEEL.2);
+        let (bx, by, bh) = (BAR_X, wy - r, r * 2.0);
+        match button {
+            Some(true) => {
+                if !self.row_on(ROW_HUE, settings) {
+                    return false;
+                }
+                let (dx, dy) = (x - wx, y - wy);
+                self.drag = if dx * dx + dy * dy <= (r + 8.0) * (r + 8.0) {
+                    1
+                } else if x >= bx - 10.0 && x <= bx + 40.0 && y >= by - 8.0 && y <= by + bh + 8.0 {
+                    2
+                } else {
+                    0
+                };
+            }
+            Some(false) => {
+                self.drag = 0;
+                return false;
+            }
+            None => {}
+        }
+        let mut hsv = self.hsv;
+        match self.drag {
+            1 => {
+                let (dx, dy) = (x - wx, y - wy);
+                hsv[0] = dx.atan2(-dy).to_degrees().rem_euclid(360.0);
+                hsv[1] = ((dx * dx + dy * dy).sqrt() / r).clamp(0.0, 1.0);
+            }
+            2 => hsv[2] = (1.0 - (y - by) / bh).clamp(0.0, 1.0),
+            _ => return false,
+        }
+        // The row follows what's being dragged.
+        self.sel = if self.drag == 1 { ROW_HUE } else { ROW_BRI };
+        settings.note_skin.colors[self.note][self.part] = from_hsv(hsv);
+        self.hsv = hsv;
+        self.changed = true;
+        true
     }
 
     /// The Hue, Saturation and Brightness rows repeat while left or right is held.
@@ -390,12 +502,14 @@ impl NoteSkinPage {
         }
     }
 
-    pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, settings: &Settings) {
+
+    /// The skin preview (receptors, notes and the colour picker), drawn on the
+    /// right half of the screen.
+    pub fn draw_preview(&self, gfx: &mut Gfx, fonts: &Fonts, settings: &Settings) {
         let p = &settings.note_skin;
         let entry = self.entry(settings);
         self.prepare_preview(gfx, entry);
-        gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 0.55]);
-
+        let colour = p.colors[self.note][self.part];
         let text = |gfx: &mut Gfx, t: &str, x: f32, y: f32, sz: f32, col: [f32; 4], right: bool| {
             if let Some(f) = &fonts.vcr {
                 let w = if right { f.width(gfx, t, sz) } else { 0.0 };
@@ -406,63 +520,6 @@ impl NoteSkinPage {
                 fonts.bold.draw(gfx, t, x - w, y, sc, col);
             }
         };
-
-        // The rows, in a panel on the left.
-        let (px, pw, top, gap) = (40.0, 600.0, 130.0, 44.0);
-        gfx.rect(px, top - 90.0, pw, gap * ROWS.len() as f32 + 180.0, [0.0, 0.0, 0.0, 0.7]);
-        fonts.bold.draw_centered(gfx, "NOTE SKIN", px + pw / 2.0, top - 80.0, 0.6, [1.0, 1.0, 1.0, 1.0]);
-        let colour = p.colors[self.note][self.part];
-        for (i, name) in ROWS.iter().enumerate() {
-            let y = top + i as f32 * gap;
-            let on = i == self.sel;
-            let usable = self.row_on(i, settings);
-            let dim = if usable { 1.0 } else { 0.3 };
-            let col = if on { [1.0, 0.85, 0.3, dim] } else { [1.0, 1.0, 1.0, 0.8 * dim] };
-            if on {
-                gfx.rect(px + 12.0, y - 6.0, pw - 24.0, gap - 2.0, [1.0, 1.0, 1.0, 0.08]);
-            }
-            text(gfx, name, px + 30.0, y, 24.0, col, false);
-            let value = match i {
-                ROW_OVERRIDE => (if p.override_on { "< On >" } else { "< Off >" }).to_owned(),
-                ROW_SKIN => match entry {
-                    Some(e) => format!("< {} ({}) >", e.name, e.from),
-                    None if self.skins.is_empty() => "No skins found".to_owned(),
-                    None => format!("< {} (missing) >", p.skin),
-                },
-                ROW_PIXEL => (if p.pixel_songs { "< Use this skin >" } else { "< Keep pixel notes >" }).to_owned(),
-                ROW_NOTE => format!("< {} >", NOTES[self.note]),
-                ROW_PART => format!("< {} >", PARTS[self.part]),
-                ROW_HUE => format!("< {:.0} >", self.hsv[0]),
-                ROW_SAT => format!("< {:.0}% >", self.hsv[1] * 100.0),
-                ROW_BRI => format!("< {:.0}% >", self.hsv[2] * 100.0),
-                ROW_HEX => match &self.hex {
-                    Some(b) => format!("#{b}{}", if (self.time * 2.0) as i32 % 2 == 0 { "_" } else { " " }),
-                    None => format!("#{colour:06X}"),
-                },
-                _ if on => "Press Enter".to_owned(),
-                _ => String::new(),
-            };
-            text(gfx, &value, px + pw - 30.0, y, 24.0, col, true);
-            // The hex row shows its colour.
-            if i == ROW_HEX {
-                let [r, g, b] = rgb_of(colour);
-                gfx.rect(px + 250.0, y - 2.0, 40.0, 28.0, [r, g, b, dim]);
-            }
-        }
-        let foot = top + gap * ROWS.len() as f32 + 6.0;
-        let hints = [
-            "Arrows: choose / change   Shift: fine steps   Esc: back",
-            "R: reset part   Shift+R: reset note   Ctrl+C / V: copy / paste",
-        ];
-        for (k, h) in hints.iter().enumerate() {
-            text(gfx, h, px + 30.0, foot + k as f32 * 22.0, 15.0, [1.0, 1.0, 1.0, 0.6], false);
-        }
-        if !p.override_on {
-            text(gfx, "Off: songs use their own note skins.", px + 30.0, foot + 50.0, 15.0, [1.0, 0.75, 0.4, 0.95], false);
-        } else if entry.is_some_and(|e| !e.rgb()) {
-            text(gfx, "This skin has its own colours: RGB colours are off.", px + 30.0, foot + 50.0, 15.0, [1.0, 0.75, 0.4, 0.95], false);
-        }
-
         // The preview: receptors, notes, the selected note big, and the colour picker.
         let skin_a = if p.override_on { 1.0 } else { 0.35 };
         let pick_a = if self.row_on(ROW_HUE, settings) { 1.0 } else { 0.3 };
@@ -514,7 +571,7 @@ impl NoteSkinPage {
         }
 
         // Psych's colour wheel (hue around, saturation out) and brightness bar.
-        let (wx, wy, r) = (800.0, 480.0, 110.0);
+        let (wx, wy, r) = WHEEL;
         if let Some(w) = pv.wheel {
             let v = self.hsv[2].max(0.15);
             gfx.image(w, [0.0, 0.0, 256.0, 256.0], wx - r, wy - r, r * 2.0, r * 2.0, [v, v, v, pick_a]);
@@ -524,7 +581,7 @@ impl NoteSkinPage {
             gfx.rect(mx - 4.0, my - 4.0, 8.0, 8.0, [1.0, 1.0, 1.0, pick_a]);
         }
         if let Some(b) = pv.bar {
-            let (bx, by, bh) = (940.0, wy - r, r * 2.0);
+            let (bx, by, bh) = (BAR_X, wy - r, r * 2.0);
             gfx.image(b, [0.0, 0.0, 1.0, 256.0], bx, by, 30.0, bh, [1.0, 1.0, 1.0, pick_a]);
             let y = by + bh * (1.0 - self.hsv[2]);
             gfx.rect(bx - 8.0, y - 3.0, 46.0, 6.0, [1.0, 1.0, 1.0, pick_a]);
@@ -534,6 +591,10 @@ impl NoteSkinPage {
         text(gfx, &format!("{} {}", NOTES[self.note], PARTS[self.part]), 1070.0, 640.0, 20.0, [1.0, 1.0, 1.0, 0.8 * pick_a], false);
     }
 }
+
+/// The colour wheel's middle and radius, and the brightness bar's left edge.
+const WHEEL: (f32, f32, f32) = (800.0, 480.0, 110.0);
+const BAR_X: f32 = 940.0;
 
 fn hex_digit(k: KeyCode) -> Option<char> {
     use KeyCode::*;

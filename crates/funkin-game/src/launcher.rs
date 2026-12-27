@@ -352,8 +352,7 @@ impl Launcher {
     fn erase(&mut self) {
         let failed = erase_saved_data();
         self.settings = Settings::default();
-        let disabled = mods::disabled_mods();
-        self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
+        self.read_switches();
         let text = if failed.is_empty() { "Saved data erased".to_owned() } else { format!("Couldn't erase {}", failed.join(", ")) };
         self.notice = Some((text, self.time));
     }
@@ -410,8 +409,7 @@ impl Launcher {
     fn rescan(&mut self, gfx: &mut Gfx) {
         gfx.release_textures(self.tex_marks[1]);
         self.mods = mods::list_in_order();
-        let disabled = mods::disabled_mods();
-        self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
+        self.read_switches();
         let (icons, mark) = mods::load_icons(gfx, &self.mods);
         self.icons = icons;
         self.tex_marks[1] = mark;
@@ -643,17 +641,37 @@ impl Launcher {
         if self.mods[i].kind != ModKind::Rm {
             return;
         }
-        self.on[i] = !self.on[i];
-        mods::set_enabled(&self.mods[i].folder, self.on[i]);
+        let off = mods::set_enabled(&self.mods[i].folder, !self.on[i]);
+        self.read_switches();
+        if !off.is_empty() {
+            let names: Vec<&str> = self.mods.iter().filter(|m| off.contains(&m.folder)).map(|m| m.title.as_str()).collect();
+            self.notice = Some((format!("Switched off {}: only one Codename mod can be on at a time", names.join(", ")), self.time));
+        }
+    }
+
+    /// Which mods are on, from the saved list.
+    fn read_switches(&mut self) {
+        let disabled = mods::disabled_mods();
+        self.on = self.mods.iter().map(|m| m.kind == ModKind::Rm && !disabled.iter().any(|d| d.eq_ignore_ascii_case(&m.folder))).collect();
     }
 
     fn set_all(&mut self, on: bool) {
+        // One Codename mod at a time: the one that's on, else the first.
+        let mut codename = on && (0..self.loadable()).any(|i| self.on[i] && mods::is_codename(&self.mods[i].folder));
         for i in 0..self.loadable() {
-            if self.on[i] != on {
-                self.on[i] = on;
-                mods::set_enabled(&self.mods[i].folder, on);
+            if self.on[i] == on {
+                continue;
             }
+            if on && mods::is_codename(&self.mods[i].folder) {
+                if codename {
+                    self.notice = Some(("Only one Codename mod can be on at a time: the others stay off".into(), self.time));
+                    continue;
+                }
+                codename = true;
+            }
+            mods::set_enabled(&self.mods[i].folder, on);
         }
+        self.read_switches();
     }
 
     fn shift_mod(&mut self, i: usize, by: isize) {
@@ -728,8 +746,8 @@ impl Launcher {
             Hit::PrefMore(i) => self.change(i, 1),
             Hit::AllOn => self.set_all(true),
             Hit::AllOff => self.set_all(false),
-            Hit::OpenMods => crate::chart_editor::open_folder(&mods::mods_dir()),
-            Hit::OpenData => crate::chart_editor::open_folder(&crate::settings::data_dir()),
+            Hit::OpenMods => crate::file_dialog::open_folder(&mods::mods_dir()),
+            Hit::OpenData => crate::file_dialog::open_folder(&crate::settings::data_dir()),
             #[cfg(feature = "importer")]
             Hit::Update => self.start_update(),
             #[cfg(feature = "importer")]
@@ -922,6 +940,10 @@ impl Launcher {
                 }
             }
             self.next_convert();
+        }
+        #[cfg(feature = "importer")]
+        if let Some(n) = funkin_assets::game_scripts::take_news() {
+            self.notice = Some((n, self.time));
         }
         if self.convert.as_ref().is_some_and(|c| c.running.is_none() && c.queue.is_empty()) {
             let c = self.convert.take().unwrap();
@@ -1161,7 +1183,9 @@ impl Launcher {
             let a = (1.0 - (self.time - at - 3.0) / 0.5).clamp(0.0, 1.0);
             if a > 0.0 {
                 let w = self.width(gfx, false, n, 15.0);
-                self.text(gfx, false, n, VIEW_W - 599.0 - w / 2.0, VIEW_H - 26.0, 15.0, [0.95, 0.62, 0.55, a]);
+                // Clear of the keys on the right.
+                let x = (VIEW_W - 599.0 - w / 2.0).min(VIEW_W - 230.0 - w).max(16.0);
+                self.outlined(gfx, n, x, VIEW_H - 26.0, 15.0, [1.0, 0.78, 0.7, a]);
             }
         }
         #[cfg(feature = "importer")]
@@ -1289,8 +1313,11 @@ impl Launcher {
                         Some((_, p, _)) => format!("Converting… {}%  {}", (p.fraction() * 100.0).round() as u32, p.label()),
                         None if self.convert.as_ref().is_some_and(|c| c.queue.iter().any(|(f, _)| *f == m.folder)) => "Waiting to convert…".to_owned(),
                         None if self.converted(i) => format!("{} mod, converted already (this original can go)", m.kind.label()),
+                        None if m.kind == ModKind::OldRm => "For 0.6 or older: convert it".to_owned(),
                         None => format!("{} mod: convert it to an RM Engine mod to play it", m.kind.label()),
                     }
+                } else if m.kind == ModKind::OldConverted {
+                    "Old: convert the original again".to_owned()
                 } else {
                     "Not a mod this game can load".to_owned()
                 };
@@ -1311,7 +1338,7 @@ impl Launcher {
         });
         let wip = "Mod support is still in active development: some mods may not work right yet.";
         self.text(gfx, false, wip, MODS_X + 16.0, TOP + PANEL_H - NOTE_H + 8.0, 14.0, [1.0, 0.82, 0.35, 0.9]);
-        let note = "Later mods in the load order win when two change the same file.";
+        let note = "Later mods win over earlier ones. Only one Codename mod can be on.";
         self.text(gfx, false, note, MODS_X + 16.0, TOP + PANEL_H - NOTE_H + 28.0, 14.0, FAINT);
     }
 

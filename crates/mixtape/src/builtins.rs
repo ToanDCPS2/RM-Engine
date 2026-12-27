@@ -385,8 +385,9 @@ fn slice_bounds(len: usize, a: &Value, b: &Value) -> R<(usize, usize)> {
     Ok((a, b.max(a)))
 }
 
-fn list_method(ctx: &mut Ctx, obj: &Value, name: &str, args: &[Value]) -> R<Value> {
-    let Value::List(l) = obj else { unreachable!() };
+/// A list's own method (for a host whose lists should have them too).
+pub fn list_method(ctx: &mut Ctx, obj: &Value, name: &str, args: &[Value]) -> R<Value> {
+    let Value::List(l) = obj else { return Err(unknown_method(obj, name)) };
     // Copy out before calling back into scripts (they may change the list).
     let items = || l.borrow().clone();
     Ok(match name {
@@ -611,6 +612,9 @@ fn map_method(m: &Rc<std::cell::RefCell<Map>>, name: &str, args: &[Value]) -> R<
         "is_empty" => Value::Bool(m.borrow().is_empty()),
         "get" => {
             want_args(name, args, 1)?;
+            if matches!(args[0], Value::None) {
+                return Ok(Value::None);
+            }
             let k = MapKey::from_value(&args[0]).map_err(Error::msg)?;
             m.borrow().get(&k).cloned().unwrap_or_default()
         }
@@ -792,12 +796,12 @@ pub fn install(vm: &mut Vm) {
             other => return Err(Error::msg(format!("`pairs` takes a map or a list, not a {}", other.type_name()))),
         })
     });
-    // `lua_pattern(s, pattern, init, anchored)`: a Lua pattern match from
+    // `match_pattern(s, pattern, init, anchored)`: a Lua pattern match from
     // character `init` (1-based; negative counts from the end), for scripts
     // translated from Lua. Gives none, or [start, end] (1-based, end
     // inclusive) followed by the captures (text, or a position for `()`);
     // the whole match when there are none.
-    vm.register_fn("lua_pattern", |_, args| {
+    vm.register_fn("match_pattern", |_, args| {
         let s: Vec<char> = args.first().map(|v| v.to_string()).unwrap_or_default().chars().collect();
         let p: Vec<char> = args.get(1).map(|v| v.to_string()).unwrap_or_default().chars().collect();
         let init = match args.get(2) {
@@ -807,14 +811,14 @@ pub fn install(vm: &mut Vm) {
         };
         let init = if init < 0 { (s.len() as i64 + init).max(0) } else { (init - 1).max(0) } as usize;
         let anchored = matches!(args.get(3), Some(Value::Bool(true)));
-        match crate::luapat::find(&s, &p, init, anchored).map_err(Error::msg)? {
+        match crate::textpat::find(&s, &p, init, anchored).map_err(Error::msg)? {
             None => Ok(Value::None),
             Some((a, e, caps)) => {
                 let mut out = vec![Value::Int(a as i64 + 1), Value::Int(e as i64)];
                 for c in caps {
                     out.push(match c {
-                        crate::luapat::Cap::Text(x, y) => Value::from(s[x..y].iter().collect::<String>()),
-                        crate::luapat::Cap::Pos(i) => Value::Int(i as i64 + 1),
+                        crate::textpat::Cap::Text(x, y) => Value::from(s[x..y].iter().collect::<String>()),
+                        crate::textpat::Cap::Pos(i) => Value::Int(i as i64 + 1),
                     });
                 }
                 Ok(Value::list(out))

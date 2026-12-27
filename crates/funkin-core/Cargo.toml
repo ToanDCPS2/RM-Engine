@@ -12,5 +12,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 semver.workspace = true
 log.workspace = true
-zstd.workspace = true
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

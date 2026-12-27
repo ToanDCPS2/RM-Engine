@@ -1,0 +1,9 @@
+{
+  "namespace": "mod",
+  "doc": "The mod this script belongs to.",
+  "items": [
+    {"name": "id", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "The mod's folder name.", "from": {"psych": ["currentModDirectory"]}},
+    {"name": "engine_version", "kind": "field", "type": "string", "read_only": true, "status": "native", "doc": "The version of RM Engine that's running.", "from": {"psych": ["version"]}},
+    {"name": "setting", "kind": "fn", "args": [{"name": "name", "type": "string"}], "status": "native", "doc": "One of the mod's own options, as the player set it.", "from": {"psych": ["getModSetting(name)"]}}
+  ]
+}

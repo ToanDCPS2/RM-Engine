@@ -1,0 +1,10 @@
+{
+  "namespace": "timer",
+  "doc": "Run code later, or again and again.",
+  "items": [
+    {"name": "after", "kind": "fn", "args": [{"name": "time", "type": "duration"}, {"name": "f", "type": "fn()"}, {"name": "opts", "type": "#{ name? }", "optional": true}], "type": "timer", "status": "native", "doc": "Run f once after a time (seconds, or beats(n)).", "example": "timer.after(beats(4), || player.play(\"hey\"));", "from": {"psych": ["runTimer(tag, time) + onTimerCompleted"], "vslice": ["new FlxTimer().start(time, f)", "FlxTimer.wait(time, f)"]}},
+    {"name": "every", "kind": "fn", "args": [{"name": "time", "type": "duration"}, {"name": "count", "type": "int"}, {"name": "f", "type": "fn(i)"}, {"name": "opts", "type": "#{ name? }", "optional": true}], "type": "timer", "status": "native", "doc": "Run f every time, count times (0 = forever); f gets the run's number from 0.", "example": "timer.every(0.5, 8, |i| print(\"tick {i}\"));", "from": {"psych": ["runTimer(tag, time, loops) + onTimerCompleted"], "vslice": ["new FlxTimer().start(time, f, loops)"]}},
+    {"name": "stop", "kind": "fn", "args": [{"name": "timer", "type": "timer | string"}], "status": "native", "doc": "Stop a timer (or the one with this name).", "from": {"psych": ["cancelTimer(tag)"]}},
+    {"name": "group", "kind": "fn", "args": [], "type": "timers", "status": "native", "doc": "Timers to pause, resume or cancel together (`after`, `every`, `pause`, `resume`, `cancel`).", "from": {"vslice": ["new FlxTimerManager()"]}}
+  ]
+}

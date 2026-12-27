@@ -1,0 +1,16 @@
+{
+  "namespace": "shader",
+  "doc": "Shaders (.frag files in shaders/): set one on a sprite (s.shader) or a camera (cam.world.shaders); set its uniforms as fields.",
+  "items": [
+    {"name": "load", "kind": "fn", "args": [{"name": "name", "type": "string"}], "type": "shader", "status": "native", "doc": "A shader from shaders/<name>.frag. Its uniforms are fields: sh.iTime = 1.0.", "example": "let sh = shader.load(\"glitch\"); cam.world.shaders = [sh];", "from": {"psych": ["setSpriteShader(tag, name)"], "codename": ["new CustomShader(name)"]}},
+    {"name": "adjust_color", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Hue, saturation, brightness and contrast.", "from": {"vslice": ["new AdjustColorShader()"]}},
+    {"name": "blur", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Blurs.", "from": {"vslice": ["new GaussianBlurShader()"]}},
+    {"name": "overlay", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Blends a colour over.", "from": {"vslice": ["new OverlayBlend()"]}},
+    {"name": "pulse", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Fades with `alpha`.", "from": {"vslice": ["new BuildingEffectShader()"]}},
+    {"name": "rain", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Rain over the camera.", "from": {"vslice": ["new RainShader()"]}},
+    {"name": "rim_light", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "A lit edge.", "from": {"vslice": ["new DropShadowShader()"]}},
+    {"name": "stage_lights", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Stage lights."},
+    {"name": "texture_swap", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Fades to another picture.", "from": {"vslice": ["new TextureSwap()"]}},
+    {"name": "wiggle", "kind": "fn", "args": [{"name": "opts", "type": "#{..}", "optional": true}], "type": "shader", "status": "native", "doc": "Waves the picture.", "from": {"vslice": ["new WiggleEffectRuntime()"]}}
+  ]
+}

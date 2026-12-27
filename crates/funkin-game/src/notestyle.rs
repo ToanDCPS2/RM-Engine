@@ -18,7 +18,7 @@ struct Style {
 
 impl Style {
     fn load(a: &Assets, id: &str, depth: u32) -> Option<Self> {
-        let p = a.root().join("data").join("notestyles").join(format!("{id}.json"));
+        let p = a.root().join("skins").join(id).join("skin.json");
         let v: Value = serde_json::from_str(&funkin_core::vfs::read_to_string(&p).ok()?).ok()?;
         let fallback = v
             .get("fallback")
@@ -96,6 +96,8 @@ pub struct NoteSkin {
     pub strum_off: [f32; 2],
     /// The receptor hitbox: the atlas's first frame, scaled.
     pub strum_size: (f32, f32),
+    /// The arrow itself in that hitbox, for Psych songs ([`receptor_box`]).
+    pub strum_art: (f32, f32),
     pub hold: TexId,
     /// Per direction, where its hold's body and end are across `hold`
     /// (0..1: body left, right, end left, right) and down it (body top,
@@ -117,7 +119,6 @@ pub struct NoteSkin {
     /// `getComboNumSpriteOffsets` per digit.
     pub digit_off: [[f32; 2]; 10],
     pub digits: [TexId; 10],
-    pub digit_sizes: [(f32, f32); 10],
     pub digit_scale: f32,
     /// Popups fade in two steps (`EaseUtil.stepped(2)`).
     pub popup_pixel: bool,
@@ -146,9 +147,34 @@ pub struct SplashSkin {
     pub scale: f32,
     pub alpha: f32,
     pub offsets: [f32; 2],
+    /// Each variant's `corner`: its picture's top left from the middle of the
+    /// arrow (converted Psych splashes). Without it, V-Slice's placement.
+    pub corners: [Vec<Option<[f32; 2]>>; 4],
     pub framerate: f32,
     pub variance: i32,
     pub blend: crate::gfx::Blend,
+}
+
+/// How big a receptor's arrow is, scaled. V-Slice's sheets leave room for the
+/// glow around it; Psych's are cut to the arrow, whose hitbox is `size`.
+fn arrow_size(style: &Style, frames: &[crate::gfx::atlas::Frame], size: (f32, f32)) -> (f32, f32) {
+    if style.own("holdNote", &["sparrow"]).and_then(|v| v.as_bool()).unwrap_or(false) {
+        return size;
+    }
+    let prefix = style.str("noteStrumline", &["data", "downStatic", "prefix"]).unwrap_or("\u{0}");
+    let scale = style.scale("noteStrumline");
+    frames.iter().find(|f| f.name.starts_with(prefix)).map_or(size, |f| (f.w * scale, f.h * scale))
+}
+
+/// Note style `id`'s receptors without loading its pictures: offsets,
+/// hitbox, arrow size and note / receptor scale.
+pub fn receptor_box(a: &Assets, id: &str) -> Option<([f32; 2], (f32, f32), (f32, f32), [f32; 2])> {
+    let style = Style::load(a, id, 0).or_else(|| Style::load(a, "funkin", 0))?;
+    let xml = a.image_path(style.asset_path("noteStrumline")?).with_extension("xml");
+    let frames = crate::gfx::atlas::parse_sparrow(&funkin_core::vfs::read_to_string(&xml).ok()?);
+    let scale = style.scale("noteStrumline");
+    let size = frames.first().map(|f| (f.frame_w * scale, f.frame_h * scale))?;
+    Some((style.offsets("noteStrumline"), size, arrow_size(&style, &frames, size), [scale, style.scale("note")]))
 }
 
 impl NoteSkin {
@@ -218,6 +244,8 @@ impl NoteSkin {
         let presses = DIRS.map(|d| anim(d, "Press"));
         let confirms = DIRS.map(|d| anim(d, "Confirm"));
         let strum_size = strum.frames.first().map(|f| (f.frame_w * strum_scale, f.frame_h * strum_scale)).unwrap_or((0.0, 0.0));
+
+        let strum_art = arrow_size(&style, &strum.frames, strum_size);
 
         // Hold trails: V-Slice's graphic (a body and an end column per
         // direction), or a Psych sheet's `purple hold piece` / `purple hold end`
@@ -295,7 +323,12 @@ impl NoteSkin {
                 return None;
             }
             let path = style.asset_path("noteSplash")?;
-            let atlas = match a.atlas_filtered(gfx, path, !style.is_pixel("noteSplash")) {
+            // `rgb`: drawn for Psych's RGB shader, coloured as it loads.
+            let loaded = match style.own("noteSplash", &["rgb"]).and_then(parse_palette) {
+                Some(pal) => rgb_sheet(gfx, a, path, pal),
+                None => a.atlas_filtered(gfx, path, !style.is_pixel("noteSplash")),
+            };
+            let atlas = match loaded {
                 Ok(at) => at,
                 Err(e) => {
                     log::warn!("note splash: {e}");
@@ -315,6 +348,10 @@ impl NoteSkin {
                     })
                     .unwrap_or_default()
             });
+            let corners = ["leftSplashes", "downSplashes", "upSplashes", "rightSplashes"].map(|k| {
+                let list = style.get("noteSplash", &["data", k]).and_then(|v| v.as_array());
+                list.into_iter().flatten().map(|e| Some([e.get("corner")?.get(0)?.as_f64()? as f32, e.get("corner")?.get(1)?.as_f64()? as f32])).collect::<Vec<_>>()
+            });
             if anims.iter().any(|v| v.is_empty()) {
                 log::warn!("note style {id}: note splash animations missing in {path}");
                 return None;
@@ -329,6 +366,7 @@ impl NoteSkin {
             };
             Some(SplashSkin {
                 anims,
+                corners,
                 scale: style.scale("noteSplash"),
                 alpha: style.get("noteSplash", &["alpha"]).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 offsets: style.offsets("noteSplash"),
@@ -362,6 +400,7 @@ impl NoteSkin {
             strum_scale,
             strum_off: style.offsets("noteStrumline"),
             strum_size,
+            strum_art,
             hold,
             hold_u,
             hold_v,
@@ -374,7 +413,6 @@ impl NoteSkin {
             rating_scale: style.scale("judgementSick"),
             rating_off: ["judgementSick", "judgementGood", "judgementBad", "judgementShit"].map(|k| style.offsets(k)),
             digit_off: std::array::from_fn(|i| style.offsets(&format!("comboNumber{i}"))),
-            digit_sizes: digits.map(|t| gfx.texture_size(t)),
             digits,
             digit_scale: style.scale("comboNumber0"),
             popup_pixel: style.is_pixel("judgementSick"),

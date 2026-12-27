@@ -16,6 +16,63 @@ pub enum ScoringSystem {
     Pbot1,
 }
 
+/// A song's own game rules (an RM `song.json`'s `rules`): health per rating,
+/// miss, press miss and hold gain, and optionally fixed timing windows (ms)
+/// and a fixed score per rating instead of the scoring system's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongRules {
+    pub start: f64,
+    /// Sick, good, bad, shit.
+    pub hit: [f64; 4],
+    /// Lost (positive numbers).
+    pub miss: f64,
+    pub press_miss: f64,
+    pub hold_per_second: f64,
+    pub windows: Option<[f64; 4]>,
+    /// Sick, good, bad, shit, miss.
+    pub score: Option<[i32; 5]>,
+}
+
+impl SongRules {
+    fn index(j: Judgement) -> usize {
+        match j {
+            Judgement::Sick => 0,
+            Judgement::Good => 1,
+            Judgement::Bad => 2,
+            Judgement::Shit => 3,
+            Judgement::Miss => 4,
+        }
+    }
+
+    pub fn health_change(&self, j: Judgement) -> f64 {
+        match j {
+            Judgement::Miss => -self.miss,
+            _ => self.hit[Self::index(j)],
+        }
+    }
+
+    /// Judge a hit; `None` when the rules use the scoring system's windows.
+    pub fn judge(&self, ms_timing: f64) -> Option<Judgement> {
+        let w = self.windows?;
+        let t = ms_timing.abs();
+        Some(if t <= w[0] {
+            Judgement::Sick
+        } else if t <= w[1] {
+            Judgement::Good
+        } else if t <= w[2] {
+            Judgement::Bad
+        } else if t <= w[3] {
+            Judgement::Shit
+        } else {
+            Judgement::Miss
+        })
+    }
+
+    pub fn score(&self, j: Judgement) -> Option<i32> {
+        self.score.map(|s| s[Self::index(j)])
+    }
+}
+
 /// A note judgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

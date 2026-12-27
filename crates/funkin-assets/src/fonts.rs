@@ -77,7 +77,7 @@ pub fn font_file_name(family: &str) -> String {
     format!("{}.ttf", s.trim_matches('_'))
 }
 
-/// The pack file name (see [`font_file_name`]) for a font file's bytes, the
+/// The file name (see [`font_file_name`]) for a font file's bytes, the
 /// same name its copy embedded in the official executable gets.
 pub fn font_file_name_of(data: &[u8]) -> Option<String> {
     sfnt_at(data, 0).map(|(_, family)| font_file_name(&family))

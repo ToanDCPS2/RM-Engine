@@ -2,7 +2,7 @@
 //! a plain list of what will be downloaded and why, then downloads the game's
 //! files from The Funkin' Crew's public repository (after reading and
 //! agreeing to their licence), with Psych Engine's dialogue box
-//! from its repository; they're packed into `assets.pak` next to the
+//! from its repository; they're converted into the `game/` folder next to the
 //! executable on a background thread, with a progress bar. Runs only when no
 //! usable assets are found.
 
@@ -17,12 +17,13 @@ use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, TexId, VIEW_H, VIEW_W};
 use crate::logo;
 
-const RUST: Color = [0.78, 0.36, 0.12, 1.0];
-const RUST_HI: Color = [0.93, 0.50, 0.20, 1.0];
+/// The green of the logo's bar: buttons, bars and sizes.
+const GREEN: Color = [0.16, 0.56, 0.09, 1.0];
+const GREEN_HI: Color = [0.42, 0.84, 0.22, 1.0];
 const STEEL: Color = [0.80, 0.81, 0.84, 1.0];
-const DIM: Color = [0.62, 0.58, 0.55, 1.0];
+const DIM: Color = [0.68, 0.76, 0.84, 1.0];
 const ERROR: Color = [1.0, 0.45, 0.38, 1.0];
-const HINT: Color = [0.5, 0.46, 0.43, 1.0];
+const HINT: Color = [0.56, 0.66, 0.75, 1.0];
 /// The Funkin' release this port is based on.
 pub const BASED_ON: &str = crate::BASED_ON;
 
@@ -44,11 +45,11 @@ const CONTENTS: &[(&str, &str, &str)] = &[
 /// worked out from that list.
 const PSYCH_ROW: (&str, &str) = (
     "From Psych Engine, for Psych mods",
-    "Its dialogue box (speech bubble, sounds, Boyfriend's and Girlfriend's portraits), event icon, and its note skins (Default, Future, Chip: Hurt Notes, Quant Notes, Options > Note Skin).",
+    "Its dialogue box, event icon and note skins (Default, Future, Chip), which Psych mods use.",
 );
 
 /// The summary's box, and the height of each row in it.
-const SUMMARY_BOX: [f32; 4] = [140.0, 228.0, 1000.0, 306.0];
+const SUMMARY_BOX: [f32; 4] = [140.0, 228.0, 1000.0, 312.0];
 
 /// What comes from Psych Engine, in MB.
 fn psych_mb() -> f32 {
@@ -88,7 +89,7 @@ enum Phase {
 /// What the app should do after a frame.
 pub enum SetupAction {
     None,
-    /// Assets are packed and mounted at this path.
+    /// The game folder is ready at this path.
     Ready(PathBuf),
     Quit,
 }
@@ -372,22 +373,22 @@ impl SetupScreen {
     fn progress_bar(&self, gfx: &mut Gfx, frac: f32, y: f32) {
         let cx = VIEW_W / 2.0;
         let bar = [cx - 360.0, y, 720.0, 30.0];
-        gfx.rect(bar[0], bar[1], bar[2], bar[3], [0.12, 0.10, 0.09, 1.0]);
-        gfx.rect(bar[0] + 3.0, bar[1] + 3.0, (bar[2] - 6.0) * frac, bar[3] - 6.0, RUST);
+        gfx.rect(bar[0], bar[1], bar[2], bar[3], [0.02, 0.07, 0.14, 1.0]);
+        gfx.rect(bar[0] + 3.0, bar[1] + 3.0, (bar[2] - 6.0) * frac, bar[3] - 6.0, GREEN);
         // A moving sheen on the filled part.
         let sheen = ((self.time * 0.8).fract() * (bar[2] - 6.0) * frac).max(0.0);
-        gfx.rect(bar[0] + 3.0 + sheen, bar[1] + 3.0, 24.0f32.min((bar[2] - 6.0) * frac - sheen).max(0.0), bar[3] - 6.0, [1.0, 0.7, 0.45, 0.35]);
+        gfx.rect(bar[0] + 3.0 + sheen, bar[1] + 3.0, 24.0f32.min((bar[2] - 6.0) * frac - sheen).max(0.0), bar[3] - 6.0, [0.85, 1.0, 0.70, 0.35]);
         Self::frame_rect(gfx, bar, 2.0, [0.0, 0.0, 0.0, 0.7]);
     }
 
     pub fn draw(&self, gfx: &mut Gfx) {
-        gfx.begin([0.03, 0.02, 0.02, 1.0]);
+        gfx.begin([0.01, 0.05, 0.15, 1.0]);
         gfx.image(self.backdrop, [0.0, 0.0, 320.0, 180.0], 0.0, 0.0, VIEW_W, VIEW_H, [1.0; 4]);
 
         // Logo, gently bobbing in after launch; small while the licence is up.
         let k = (self.time / 0.6).min(1.0);
         let ease = 1.0 - (1.0 - k).powi(3);
-        let s = if matches!(self.phase, Phase::License { .. } | Phase::Summary) { 0.36 } else { 0.8 };
+        let s = if matches!(self.phase, Phase::License { .. } | Phase::Summary) { 0.33 } else { 0.8 };
         let (lw, lh) = (logo::LOGO_W as f32 * s, logo::LOGO_H as f32 * s);
         let bob = (self.time * 1.6).sin() * 4.0 * s;
         gfx.image(self.logo, [0.0, 0.0, logo::LOGO_W as f32, logo::LOGO_H as f32], (VIEW_W - lw) / 2.0, 6.0 - 30.0 * (1.0 - ease) + bob, lw, lh, [1.0, 1.0, 1.0, ease]);
@@ -418,7 +419,7 @@ impl SetupScreen {
                 self.text(gfx, false, "Enter: download    Esc: quit", cx, 660.0, 16.0, HINT);
             }
             Phase::Summary => {
-                self.text(gfx, true, "What gets downloaded", cx, 164.0, 30.0, STEEL);
+                self.text(gfx, true, "What gets downloaded", cx, 160.0, 30.0, STEEL);
                 self.text(
                     gfx,
                     false,
@@ -429,7 +430,7 @@ impl SetupScreen {
                     DIM,
                 );
                 let b = SUMMARY_BOX;
-                gfx.rect(b[0], b[1], b[2], b[3], [0.06, 0.05, 0.05, 0.92]);
+                gfx.rect(b[0], b[1], b[2], b[3], [0.0, 0.03, 0.08, 0.80]);
                 Self::frame_rect(gfx, b, 2.0, [0.0, 0.0, 0.0, 0.8]);
                 if let (Some(font), Some(bold)) = (self.font.as_ref(), self.bold.as_ref().or(self.font.as_ref())) {
                     let (left, right) = (b[0] + 24.0, b[0] + b[2] - 24.0);
@@ -439,7 +440,7 @@ impl SetupScreen {
                         let y = b[1] + 10.0 + i as f32 * SUMMARY_ROW;
                         bold.draw(gfx, what, left, y, 18.0, [0.92, 0.90, 0.88, 1.0]);
                         let w = font.width(gfx, size, 16.0);
-                        font.draw(gfx, size, right - w, y + 1.0, 16.0, RUST_HI);
+                        font.draw(gfx, size, right - w, y + 1.0, 16.0, GREEN_HI);
                         font.draw(gfx, why, left, y + 20.0, 15.0, DIM);
                     }
                 }
@@ -448,16 +449,16 @@ impl SetupScreen {
                     false,
                     "Why download? These files belong to The Funkin' Crew, so RM Engine can't come with them. They're checked as they arrive,",
                     cx,
-                    542.0,
+                    547.0,
                     15.0,
                     HINT,
                 );
                 self.text(
                     gfx,
                     false,
-                    "then packed into one file, assets.pak, next to RM Engine. No programs are downloaded and no account is needed.",
+                    "then converted into a folder called game, next to RM Engine. No programs are downloaded and no account is needed.",
                     cx,
-                    562.0,
+                    566.0,
                     15.0,
                     HINT,
                 );
@@ -491,7 +492,7 @@ impl SetupScreen {
                     HINT,
                 );
                 let b = LICENSE_BOX;
-                gfx.rect(b[0], b[1], b[2], b[3], [0.06, 0.05, 0.05, 0.92]);
+                gfx.rect(b[0], b[1], b[2], b[3], [0.0, 0.03, 0.08, 0.80]);
                 Self::frame_rect(gfx, b, 2.0, [0.0, 0.0, 0.0, 0.8]);
                 match text {
                     None => self.text(gfx, false, "Getting the licence from GitHub...", cx, b[1] + b[3] / 2.0 - 12.0, 18.0, DIM),
@@ -519,10 +520,10 @@ impl SetupScreen {
                         // Scroll bar.
                         if max > 0.0 {
                             let track = [b[0] + b[2] - 14.0, b[1] + 8.0, 6.0, b[3] - 16.0];
-                            gfx.rect(track[0], track[1], track[2], track[3], [0.2, 0.17, 0.16, 1.0]);
+                            gfx.rect(track[0], track[1], track[2], track[3], [0.07, 0.20, 0.33, 1.0]);
                             let h = (track[3] * visible / lines.len() as f32).max(24.0);
                             let y = track[1] + (track[3] - h) * (first as f32 / max);
-                            gfx.rect(track[0], y, track[2], h, RUST);
+                            gfx.rect(track[0], y, track[2], h, GREEN);
                         }
                     }
                 }
@@ -530,18 +531,18 @@ impl SetupScreen {
                 self.text(gfx, false, "Scroll: wheel or arrow keys    Enter: agree and download    Esc: back", cx, 646.0, 16.0, HINT);
             }
             Phase::Downloading { progress, speed, .. } => {
-                let packing = progress.is_some_and(|p| p.stage == Stage::Packing);
-                self.text(gfx, true, if packing { "Packing the game files" } else { "Downloading the game files" }, cx, 392.0, 34.0, STEEL);
+                let converting = progress.is_some_and(|p| p.stage == Stage::Converting);
+                self.text(gfx, true, if converting { "Setting up the game" } else { "Downloading the game files" }, cx, 392.0, 34.0, STEEL);
                 self.text(gfx, false, &format!("From github.com/{} (Funkin' v{})", download::REPO, download::ASSETS_VERSION), cx, 440.0, 19.0, DIM);
-                let note = if packing {
-                    "Everything goes into assets.pak next to RM Engine. Almost there."
+                let note = if converting {
+                    "The files are being converted into the game folder next to RM Engine. Almost there."
                 } else {
                     "You can close RM Engine at any time: next time, the download picks up where it stopped."
                 };
                 self.text(gfx, false, note, cx, 468.0, 20.0, DIM);
                 let frac = match progress {
                     Some(p) if p.stage == Stage::Downloading => p.bytes_done as f32 / p.bytes_total.max(1) as f32,
-                    Some(p) if p.stage == Stage::Packing => p.files_done as f32 / p.files_total.max(1) as f32,
+                    Some(p) if p.stage == Stage::Converting => p.files_done as f32 / p.files_total.max(1) as f32,
                     _ => 0.0,
                 };
                 self.progress_bar(gfx, frac.clamp(0.0, 1.0), 530.0);
@@ -558,7 +559,7 @@ impl SetupScreen {
                             }
                             s
                         }
-                        Stage::Packing => format!("{:.0}%   {} / {} files", frac * 100.0, p.files_done, p.files_total),
+                        Stage::Converting => format!("{:.0}%   {} / {} files", frac * 100.0, p.files_done, p.files_total),
                     },
                 };
                 self.text(gfx, false, &detail, cx, 574.0, 19.0, STEEL);
@@ -578,18 +579,18 @@ impl SetupScreen {
             let disabled = b == Button::Agree && !self.license_ready();
             let hot = hover == Some(b) && !disabled;
             let fill = match (primary, hot, disabled) {
-                (_, _, true) => [0.30, 0.22, 0.18, 1.0],
-                (true, true, _) => RUST_HI,
-                (true, false, _) => RUST,
-                (false, true, _) => [0.32, 0.27, 0.25, 1.0],
-                (false, false, _) => [0.20, 0.17, 0.16, 1.0],
+                (_, _, true) => [0.10, 0.22, 0.14, 1.0],
+                (true, true, _) => [0.24, 0.68, 0.14, 1.0],
+                (true, false, _) => GREEN,
+                (false, true, _) => [0.13, 0.32, 0.48, 1.0],
+                (false, false, _) => [0.07, 0.20, 0.33, 1.0],
             };
             gfx.rect(r[0], r[1], r[2], r[3], fill);
             Self::frame_rect(gfx, r, 2.0, [0.0, 0.0, 0.0, 0.6]);
             let size = if b == Button::Quit { 18.0 } else { 22.0 };
             let ty = r[1] + (r[3] - size * 1.33) / 2.0;
             let color = match (primary, disabled) {
-                (_, true) => [0.6, 0.5, 0.45, 1.0],
+                (_, true) => [0.50, 0.62, 0.52, 1.0],
                 (true, false) => [1.0, 0.97, 0.93, 1.0],
                 (false, false) => STEEL,
             };

@@ -99,20 +99,114 @@ pub fn is_psych_mod(dir: &Path) -> bool {
     if dir.join("_polymod_meta.json").is_file() {
         return false;
     }
-    dir.join("pack.json").is_file() || dir.join("weeks").is_dir() || (dir.join("characters").is_dir() && dir.join("stages").is_dir())
+    if dir.join("pack.json").is_file() || dir.join("weeks").is_dir() || (dir.join("characters").is_dir() && dir.join("stages").is_dir()) {
+        return true;
+    }
+    // Script-only mods (a global `scripts/*.lua`, custom events or note types).
+    let has_lua = |d: &str| fs::read_dir(dir.join(d)).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lua")))).unwrap_or(false);
+    has_lua("scripts") || has_lua("custom_events") || has_lua("custom_notetypes")
+}
+
+/// `pack.json` text with the trailing commas Psych's parser allows removed.
+pub fn tolerant_json(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}');
+    if serde_json::from_str::<Value>(text).is_ok() { text.to_owned() } else { strip_trailing_commas(text) }
 }
 
 /// `Paths.formatToSongPath`.
 pub fn song_path(name: &str) -> String {
-    let lower = name.trim().to_lowercase().replace(' ', "-");
-    lower.chars().filter(|c| !matches!(c, '~' | '&' | '\\' | ';' | ':' | '<' | '>' | '#' | '%' | '?' | '"' | '*' | '|' | '/' | '.' | ',' | '\'')).collect()
+    let dash = |c: char| if c.is_whitespace() || matches!(c, '~' | '&' | ';' | ':' | '<' | '>' | '#') { '-' } else { c };
+    // Psych drops the first seven; the rest can't be in a file name.
+    name.trim().to_lowercase().chars().map(dash).filter(|c| !matches!(c, '.' | ',' | '\'' | '"' | '%' | '?' | '!' | '\\' | '/' | '*' | '|')).collect()
 }
 
 /// Read a JSON file, tolerating a BOM and trailing commas Psych's parser allows.
 pub(crate) fn read_json(path: &Path) -> Option<Value> {
     let text = fs::read_to_string(path).ok()?;
+    parse_json(&text).ok()
+}
+
+/// JSON as loosely as Psych reads it: a BOM, comments, and trailing or missing commas.
+pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
     let text = text.trim_start_matches('\u{feff}');
-    serde_json::from_str(text).ok().or_else(|| serde_json::from_str(&strip_trailing_commas(text)).ok())
+    serde_json::from_str(text).or_else(|e| serde_json::from_str(&strip_trailing_commas(&add_missing_commas(&strip_comments(text)))).map_err(|_| e.to_string()))
+}
+
+/// A comma wherever one value ends and another starts without one.
+fn add_missing_commas(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut it = s.chars().peekable();
+    let mut ended = false;
+    while let Some(c) = it.next() {
+        if c.is_whitespace() {
+            out.push(c);
+            continue;
+        }
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '+' | '.' | '_');
+        if ended && (matches!(c, '"' | '{' | '[') || word(c)) {
+            out.push(',');
+        }
+        out.push(c);
+        ended = match c {
+            '"' => {
+                while let Some(c) = it.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(it.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+                true
+            }
+            '}' | ']' => true,
+            c if word(c) => {
+                while let Some(c) = it.next_if(|c| word(*c)) {
+                    out.push(c);
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+    out
+}
+
+/// JSON without `//` and `/* */` comments (Psych reads files that have them).
+fn strip_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = it.next() {
+        match (in_str, c, it.peek()) {
+            (true, '\\', _) => {
+                out.push(c);
+                out.extend(it.next());
+                continue;
+            }
+            (_, '"', _) => in_str = !in_str,
+            (false, '/', Some('/')) => {
+                while it.peek().is_some_and(|c| *c != '\n') {
+                    it.next();
+                }
+                continue;
+            }
+            (false, '/', Some('*')) => {
+                it.next();
+                let mut last = ' ';
+                for c in it.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn strip_trailing_commas(s: &str) -> String {
@@ -181,6 +275,22 @@ pub(crate) fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
+/// The names (no extension) of the files in a folder.
+fn stems(dir: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|e| Some(e.path().file_stem()?.to_string_lossy().into_owned())).collect()
+}
+
+/// A name as its file has it, capitals and all.
+fn real_case(name: &mut Option<String>, files: &[String]) {
+    let Some(n) = name else { return };
+    if !files.contains(n) {
+        if let Some(f) = files.iter().find(|f| f.to_lowercase() == n.to_lowercase()) {
+            *n = f.clone();
+        }
+    }
+}
+
 pub(crate) fn json_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)
         .into_iter()
@@ -209,9 +319,15 @@ pub(crate) struct Ctx<'a> {
     pub report: BTreeMap<&'static str, BTreeSet<String>>,
     /// The mod has Lua scripts: charts keep the events they might handle.
     pub lua_events: bool,
+    /// Its scripts move the camera: every section takes it back, as in Psych.
+    pub lua_camera: bool,
+    /// V-Slice events its scripts copy, which the engine has itself (see [`hscript::copied_events`]).
+    pub copied_events: BTreeSet<&'static str>,
     /// Characters whose sprite is one of Psych's own base-game sheets that the
     /// V-Slice game no longer has: the base game's own character stands in.
     pub stand_ins: HashMap<String, &'static str>,
+    /// Files made for the RM mod directly (converted scripts), at their RM place.
+    pub rm_writes: Vec<(String, Vec<u8>)>,
 }
 
 impl Ctx<'_> {
@@ -220,9 +336,38 @@ impl Ctx<'_> {
     }
 
     /// A base game file (`shared/images/x.png`, ...).
+    /// A base game file by its V-Slice path, found where the converted base game
+    /// (`game/`) keeps it now.
     pub fn base_file(&self, rel: &str) -> Option<PathBuf> {
         let p = self.base.join(rel);
-        funkin_core::vfs::is_file(&p).then_some(p)
+        if funkin_core::vfs::is_file(&p) {
+            return Some(p);
+        }
+        let l = rel.to_lowercase();
+        let moved = if let Some(id) = l.strip_prefix("data/characters/").and_then(|r| r.strip_suffix(".json")) {
+            Some(format!("characters/{id}/character.json"))
+        } else if let Some(r) = l.strip_prefix("data/levels/") {
+            Some(format!("weeks/{r}"))
+        } else if l.starts_with("music/") || l.starts_with("sounds/") || l.starts_with("images/") {
+            Some(format!("shared/{rel}"))
+        } else {
+            // `<library>/images/<key>` → the shared images, then by file name anywhere.
+            l.split_once("/images/").map(|(_, k)| format!("shared/images/{k}"))
+        };
+        if let Some(m) = moved {
+            let p = self.base.join(&m);
+            if funkin_core::vfs::is_file(&p) {
+                return Some(p);
+            }
+        }
+        // An image or sheet by its file name: a character's or stage's own art now.
+        if l.contains("images/") {
+            let name = l.rsplit('/').next().unwrap_or(&l).to_owned();
+            // (A character's sheet is no story menu prop that shares its name.)
+            let character = l.contains("images/characters/");
+            return base_index(self.base).get(&name).filter(|p| !character || p.starts_with(self.base.join("characters"))).cloned();
+        }
+        None
     }
 
     /// The Psych mod's image `key` with `ext`, if it has one.
@@ -245,6 +390,27 @@ impl Ctx<'_> {
     pub fn base_character(&self, id: &str) -> bool {
         self.base_file(&format!("data/characters/{id}.json")).is_some()
     }
+}
+
+/// The converted base game's files by file name (lower case), characters' and
+/// stages' own first. Built once per base folder.
+fn base_index(base: &Path) -> HashMap<String, PathBuf> {
+    static CACHE: Mutex<Option<(PathBuf, HashMap<String, PathBuf>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((b, m)) = c.as_ref() {
+        if b == base {
+            return m.clone();
+        }
+    }
+    let mut files: Vec<String> = walk(base);
+    files.sort_by_key(|f| (!(f.starts_with("characters/") || f.starts_with("stages/")), f.clone()));
+    let mut m = HashMap::new();
+    for f in files {
+        let name = f.rsplit('/').next().unwrap_or(&f).to_lowercase();
+        m.entry(name).or_insert_with(|| base.join(&f));
+    }
+    *c = Some((base.to_owned(), m.clone()));
+    m
 }
 
 /// The base-game character drawn by one of Psych's own base sheets
@@ -271,6 +437,8 @@ pub(crate) fn psych_base_sheet(image: &str) -> Option<&'static str> {
         "spirit" => "spirit",
         "tankmancaptain" => "tankman",
         "bfandgf" => "bf-holding-gf",
+        "darnell" => "darnell",
+        "nene" => "nene",
         _ => return None,
     })
 }
@@ -282,7 +450,11 @@ pub(crate) fn base_alias(id: &str) -> Option<&'static str> {
         "gf" | "girlfriend" => "gf",
         "dad" => "dad",
         "pico" => "pico",
-        "pico-player" | "pico-playable" => "pico-playable",
+        "pico-player" | "pico-playable" | "pico-dead" => "pico-playable",
+        // Game over characters: the living one has the death animations here.
+        "bf-dead" => "bf",
+        "bf-pixel-dead" => "bf-pixel",
+        "bf-holding-gf-dead" => "bf-holding-gf",
         "spooky" => "spooky",
         "mom" | "mom-car" => "mom-car",
         "monster" => "monster",
@@ -317,7 +489,10 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         dst_name = format!("{folder} (RM Engine {n})");
         n += 1;
     }
-    let tmp = parent.join(format!(".{dst_name}.converting"));
+    // Psych's data is read into the engine's in-memory shapes and staged here,
+    // then laid out as an RM mod (one folder per song, character and stage)
+    // with Psych's defaults, by the same writer the base game goes through.
+    let tmp = parent.join(format!(".{dst_name}.staging"));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut ctx = Ctx {
@@ -329,24 +504,36 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         characters: BTreeMap::new(),
         report: BTreeMap::new(),
         lua_events: false,
+        lua_camera: false,
+        copied_events: Default::default(),
         stand_ins: HashMap::new(),
+        rm_writes: vec![],
     };
-    let result = run(&mut ctx, pack.as_ref(), progress);
-    match result {
-        Ok(mut outcome) => {
-            let dst = parent.join(&dst_name);
-            fs::rename(&tmp, &dst).map_err(|e| {
-                let _ = fs::remove_dir_all(&tmp);
-                format!("{}: {e}", dst.display())
-            })?;
-            outcome.dir = dst;
-            Ok(outcome)
+    let result = run(&mut ctx, pack.as_ref(), progress).and_then(|mut outcome| {
+        progress.set("Laying out the RM mod");
+        let dst = parent.join(&dst_name);
+        let meta = read_json(&tmp.join("_polymod_meta.json")).unwrap_or_else(|| serde_json::json!({ "title": title }));
+        // `runsGlobally`: the mod's `scripts/` run in every song, not only its own.
+        let everywhere = pack.as_ref().and_then(|p| p.get("runsGlobally")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut info = serde_json::json!({
+            "id": folder,
+            "title": meta.get("title").cloned().unwrap_or(Value::Null),
+            "description": meta.get("description").cloned().unwrap_or(Value::Null),
+            "version": "1.0.0",
+            "converted_from": "psych",
+            "scripts_run_in": if everywhere { "every_song" } else { "own_songs" },
+            "converted_by": format!("RM Engine {}", env!("CARGO_PKG_VERSION")),
+        });
+        crate::rm_mod::mark(&mut info);
+        let report = funkin_assets::convert::convert_mod_tree(&tmp, None, Some(base), &dst, funkin_core::rmformat::Source::Psych, &info, &[], &ctx.rm_writes, |_| {}).map_err(|e| format!("{}: {e}", dst.display()))?;
+        for n in report.notes {
+            outcome.notes.push(format!("Layout: {n}"));
         }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp);
-            Err(e)
-        }
-    }
+        outcome.dir = dst;
+        Ok(outcome)
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    result
 }
 
 fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outcome, String> {
@@ -412,11 +599,26 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
 
     // Read every chart to learn which characters and stages are used, and how.
     progress.set("Reading charts");
+    let character_names = stems(&src.join("characters"));
+    let stage_names = stems(&src.join("stages"));
     let mut songs = vec![];
     for dir in &song_dirs {
         let id = dir.file_name().unwrap().to_string_lossy().to_lowercase();
-        match chart::read_song(dir, &id) {
-            Ok(s) => songs.push(s),
+        match chart::read_song(dir, &id, song_diffs.get(&song_path(&id)).map(Vec::as_slice)) {
+            Ok(mut s) => {
+                // Windows takes `alley` for `Alley.json`, and so do Psych's mods.
+                for c in std::iter::once(&mut s.reference).chain(s.charts.iter_mut().map(|(_, c)| c)) {
+                    for name in [&mut c.player1, &mut c.player2, &mut c.gf] {
+                        real_case(name, &character_names);
+                    }
+                    real_case(&mut c.stage, &stage_names);
+                }
+                let (r, who) = (&s.reference, |c: &chart::PsychChart| (c.player1.clone(), c.player2.clone(), c.gf.clone(), c.stage.clone()));
+                if let Some((d, _)) = s.charts.iter().find(|(_, c)| who(c) != who(r)) {
+                    ctx.note("Songs", format!("{id}: \"{d}\" has other characters or another stage than the rest; the song keeps one set for all difficulties"));
+                }
+                songs.push(s);
+            }
             Err(e) => ctx.note("Skipped", format!("song {id}: {e}")),
         }
         // Psych dialogue files (`startDialogue('dialogue')` reads `data/<song>/dialogue.json`):
@@ -432,7 +634,29 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     let lua_scripts = lua::find(src, &songs);
     let hx_scripts = lua::find_ext(src, &songs, ".hx");
     ctx.lua_events = !lua_scripts.is_empty() || !hx_scripts.is_empty();
+    ctx.lua_camera = lua_scripts.iter().chain(&hx_scripts).any(|(rel, _)| {
+        let text = String::from_utf8_lossy(&std::fs::read(src.join(rel)).unwrap_or_default()).into_owned();
+        ["cameraSetTarget", "camFollow", "Camera Follow Pos", "moveCamera", "onMoveCamera"].iter().any(|w| text.contains(w))
+    });
+    ctx.copied_events = hx_scripts.iter().flat_map(|(rel, _)| hscript::copied_events(&String::from_utf8_lossy(&fs::read(src.join(rel)).unwrap_or_default()))).copied().collect();
     progress.add_total(lua_scripts.len());
+    // Text files the scripts read (`getTextFromFile`), at the same place in the mod.
+    let reads_text = lua_scripts.iter().any(|(rel, _)| {
+        let text = String::from_utf8_lossy(&fs::read(src.join(rel)).unwrap_or_default()).into_owned();
+        ["getTextFromFile", "File.getContent"].iter().any(|w| text.contains(w))
+    });
+    if reads_text {
+        let own = ["characters", "stages", "scripts", "shaders", "custom_events", "custom_notetypes"];
+        for e in fs::read_dir(src).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+            let dir = e.file_name().to_string_lossy().into_owned();
+            if copy_dirs.contains(&dir.as_str()) || own.contains(&dir.as_str()) || dir.starts_with('.') {
+                continue;
+            }
+            for rel in walk(&e.path()).into_iter().filter(|r| r.to_lowercase().ends_with(".txt") && !r.to_lowercase().ends_with("readme.txt")) {
+                copy_file(&e.path().join(&rel), &ctx.out.join(&dir).join(&rel))?;
+            }
+        }
+    }
     let mut roles: HashMap<String, BTreeMap<Role, usize>> = HashMap::new();
     for s in &songs {
         let r = &s.reference;
@@ -443,7 +667,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
                 *roles.entry(v2.trim().to_owned()).or_default().entry(role).or_default() += 1;
             }
         }
-        for (c, role) in [(&r.player1, Role::Player), (&r.player2, Role::Opponent), (&r.gf, Role::Girlfriend)] {
+        for (c, role) in [(&r.player1, Role::Player), (&r.player2, Role::Opponent), (&r.gf, Role::Girlfriend), (&r.game_over[0], Role::Player)] {
             if let Some(c) = c {
                 *roles.entry(c.clone()).or_default().entry(role).or_default() += 1;
             }
@@ -462,15 +686,25 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     for (id, path) in &chars {
         match read_json(path) {
             Some(json) => {
-                let role = roles.get(id).and_then(|m| m.iter().max_by_key(|(_, n)| **n).map(|(r, _)| *r));
+                let role = roles.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)).map(|(_, m)| m).and_then(|m| m.iter().max_by_key(|(_, n)| **n).map(|(r, _)| *r));
                 if let Err(e) = character::convert(ctx, id, &json, role) {
                     // Psych's own sheet for a base character, gone from V-Slice:
                     // that character as the base game has it now.
                     let img = json.get("image").and_then(|v| v.as_str()).unwrap_or("").split(',').next().unwrap_or("").to_owned();
                     match psych_base_sheet(&img).filter(|b| ctx.base_character(b)) {
                         Some(b) => {
+                            // Pico has a character of his own for playing as.
+                            let b = if b == "pico" && role == Some(Role::Player) { "pico-playable" } else { b };
                             ctx.note("Characters", format!("{id}: uses Psych's old \"{img}\" sheet; the base game's {b} stands in"));
-                            ctx.stand_ins.insert(id.to_owned(), b);
+                            match character::moved_stand_in(ctx, id, &json, &img, b, role) {
+                                Some(c) => {
+                                    ctx.rm_writes.push((format!("characters/{id}/character.json"), c));
+                                    ctx.characters.insert(id.to_owned(), character::Converted::read(&json));
+                                }
+                                None => {
+                                    ctx.stand_ins.insert(id.to_owned(), b);
+                                }
+                            }
                         }
                         None => ctx.note("Characters", format!("{id}: {e}")),
                     }
@@ -513,7 +747,13 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
                 (id.to_owned(), px)
             }
         };
-        let display = song_names.get(&s.id).map(String::as_str);
+        // The chart's name when it's the same song better written: a week may
+        // only have the folder's (`safety-lullaby`), and scripts go by the chart's.
+        let own = s.reference.name.trim();
+        let display = song_names.get(&s.id).map(String::as_str).map(|w| {
+            let plain = |n: &str| !n.contains(' ') && (n.contains('-') || n.to_lowercase() == n);
+            if song_path(own) == song_path(w) && plain(w) && !plain(own) { own } else { w }
+        });
         let diffs = song_diffs.get(&s.id).cloned();
         match chart::write_song(ctx, s, display, diffs, [&player, &gf, &opponent], &stage_id, pixel) {
             Ok(()) => converted_songs.push(s.id.clone()),
@@ -537,10 +777,13 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         }
         progress.tick();
     }
-    // Freeplay lists the songs of levels, so songs without a week get a hidden one.
+    // Every song needs a level, so songs without a week get a hidden one.
     let loose: Vec<String> = converted_songs.iter().filter(|s| !in_levels.contains(*s)).cloned().collect();
     if !loose.is_empty() {
-        menus::hidden_level(ctx, &loose)?;
+        menus::hidden_level(ctx, &loose, in_levels.is_empty())?;
+        if !in_levels.is_empty() {
+            ctx.note("Songs", format!("in no week, so not in freeplay (as in Psych): {}", loose.join(", ")));
+        }
     }
 
     progress.set("Translating Lua scripts");
@@ -566,9 +809,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     menus::pixel_icons(ctx, &converted_songs);
     progress.tick();
 
-    // Polymod metadata. (`runsGlobally`: the mod's `scripts/` run in every
-    // song, not only its own.)
-    let runs_globally = pack.as_ref().and_then(|p| p.get("runsGlobally")).and_then(|v| v.as_bool()).unwrap_or(false);
+    // Polymod metadata.
     let desc = pack.and_then(|p| p.get("description")).map(text).unwrap_or_default();
     let mut meta = serde_json::json!({
         "title": ctx.title.clone(),
@@ -576,7 +817,6 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         "api_version": crate::setup_screen::BASED_ON,
         "mod_version": "1.0.0",
         "license": "",
-        "psych_runs_globally": runs_globally,
     });
     crate::rm_mod::mark(&mut meta);
     write_json(&ctx.out.join("_polymod_meta.json"), &meta)?;
@@ -607,6 +847,10 @@ pub(crate) fn resolve_character(ctx: &mut Ctx, id: Option<&str>, role: Role) -> 
     if ctx.characters.contains_key(id) {
         return id.to_owned();
     }
+    // Windows finds `QT.json` as `qt.json` too.
+    if let Some(own) = ctx.characters.keys().find(|k| k.eq_ignore_ascii_case(id)) {
+        return own.clone();
+    }
     if let Some(b) = ctx.stand_ins.get(id) {
         return (*b).to_owned();
     }
@@ -624,9 +868,10 @@ pub(crate) fn resolve_character(ctx: &mut Ctx, id: Option<&str>, role: Role) -> 
 fn write_report(ctx: &Ctx, o: &Outcome) -> Result<(), String> {
     let mut s = format!(
         "Converted from the Psych Engine mod \"{}\" by RM Engine.\n\n{} songs, {} characters, {} stages, {} story weeks, {} Lua scripts.\n\n\
-         Lua scripts are translated to Mixtape (scripts/psych/); what they use that RM Engine\n\
-         doesn't do yet is listed below and skipped when they run. HScript scripts\n\
-         are not converted: the songs play without them.\n",
+         Lua scripts are translated to the Mixtape API, next to what they belong to\n\
+         (songs/, stages/, characters/, events/, notes/, shared/scripts/). Anything\n\
+         they use that RM Engine has no name for yet is listed below; those lines\n\
+         are left as comments in the scripts.\n",
         ctx.title, o.songs, o.characters, o.stages, o.weeks, o.scripts
     );
     for (section, lines) in &ctx.report {
@@ -646,6 +891,7 @@ mod tests {
     fn song_paths_match_psych() {
         assert_eq!(song_path("Pissy Rivals"), "pissy-rivals");
         assert_eq!(song_path("Tutorial Remix?"), "tutorial-remix");
+        assert_eq!(song_path("scene 4ever! :3"), "scene-4ever--3");
     }
 
     #[test]

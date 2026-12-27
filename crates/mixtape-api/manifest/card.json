@@ -1,0 +1,19 @@
+{
+  "namespace": "card",
+  "doc": "Freeplay's backing card (behind the DJ), for a character's own script (`//! freeplay-card: <character>` at the top).",
+  "items": [
+    {"name": "back", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The coloured panel.", "from": {"vslice": ["pinkBack"]}},
+    {"name": "bar", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The bar across it.", "from": {"vslice": ["orangeBackShit"]}},
+    {"name": "bar_left", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The bar's left end.", "from": {"vslice": ["alsoOrangeLOL"]}},
+    {"name": "confirm_glow", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The glow when a song is picked.", "from": {"vslice": ["confirmGlow"]}},
+    {"name": "confirm_glow2", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The glow behind that.", "from": {"vslice": ["confirmGlow2"]}},
+    {"name": "text_glow", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The glowing text.", "from": {"vslice": ["confirmTextGlow"]}},
+    {"name": "yeah_text", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The \"yeah\" text.", "from": {"vslice": ["backingTextYeah"]}},
+    {"name": "flash", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The flash over the panel.", "from": {"vslice": ["cardGlow"]}},
+    {"name": "backing", "kind": "field", "type": "sprite", "read_only": true, "status": "native", "doc": "The picture behind the card.", "from": {"vslice": ["instance.backingImage"]}},
+    {"name": "add", "kind": "fn", "args": [{"name": "object", "type": "sprite | text"}], "status": "native", "doc": "Put something on the card.", "from": {"vslice": ["add"]}},
+    {"name": "remove", "kind": "fn", "args": [{"name": "object", "type": "sprite | text"}], "status": "native", "doc": "Take it off.", "from": {"vslice": ["remove"]}},
+    {"name": "on_close", "kind": "fn", "args": [{"name": "objects", "type": "[..]"}, {"name": "to", "type": "#{ x?, y?, time? }"}], "status": "native", "doc": "Where these go when Freeplay closes.", "from": {"vslice": ["exitMovers.set"]}},
+    {"name": "on_char_select", "kind": "fn", "args": [{"name": "objects", "type": "[..]"}, {"name": "by", "type": "#{ by_y?, time? }"}], "status": "native", "doc": "How far these rise on the way to character select (and drop on the way back).", "from": {"vslice": ["exitMoversCharSel.set"]}}
+  ]
+}
