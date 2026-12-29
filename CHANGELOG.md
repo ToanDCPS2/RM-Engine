@@ -12,7 +12,9 @@ fixes that came from playing Psych Engine mods from start to finish. This is sti
 - **Convert your Psych mods again.** Most of the fixes below are made while a mod is converted, so a copy converted by
   0.7.0 keeps its old problems. Convert the original again in the launcher or the mods menu. Your saves carry over as long as
   the mod's folder keeps its name.
-- **Setup doesn't run again** if you're coming from 0.7.0: keep your `game/` folder. Your settings and scores carry over too.
+- **Setup only runs when there's no `game/` folder next to the program.** If you unpack 0.7.1 into a new folder, move your
+  old `game/` and `mods/` folders into it first, or setup will download the game again. The launcher's Update button keeps
+  them where they are. Your settings and scores carry over either way.
 - **The launcher's Update button only replaces the program.** The example mod's new 3D stage and characters come with the
   full download.
 
