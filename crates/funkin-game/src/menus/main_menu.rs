@@ -166,7 +166,7 @@ impl MainMenu {
             }
             KeyCode::Escape | KeyCode::Backspace => {
                 sfx(&self.cancel_sfx, 1.0);
-                return MenuAction::ToTitle;
+                return MenuAction::ToLauncher;
             }
             _ => {}
         }

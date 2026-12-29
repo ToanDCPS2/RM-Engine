@@ -63,6 +63,15 @@ fn corpus() {
 }
 
 #[test]
+fn a_changed_psych_variable_starts_as_psych_set_it() {
+    let src = "function onCreate()\n\tif not seenCutscene then\n\t\tsetPropertyFromClass('PlayState','seenCutscene',true)\n\tend\nend\nfunction onUpdate()\n\tseenCutscene = true\n\tdacount = 1\nend\n";
+    let t = translate(src, "data/deck/script.lua", &Scope::Song("deck".into())).unwrap();
+    assert!(t.tape.contains("let mut seenCutscene = song.seen_cutscene;"), "{}", t.tape);
+    assert!(t.tape.contains("let mut dacount = none;"), "{}", t.tape);
+    assert!(!t.tape.contains("song.seen_cutscene = "), "{}", t.tape);
+}
+
+#[test]
 fn pissy_rivals_scripts_translate() {
     let drain = "function opponentNoteHit()\n       health = getProperty('health')\n    if getProperty('health') > 0.01 then\n       setProperty('health', health- 0.01);\n\tend\nend\n";
     let t = translate(drain, "data/pissy-rivals/script.lua", &Scope::Song("pissy-rivals".into())).unwrap();
@@ -101,7 +110,7 @@ fn psych_calls_become_mixtape_api() {
         "stage.add(find(\"bg\"), #{ front: false });",
         "find(\"bg\").scale_x = 2;",
         "tween.to(player, #{ alpha: 0 }, 1.5, #{ ease: ease.quad_out, name: \"fade\"",
-        "timer.every(2, 1, |i|",
+        "timer.every(2, 1, |nth_|",
         "find(\"bg\").below(opponent);",
         "(stats.accuracy >= 0.9 && stats.accuracy < 1.0)",
         "song.beat",
@@ -359,4 +368,314 @@ fn haxe_inside_a_script() {
     // One that can't be said is left out whole, and reported.
     let t = translate("function onCreate()\n runHaxeCode('var v = new FlxVideo(); v.play();')\nend\n", "scripts/s.lua", &Scope::Global).unwrap();
     assert!(!t.unsupported.is_empty());
+}
+
+/// A plain number is a place in the list of what's shown, not a depth.
+#[test]
+fn object_order_by_number() {
+    let t = translate("function onCreate()\n setObjectOrder('a', 20)\n setObjectOrder('b', getObjectOrder('a'))\nend\n", "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains(".place(20)") && t.tape.contains(".below("), "{}", t.tape);
+}
+
+/// The vocals taken over by a script: their length and time are milliseconds.
+#[test]
+fn haxe_vocals_and_icon() {
+    let src = r#"
+function onCreate()
+    runHaxeCode([[
+        var i:HealthIcon = new HealthIcon('gator', false);
+        game.add(i);
+        setVar("gatorIcon", i);
+        var v = game.vocals;
+        setVar("Mine", v);
+    ]])
+end
+function onStepHit()
+    runHaxeCode([[ if (Conductor.songPosition <= getVar("Mine").length) getVar("Mine").play(); ]])
+    if getProperty('Mine.time') > 5 then debugPrint('x') end
+end
+"#;
+    let t = translate(src, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains("sprite.icon(\"gator\")") && t.tape.contains(".length * 1000.0") && t.tape.contains("(find(\"Mine\").time * 1000.0)") && !t.tape.contains("len()"), "{}", t.tape);
+}
+
+/// Another script's own variable, not a shared one.
+#[test]
+fn another_scripts_global() {
+    let src = "function onCreate()\n setGlobalFromScript('scripts/Cam', 'Zoom', 0.5)\n if getGlobalFromScript('scripts/Cam', 'Zoom') == 1 then x = 1 end\nend\n";
+    let t = translate(src, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains("scripts.set_in(\"scripts/Cam\", \"Zoom\", 0.5)") && t.tape.contains("scripts.get_in(\"scripts/Cam\", \"Zoom\")"), "{}", t.tape);
+}
+
+/// A song name the mod sets itself is the one shown.
+#[test]
+fn song_name_from_the_mod() {
+    let show = "function onUpdate()\n setTextString('T', '- '..getProperty('songName')..' -')\nend\n";
+    let own = format!("function Set(n)\n runHaxeCode(\"setVar('songName','\"..n..\"')\")\nend\n{show}");
+    let t = translate(&own, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains("shared.get(\"songName\", song.title)"), "{}", t.tape);
+    let t = translate(show, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains("song.title") && !t.tape.contains("shared.get"), "{}", t.tape);
+}
+
+/// Notes still to come are found, changed and taken away by their place; the
+/// size of pixel arrows is what `onCreate` leaves.
+#[test]
+fn notes_still_to_come() {
+    let lua = "function onCreate()\n setPropertyFromClass('PlayState','daPixelZoom',3)\n for i=0,getProperty('unspawnNotes.length')-1 do\n  if getPropertyFromGroup('unspawnNotes',i,'noteType')=='x' then removeFromGroup('unspawnNotes',i) end\n end\n setPropertyFromGroup('strumLineNotes',0,'downScroll',true)\nend\nfunction onSongStart()\n setPropertyFromClass('PlayState','daPixelZoom',6)\nend\n";
+    let t = translate(lua, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+    for s in ["strum.pixel_size = 3", "strum.coming_count", "strum.remove(strum.coming(i))", ".downscroll = true"] {
+        assert!(t.tape.contains(s), "{s}: {}", t.tape);
+    }
+    assert!(!t.tape.contains("strum.pixel_size = 6"), "{}", t.tape);
+}
+
+/// A character class the Lua picks: `Boyfriend` faces the player's way.
+#[test]
+fn character_class_by_name() {
+    let lua = "function Make(t)\n local c='Boyfriend'\n if t=='DAD' then c='Character' end\n runHaxeCode([[\n var C:]]..c..[[;\n C = new ]]..c..[[(1,2,'x');\n game.add(C);\n setVar('m',C);\n ]])\nend\n";
+    let t = translate(lua, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("player: (") && t.tape.contains("== \"Boyfriend\""), "{:?}\n{}", t.unsupported, t.tape);
+}
+
+/// Whose icon shows, and characters' health bar colours.
+#[test]
+fn icon_name_and_health_colors() {
+    let lua = "function onUpdate()\n if getProperty('iconP1.char')=='alexis' then\n  local r=getProperty('dad.healthColorArray[0]')\n  local a=getProperty('Alexis.healthColorArray')\n  setHealthBarColors(r,a[1])\n end\nend\n";
+    let t = translate(lua, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+    for s in ["hud.icon_player.icon", "opponent.health_color[0]", "numbered("] {
+        assert!(t.tape.contains(s), "{s}: {}", t.tape);
+    }
+}
+
+/// A mistake of the mod's own is reported, not changed.
+#[test]
+fn a_mods_own_mistakes() {
+    let lua = "function onCreate()\n setProperty('my-icon.y',20)\nend\nfunction onUpdate()\n setProperty('my-icon.x', getProperty(\"iconP1.x\"))\nend\n";
+    let t = translate(lua, "stages/s.lua", &Scope::Global).unwrap();
+    assert_eq!(t.mod_bugs.len(), 1, "{:?}", t.mod_bugs);
+    assert!(t.tape.contains("find(\"my-icon\").y = 20"), "{}", t.tape);
+    // One that asks which way the notes scroll is fine.
+    let ok = lua.replace("setProperty('my-icon.y',20)", "if downscroll then setProperty('my-icon.y',20) end");
+    assert!(translate(&ok, "stages/s.lua", &Scope::Global).unwrap().mod_bugs.is_empty());
+}
+
+/// hxCodec's player, set up over several lines, is one call.
+#[test]
+fn haxe_video_player() {
+    let whole = "function Play(name)\n runHaxeCode([[\n var filepath:String = Paths.video(\"]]..name..[[\");\n var video:MP4Handler = new MP4Handler();\n video.playVideo(filepath);\n video.finishCallback = function()\n {\n\n game.callOnLuas(\"onFinishedVideo\",[\"]]..name..[[\"]);\n return;\n }\n ]])\nend\n";
+    let t = translate(whole, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("video.play(") && t.tape.contains("done:"), "{:?}\n{}", t.unsupported, t.tape);
+    let sprite = "function Make(tag,x,y,name)\n runHaxeCode([[\n var filepath:String = Paths.video(\"]]..name..[[\");\n var Video:MP4Handler = new MP4Handler();\n Video.playVideo(filepath);\n Video.alpha=0;\n setVar(\"]]..tag..[[\"+\"Video\",Video);\n Video.readyCallback = function()\n {\n Video.volume=0;\n var VideoSprite:FlxSprite= new FlxSprite(]]..x..[[,]]..y..[[).loadGraphic(Video.bitmapData);\n game.add(VideoSprite);\n setVar(\"]]..tag..[[\",VideoSprite);\n }\n Video.finishCallback = function()\n {\n game.callOnLuas(\"onFinishedSpriteVideo\",[\"]]..tag..[[\",\"]]..name..[[\"]);\n return;\n }\n ]])\nend\n";
+    let t = translate(sprite, "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("video.sprite(") && t.tape.contains("volume:"), "{:?}\n{}", t.unsupported, t.tape);
+}
+
+/// Notes a script takes out and lets drift from the receptors are the engine's
+/// own flying ones; reversed plays and frame counts come through.
+#[test]
+fn notes_that_fly_out() {
+    let lua = "function onSpawnNote(id, d, noteType, sus)\n if noteType == 'Drift' then\n  runHaxeCode([[ game.notes.remove(note, true); note.visible = false; getVar('Away').insert(0, note); ]])\n end\nend\nfunction onUpdatePost()\n gap = getSongPosition() - getProperty('Away.members[0].' .. 'strumTime')\n setProperty('Away.members[0].' .. 'visible', true)\nend\n";
+    // (Written through a helper, as scripts do.)
+    let lua = lua.replace("getProperty('Away.members[0].' .. 'strumTime')", "Get(0, 'strumTime')").replace("setProperty('Away.members[0].' .. 'visible', true)", "Set(0, 'visible', true)");
+    let t = translate(&lua, "custom_notetypes/Drift.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("\"flies_out\", true") && t.tape.contains("\"Drift\""), "{:?}\n{}", t.unsupported, t.tape);
+
+    let t = translate("function onCreate()\n playAnim('dad', 'spin', true, true)\n x = getProperty('dad.animation.curAnim.numFrames') / 24\nend\n", "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("force: true, reverse: true") && t.tape.contains("opponent.frame_count"), "{:?}\n{}", t.unsupported, t.tape);
+}
+
+/// A tag only known while running may be a character's: placed by its edge, as Psych does.
+#[test]
+fn places_by_tag() {
+    let t = translate("function Put(tag, x)\n setProperty(tag..'.x', x)\n setProperty('bg.x', getProperty(tag..'.y'))\nend\nfunction onCreate()\n Put('dad', -300)\nend\n", "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.tape.contains("put_edge(find(text_of(tag)), \"x\", x)") && t.tape.contains("find(\"bg\").x = edge_of(find(text_of(tag)), \"y\")"), "{}", t.tape);
+}
+
+/// A camera the script made and keeps zooms like the others.
+#[test]
+fn a_cameras_zoom_by_tag() {
+    let t = translate("function onUpdate()\n setProperty('NoteCam.zoom', getProperty('camHUD.zoom'))\nend\n", "scripts/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("find(\"NoteCam\").zoom = cam.hud.zoom"), "{:?}\n{}", t.unsupported, t.tape);
+}
+
+/// Both strumlines moved to a camera of the script's.
+#[test]
+fn strumlines_on_a_camera() {
+    let t = translate("function onCreatePost()\n runHaxeCode([[ game.strumLineNotes.camera = getVar('CamStrum'); ]])\nend\n", "stages/s.lua", &Scope::Global).unwrap();
+    assert!(t.unsupported.is_empty() && t.tape.contains("strums_camera(shared.get(\"CamStrum\""), "{:?}\n{}", t.unsupported, t.tape);
+}
+
+/// How solid a flash is: kept for a mod of Psych 0.6, as it was there.
+#[test]
+fn see_through_flashes() {
+    let new = "function onCreate()\n cameraFlash('game', '0x6CFC0000', 0.5)\nend\n";
+    let old = format!("{new}function onDestroy()\n setPropertyFromClass('GameOverSubstate', 'characterName', 'bf')\nend\n");
+    assert!(translate(new, "scripts/s.lua", &Scope::Global).unwrap().tape.contains("\"0x6CFC0000\""));
+    assert!(translate(&old, "scripts/s.lua", &Scope::Global).unwrap().tape.contains("color: \"#6CFC0000\""));
+}
+
+/// A pop-up screen with a camera of its own.
+#[test]
+fn a_screens_camera() {
+    let src = "function onCustomSubstateCreate(name)\n runHaxeCode([[\n  var c:FlxCamera = new FlxCamera(-25,-25,FlxG.width+50,FlxG.height+50);\n  FlxG.cameras.add(c,false);\n  CustomSubstate.instance.camera=c;\n ]])\nend\n";
+    let t = translate(src, "scripts/s.lua", &Scope::Global).unwrap().tape;
+    assert!(t.contains("screen.camera = c;"), "{t}");
+}
+
+/// A timer's count and name may use the script's own `i`.
+#[test]
+fn timers_counted_by_i() {
+    let t = translate("function onCreate()\n for i=1,3 do\n  runTimer('a'..i, 0.4, 4-i)\n end\nend\n", "scripts/s.lua", &Scope::Global).unwrap().tape;
+    assert!(t.contains("(4 - i), timer_done((\"a\"") && t.contains("loops - nth - 1"), "{t}");
+}
+
+/// Psych's size of a character is the whole of it, not times its file's.
+#[test]
+fn a_characters_scale() {
+    let t = translate("function onCreatePost()\n scaleObject('boyfriend', 1.5, 1.5)\n scaleObject('dad', 2, 2, false)\nend\n", "scripts/s.lua", &Scope::Global).unwrap().tape;
+    assert!(t.contains("scale_actor(player, 1.5, 1.5, true)") && t.contains("scale_actor(opponent, 2, 2, false)") && t.contains("fn scale_actor("), "{t}");
+}
+
+/// A lane of the mod's own: its arrow a sprite, its notes moved into it.
+#[test]
+fn a_lane_of_its_own() {
+    let src = r#"function onCreatePost()
+ setPropertyFromGroup('unspawnNotes', 0, 'noteData', 4)
+ runHaxeCode([[
+  var N:Note=game.unspawnNotes[]]..0 ..[[];
+  if(N.prevNote != null){ if(N.prevNote.isSustainNote){ N.prevNote.animation.play('hold',true); } }
+  var s:StrumNote = new StrumNote(0, 50, 4, 1);
+  s.frames = Paths.getSparrowAtlas('bar');
+  s.animation.addByPrefix('static', 'bar0');
+  s.updateHitbox();
+  s.playAnim('static', true);
+  game.playerStrums.add(s);
+  s.downScroll = ClientPrefs.downScroll;
+  game.strumLineNotes.add(s);
+  setVar("Bar", s);
+ ]])
+end
+function onUpdate()
+ if keyPressed('space') then debugPrint('held') end
+end
+"#;
+    let t = translate(src, "scripts/s.lua", &Scope::Global).unwrap();
+    for has in ["strum.coming(0)", ".prev.is_trail", "strum_sprite(0, 50)", "strum.player.add_lane(s, #{ key: \"space\" })", "input.key(\"space\")"] {
+        assert!(t.tape.contains(has), "{has}\n{:?}\n{}", t.unsupported, t.tape);
+    }
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+}
+
+#[test]
+fn notes_of_a_scripts_own() {
+    let src = r#"function onCreatePost()
+ addOffset('arm', 'idle', 4, 5)
+ runHaxeCode([[
+  var D:SwagSong;
+  D = Song.loadFromJson('tune-Real', 'tune');
+  for (s in D.notes) { for (r in s.sectionNotes) {
+    var Last:Note = game.unspawnNotes[Std.int(game.unspawnNotes.length - 1)];
+    var N:Note = new Note(r[0], Std.int(r[1] % 4), Last);
+    N.sustainLength = r[2];
+    N.noteType = 'X';
+    N.scrollFactor.set();
+    game.unspawnNotes.push(N);
+    var T:Note = new Note(r[0], 1, N, true);
+    N.tail.push(T);
+    T.parent = N;
+    game.unspawnNotes.push(T);
+  } }
+  game.unspawnNotes.sort(function(a:Note, b:Note){ return FlxSort.byValues(FlxSort.ASCENDING, a.strumTime, b.strumTime); });
+ ]])
+end
+function onStepHit()
+ runHaxeCode([[
+  for (n in game.unspawnNotes) { if (!n.spawned) { game.notes.insert(0, n); n.spawned = true; game.unspawnNotes.splice(0, 1); } }
+  game.healthBar.createGradientBar([0xFF000000, 0xFFFFFFFF], [0xFF00FF00], 1, 90);
+  game.healthBar.updateBar();
+ ]])
+end
+"#;
+    let t = translate(src, "data/tune/s.lua", &Scope::Global).unwrap();
+    for has in ["chart_of(\"tune\", difficulty_in(\"tune-Real\", \"tune\"))", "strum.new_note(", ".length_ms = ", "strum.add(N)", "N.trail", "if !(true)", "hud.health_colors([", "exact: true"] {
+        assert!(t.tape.contains(has), "{has}\n{:?}\n{}", t.unsupported, t.tape);
+    }
+    assert!(!t.tape.contains("song.load("), "{}", t.tape);
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+}
+
+/// `string.format`'s widths: a colour's zeros, a clock's, and columns.
+#[test]
+fn format_widths() {
+    let out = run(
+        r#"
+function onCreate()
+    print(string.format("%02x%02x%02x", 63, 9, 4))
+    print(string.format("%02d:%02d|%04d|%05.1f", 3, 7, -5, 2.5))
+    print(string.format("[%4s][%-4s][%3d][%+d]", "ab", "cd", 12, 4))
+end
+"#,
+        "onCreate();",
+    );
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["3f0904", "03:07|-005|002.5", "[  ab][cd  ][ 12][+4]"]);
+}
+
+/// Arrows and note loops in Haxe: a counted lane goes with the player's keys, a note's place is the note.
+#[test]
+fn a_third_set_of_arrows() {
+    let src = r#"
+function onCreate()
+    for i=1,4 do
+        runHaxeCode([[ var s = new StrumNote(0, 50, 3+]]..i..[[, 1); game.playerStrums.add(s); ]])
+    end
+end
+function onUpdate()
+    setPropertyFromGroup('unspawnNotes', 0, 'colorSwap.saturation', 50)
+    runHaxeCode([[
+        game.notes.forEachAlive(function(daNote:Note) {
+            if (daNote.noteData > 3 && daNote.canBeHit) {
+                daNote.wasGoodHit = true;
+                game.callOnLuas('rate', [game.notes.members.indexOf(daNote)]);
+            }
+        });
+    ]])
+end
+"#;
+    let out = translate(src, "test.lua", &Scope::Global).unwrap_or_else(|e| panic!("{e}")).tape;
+    for has in ["key: \"notes\"", "for mut daNote in strum.notes()", "daNote.lane > 3", "daNote.can_hit", "daNote.hit = true", "[daNote]", "\"saturation\", 50"] {
+        assert!(out.contains(has), "{has} missing in:\n{out}");
+    }
+}
+
+/// `FlxG.keys` asked for through Lua's class reader.
+#[test]
+fn keyboard_keys_from_the_class_reader() {
+    let src = "function onUpdatePost()\n if getPropertyFromClass('flixel.FlxG', 'keys.justPressed.LEFT') or getPropertyFromClass('flixel.FlxG', 'keys.pressed.SPACE') then playSound('x') end\nend\n";
+    let out = translate(src, "test.lua", &Scope::Global).unwrap_or_else(|e| panic!("{e}"));
+    assert!(out.tape.contains("input.key_just(\"left\")") && out.tape.contains("input.key(\"space\")"), "{}", out.tape);
+    assert!(out.unsupported.is_empty(), "{:?}", out.unsupported);
+}
+
+/// Strums of a group named while running, fades cleared, Psych's windows and hidden ratings.
+#[test]
+fn whitty_scripts_translate() {
+    let src = "function onEvent(n,v)\n local set = 'opponentStrums'\n setPropertyFromGroup(set, tonumber(v) % 4, 'visible', v == '1')\n setProperty('camHUD._fxFadeAlpha', 0)\n setProperty('dad.heyTimer', 20)\n setPropertyFromClass('ClientPrefs', 'hideHud', true)\n setProperty('debugKeysChart', null)\n local t = getPropertyFromClass('flixel.FlxG', 'game.ticks')\n if t < getPropertyFromClass('ClientPrefs', 'sickWindow') then playSound('x') end\nend\n";
+    let out = translate(src, "test.lua", &Scope::Global).unwrap_or_else(|e| panic!("{e}"));
+    for has in ["set(lane_in(", "\"visible\"", "cam.hud.clear_fade()", "opponent.pose_time = 20", "hud.show_ratings = !(true)", "screen.time * 1000.0", "45.0"] {
+        assert!(out.tape.contains(has), "{has} missing in:\n{}", out.tape);
+    }
+    assert!(out.unsupported.is_empty(), "{:?}", out.unsupported);
+}
+
+/// A tag made from variables is the one from when the tween began, not when it ended.
+#[test]
+fn tags_from_variables_are_taken_at_once() {
+    let src = "local who = 'whit'\nlocal n = 2\nfunction onBeatHit()\n doTweenX('to' .. who, 'a', 1, 0.3, 'linear')\n runTimer(who, 1, n)\n doTweenX('plain', 'a', 1, 0.3, 'linear')\n runTimer('t', 1, 3)\n who = 'bf'\nend";
+    let out = translate(src, "test.lua", &Scope::Global).unwrap_or_else(|e| panic!("{e}"));
+    for has in ["done: tag_done(\"onTweenCompleted\", (\"to\"", "timer_done(who, n)", "scripts.call(\"onTweenCompleted\", \"plain\")", "scripts.call(\"onTimerCompleted\", \"t\", 3"] {
+        assert!(out.tape.contains(has), "{has} missing in:\n{}", out.tape);
+    }
 }

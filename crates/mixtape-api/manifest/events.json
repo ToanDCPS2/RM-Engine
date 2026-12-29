@@ -24,6 +24,7 @@
     {"name": "song_end", "kind": "event", "status": "native", "doc": "The song is over.", "from": {"psych": ["onEndSong"], "vslice": ["onSongEnd"], "codename": ["onSongEnd"]}},
     {"name": "trigger", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "params", "type": "map", "optional": true}], "status": "native", "doc": "Run a chart event now, as if the chart had it here.", "from": {"psych": ["triggerEvent(name, v1, v2)"], "codename": ["executeEvent(event)"]}},
     {"name": "hold_tick", "kind": "event", "fields": ["note"], "status": "native", "doc": "Each step a hold note is held (e.note).", "from": {"psych": ["goodNoteHit (isSustainNote)"]}},
+    {"name": "hold_miss", "kind": "event", "fields": ["note"], "status": "native", "doc": "Each step of a player's hold that was missed or let go, as it passes (e.note).", "from": {"psych": ["noteMiss (isSustainNote)"]}},
     {"name": "ghost_tap", "kind": "event", "fields": ["lane"], "status": "native", "doc": "A key was pressed with no note to hit, with ghost tapping on.", "from": {"psych": ["onGhostTap"]}},
     {"name": "key_press", "kind": "event", "fields": ["lane"], "status": "native", "doc": "A note key was pressed.", "from": {"psych": ["onKeyPress"]}},
     {"name": "key_release", "kind": "event", "fields": ["lane"], "status": "native", "doc": "A note key was let go.", "from": {"psych": ["onKeyRelease"]}},

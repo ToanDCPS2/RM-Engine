@@ -893,9 +893,8 @@ pub fn install(vm: &mut Vm) {
         Ok(match args {
             [] => Value::Float(next_random()),
             [Value::Int(lo), Value::Int(hi)] => {
-                if hi < lo {
-                    return Err(Error::msg("`random(lo, hi)` needs lo ≤ hi"));
-                }
+                // The other way round is the same numbers.
+                let (lo, hi) = (lo.min(hi), lo.max(hi));
                 Value::Int(lo + (next_random() * ((hi - lo + 1) as f64)) as i64)
             }
             [a, b] => {

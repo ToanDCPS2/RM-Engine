@@ -32,7 +32,7 @@ pub fn find_ext(src: &Path, songs: &[SongSource], ext: &str) -> Vec<(String, Sco
     // Which songs use each event and note type.
     let mut uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for s in songs {
-        let events = s.reference.events.iter().chain(s.events.iter().flat_map(|e| e.events.iter()));
+        let events = s.charts.iter().flat_map(|(_, c)| c.events.iter()).chain(s.events.iter().flat_map(|e| e.events.iter()));
         for (_, name, _, _) in events {
             uses.entry(format!("e:{name}")).or_default().insert(s.id.clone());
         }
@@ -118,6 +118,37 @@ pub fn letter_width(path: &std::path::Path) -> Option<f64> {
     Some(one.map_or(0.0, |w| (*w as f64 / f.units_per_em().max(1) as f64 * 100000.0).round() / 100000.0))
 }
 
+/// Animations a script adds under a name its sheet only has in other capitals:
+/// Psych finds none, so the picture stays still. (sheet, prefix, the sheet's own).
+fn wrong_capitals(src: &str, sheet: impl Fn(&str) -> Option<String>) -> Vec<(String, String, String)> {
+    // Only what's written out in full, by its first arguments.
+    let calls = |f: &str| -> Vec<Vec<String>> {
+        src.lines()
+            .map(|l| l.split("--").next().unwrap_or(""))
+            .filter_map(|l| l.trim_start().strip_prefix(f)?.trim_start().strip_prefix('('))
+            .map(|a| a.split(',').map(|x| x.trim().trim_end_matches(')')).map(|x| x.strip_prefix(['\'', '"']).and_then(|x| x.strip_suffix(['\'', '"'])).unwrap_or("").to_owned()).collect())
+            .collect()
+    };
+    let sprites = calls("makeAnimatedLuaSprite");
+    let mut out = vec![];
+    for a in calls("addAnimationByPrefix").into_iter().chain(calls("addAnimationByIndices")) {
+        let (Some(tag), Some(prefix)) = (a.first().filter(|t| !t.is_empty()), a.get(2).filter(|p| !p.is_empty())) else { continue };
+        // (A name used for two sprites could be either.)
+        let mut of = sprites.iter().filter(|s| s.first() == Some(tag));
+        let (Some(s), None) = (of.next(), of.next()) else { continue };
+        let Some(xml) = s.get(1).filter(|p| !p.is_empty()).and_then(|p| sheet(p)) else { continue };
+        let names: Vec<&str> = xml.split("name=\"").skip(1).filter_map(|n| n.split('"').next()).collect();
+        if names.iter().any(|n| n.starts_with(prefix.as_str())) {
+            continue;
+        }
+        if let Some(n) = names.iter().find(|n| n.to_lowercase().starts_with(&prefix.to_lowercase())) {
+            let own = n.chars().take(prefix.chars().count()).collect();
+            out.push((s[1].clone(), prefix.clone(), own));
+        }
+    }
+    out
+}
+
 /// Translate the scripts; returns how many were translated.
 pub fn convert(ctx: &mut Ctx, scripts: &[(String, Scope)]) -> usize {
     let mut done = 0;
@@ -154,6 +185,13 @@ pub fn convert(ctx: &mut Ctx, scripts: &[(String, Scope)]) -> usize {
                     line.push_str(&format!("; uses {}", t.api.iter().cloned().collect::<Vec<_>>().join(", ")));
                 }
                 ctx.note("Lua scripts", line);
+                let sheet = |p: &str| ctx.mod_image(p, "xml").and_then(|p| fs::read_to_string(p).ok());
+                for (image, wrong, own) in wrong_capitals(&text, sheet) {
+                    ctx.note(super::MOD_BUGS, format!("{rel}: it plays \"{wrong}\" from {image}, which only has \"{own}\" (capitals count), so that picture never moves"));
+                }
+                for b in &t.mod_bugs {
+                    ctx.note(super::MOD_BUGS, format!("{rel}: {b}"));
+                }
                 if !t.unsupported.is_empty() {
                     ctx.note("Lua scripts", format!("{rel}: not supported yet (skipped when it runs): {}", t.unsupported.iter().cloned().collect::<Vec<_>>().join(", ")));
                 }
@@ -242,6 +280,13 @@ pub fn character_roles(text: &str) -> Vec<(String, super::Role)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capitals_of_a_sheets_names() {
+        let sheet = |_: &str| Some("<SubTexture name=\"BlockIdle0000\"/><SubTexture name=\"walk0000\"/>".to_owned());
+        let src = "makeAnimatedLuaSprite('a','x/block',0,0)\naddAnimationByPrefix('a','bop','blockIdle',24)\naddAnimationByPrefix('a','w','walk',24)\naddAnimationByPrefix('a','n','gone',24)";
+        assert_eq!(super::wrong_capitals(src, sheet), vec![("x/block".to_owned(), "blockIdle".to_owned(), "BlockIdle".to_owned())]);
+    }
+
     use super::*;
 
     #[test]

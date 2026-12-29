@@ -55,6 +55,7 @@ pub(crate) fn event_title(kind: &str) -> &str {
         "actor.play" => "Play animation",
         "actor.change" => "Change character",
         "scroll.speed" => "Scroll speed",
+        "stage.lights" => "Stage lights",
         k => k,
     }
 }
@@ -1101,8 +1102,8 @@ impl RmChartEditor {
         match self.insp {
             0 if self.sel.is_empty() => 200.0,
             0 => 400.0,
-            1 => 150.0 + self.g.paragraph_h(w, 11.0, "Events change the camera, characters and more as the song plays. Click one in the Events column, or add one at the playhead.") + if self.sel_event.is_some() { 260.0 } else { 40.0 },
-            _ => 560.0 + self.tempo().len() as f32 * 30.0,
+            1 => 150.0 + self.g.paragraph_h(w, 11.0, "Events change the camera, characters and more as the song plays. Click one in the Events column, or add one at the playhead.") + if self.sel_event.is_some() { 300.0 } else { 40.0 },
+            _ => 696.0 + self.tempo().len() as f32 * 30.0,
         }
     }
 
@@ -1324,7 +1325,7 @@ impl RmChartEditor {
             self.set_event(i, |ev| ev.beat = b);
         }
         y += 34.0;
-        let mut kinds: Vec<String> = ["cam.focus", "cam.zoom", "cam.bop", "actor.play", "actor.change", "scroll.speed"].iter().map(|s| s.to_string()).collect();
+        let mut kinds: Vec<String> = ["cam.focus", "cam.zoom", "cam.bop", "actor.play", "actor.change", "scroll.speed", "stage.lights"].iter().map(|s| s.to_string()).collect();
         for k in self.events().iter().map(|e| e.kind.clone()).chain(self.song.custom_events.keys().cloned()) {
             if !kinds.contains(&k) {
                 kinds.push(k);
@@ -1353,6 +1354,10 @@ impl RmChartEditor {
                 let t = s("target", "player");
                 let mut items = target_labels.clone();
                 let mut keys = targets.clone();
+                for c in &self.cameras3d {
+                    keys.push(c.clone());
+                    items.push(format!("3D camera: {c}"));
+                }
                 if !keys.contains(&t) {
                     keys.push(t.clone());
                     items.push(format!("Camera node: {t}"));
@@ -1362,6 +1367,14 @@ impl RmChartEditor {
                     self.set_param(i, "target", json!(v));
                 }
                 y += 34.0;
+                if t == "spectator" {
+                    let r = self.row(gfx, x, y, w, "Whose turn");
+                    let sides = ["Opponent's".to_owned(), "Player's".to_owned()];
+                    if let Some(k) = self.g.dropdown(gfx, "evturn", r, &sides, Some((s("turn", "opponent") == "player") as usize), true) {
+                        self.set_param(i, "turn", json!(["opponent", "player"][k]));
+                    }
+                    y += 34.0;
+                }
                 let r = self.row(gfx, x, y, w, "Move over");
                 let mut b = f("beats", 0.0);
                 if self.g.number(gfx, "evbeats", [r[0], r[1], 70.0, r[3]], &mut b, 0.25, 3, 0.0, 64.0) {
@@ -1424,6 +1437,9 @@ impl RmChartEditor {
                 y += 34.0;
             }
             _ => {
+                if e.kind == "stage.lights" {
+                    y += self.g.paragraph(gfx, x, y, w, 11.0, "The stage goes dark and the characters take the colour. A colour like **#31A2FD**, or **random**; empty turns the lights off.", DIM) + 6.0;
+                }
                 // Any other event: its parameters as fields.
                 let obj = p.as_object().cloned().unwrap_or_default();
                 if obj.is_empty() {
@@ -1462,6 +1478,32 @@ impl RmChartEditor {
                     y += 34.0;
                 }
             }
+        }
+        // The difficulties it plays in.
+        let diffs: Vec<String> = self.variation().map(|v| v.difficulties.iter().map(|d| d.0.to_owned()).collect()).unwrap_or_default();
+        if diffs.len() > 1 {
+            self.g.text_mid(gfx, x, y + 13.0, FONT, "Plays in", DIM, false);
+            let mut cx = x + 86.0;
+            for d in &diffs {
+                let cw = self.g.chip_w(d);
+                if cx + cw > x + w && cx > x + 86.0 {
+                    cx = x + 86.0;
+                    y += 28.0;
+                }
+                let on = e.only.is_empty() || e.only.contains(d);
+                if self.g.chip(gfx, [cx, y + 1.0, cw, 24.0], d, None, on) {
+                    let mut only: Vec<String> = diffs.iter().filter(|x| (e.only.is_empty() || e.only.contains(x)) != (*x == d)).cloned().collect();
+                    if only.len() == diffs.len() {
+                        only.clear();
+                    }
+                    // It has to play in one of them.
+                    if !(only.is_empty() && on) {
+                        self.set_event(i, |ev| ev.only = only);
+                    }
+                }
+                cx += cw + 6.0;
+            }
+            y += 34.0;
         }
         y += 6.0;
         if self.g.button(gfx, "evdel", [x, y, 110.0, 28.0], Some(Icon::Trash), "Delete", Btn::Normal, None, false) {
@@ -1509,37 +1551,70 @@ impl RmChartEditor {
             }
             y += 34.0;
         }
-        let stage = self.variation().map(|v| v.stage.clone()).unwrap_or_default();
-        let mut stages = self.stages.clone();
-        if !stages.contains(&stage) {
-            stages.insert(0, stage.clone());
+        // The cast, stage and note skin: the whole variation's, or only the
+        // open difficulty's own.
+        let r = self.row(gfx, x, y, w, "Set for");
+        let scopes = vec!["Every difficulty".to_owned(), format!("Only {}", self.diff)];
+        if let Some(i) = self.g.dropdown(gfx, "song.scope", r, &scopes, Some(self.set_scope as usize), true) {
+            self.set_scope = i == 1;
         }
-        let r = self.row(gfx, x, y, w, "Stage");
-        if let Some(i) = self.g.dropdown(gfx, "song.stage", r, &stages, stages.iter().position(|s| *s == stage), true) {
-            let st = stages[i].clone();
-            self.edit(|s, v, _| {
-                if let Some(v) = s.variations.get_mut(v) {
-                    v.stage = st;
-                }
-            });
-        }
+        self.g.tooltip("song.scope.tip", r, "Give this difficulty its own stage, characters or note skin");
         y += 34.0;
-        let skin_id = self.variation().map(|v| v.skin.clone()).unwrap_or_default();
-        let mut skins = vec!["funkin".to_owned(), "pixel".to_owned()];
-        if !skin_id.is_empty() && !skins.contains(&skin_id) {
-            skins.push(skin_id.clone());
-        }
-        let r = self.row(gfx, x, y, w, "Note skin");
-        let cur = skins.iter().position(|s| *s == skin_id).or(Some(0));
-        if let Some(i) = self.g.dropdown(gfx, "song.skin", r, &skins, cur, true) {
-            let sk = skins[i].clone();
-            self.edit(|s, v, _| {
-                if let Some(v) = s.variations.get_mut(v) {
-                    v.skin = sk;
-                }
+        let own = self.set_scope;
+        let (skins, chars) = (["funkin".to_owned(), "pixel".to_owned()].to_vec(), self.characters.clone());
+        for (label, key) in [("Stage", "stage"), ("Player", "player"), ("Opponent", "opponent"), ("Girlfriend", "spectator"), ("Note skin", "skin")] {
+            let all = self.variation().map(|v| match key {
+                "stage" => v.stage.clone(),
+                "skin" => v.skin.clone(),
+                k => v.actors.get(k).cloned().unwrap_or_default(),
             });
+            let all = all.unwrap_or_default();
+            let mine = self.variation().and_then(|v| v.difficulties.get(&self.diff)).and_then(|d| match key {
+                "stage" => d.stage.clone(),
+                "skin" => d.skin.clone(),
+                k => d.actors.get(k).cloned(),
+            });
+            let cur = if own { mine.clone().unwrap_or_default() } else { all.clone() };
+            let mut items = match key {
+                "stage" => self.stages.clone(),
+                "skin" => skins.clone(),
+                _ => chars.clone(),
+            };
+            for x in [&cur, &all] {
+                if !x.is_empty() && !items.contains(x) {
+                    items.insert(0, x.clone());
+                }
+            }
+            if own || (cur.is_empty() && key != "skin") {
+                items.insert(0, String::new());
+            }
+            let labels: Vec<String> = items.iter().map(|i| if !i.is_empty() { i.clone() } else if own { format!("Same ({all})") } else { "None".into() }).collect();
+            let r = self.row(gfx, x, y, w, label);
+            let pos = items.iter().position(|s| *s == cur).or(Some(0));
+            if let Some(i) = self.g.dropdown(gfx, &format!("song.{key}"), r, &labels, pos, true) {
+                let new = items[i].clone();
+                self.edit(|s, v, d| {
+                    let Some(v) = s.variations.get_mut(v) else { return };
+                    if own {
+                        let Some(d) = v.difficulties.get_mut(d) else { return };
+                        let new = (!new.is_empty()).then_some(new);
+                        match (key, new) {
+                            ("stage", n) => d.stage = n,
+                            ("skin", n) => d.skin = n,
+                            (k, Some(n)) => d.actors.insert(k, n),
+                            (k, None) => d.actors.0.retain(|a| a.0 != k),
+                        }
+                    } else {
+                        match key {
+                            "stage" => v.stage = new,
+                            "skin" => v.skin = new,
+                            k => v.actors.insert(k, new),
+                        }
+                    }
+                });
+            }
+            y += 34.0;
         }
-        y += 34.0;
         let r = self.row(gfx, x, y, w, "Scroll speed");
         let mut sp = self.variation().and_then(|v| v.difficulties.get(&self.diff)).map_or(1.0, |d| d.speed);
         if self.g.number(gfx, "song.speed", [r[0], r[1], 70.0, r[3]], &mut sp, 0.1, 2, 0.1, 10.0) {

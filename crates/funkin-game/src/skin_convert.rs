@@ -242,7 +242,11 @@ pub fn sparrow_style_with(out: &Path, id: &str, key: &str, strum_key: Option<&st
 /// `psych:noteSkins/NOTE_assets`), coloured with `palette` (Psych's
 /// `arrowRGB`) when the sheet is drawn for Psych's RGB shader.
 pub fn user_style(out: &Path, style: &str, name: &str, sheet_key: &str, xml: &str, palette: Option<[[u32; 3]; 4]>) -> Result<(), String> {
-    write_style(out, style, name, sheet_key, xml, None, palette)
+    write_style(out, style, name, sheet_key, xml, None, palette)?;
+    // The style's own folder, where the game reads it.
+    let to = out.join("skins").join(style);
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    std::fs::rename(out.join("data/notestyles").join(format!("{style}.json")), to.join("skin.json")).map_err(|e| e.to_string())
 }
 
 /// Write note style `style` for sheet `sheet_key` (its XML `text`).

@@ -128,6 +128,10 @@ fn psych_root(name: &str) -> Option<&'static str> {
 
 /// A Psych field path as the Mixtape API names it (`scale.x` -> `scale_x`).
 fn psych_field(path: &str, actor: bool) -> String {
+    // `letters[0].scale.x`: the field of one of a list.
+    if let Some((list, field)) = path.rsplit_once("].") {
+        return format!("{list}].{}", psych_field(field, false));
+    }
     let mut out = path.to_owned();
     for (a, b) in [
         ("animation.curAnim.name", "anim"),
@@ -150,6 +154,7 @@ fn psych_field(path: &str, actor: bool) -> String {
         ("offsetX", "offset_x"),
         ("offsetY", "offset_y"),
         ("daValue", "checked"),
+        ("char", "icon"),
     ] {
         if out == a {
             out = b.to_owned();
@@ -196,7 +201,7 @@ fn psych_head(interp: &mut Interp, host: &mut dyn Host, path: &str) -> Result<Op
                 interp.call_method(host, &line, "lane", vec![Value::Int(i)])?
             }
             "notes" | "unspawnNotes" => {
-                let notes = interp.call_method(host, &strum, "notes", vec![])?;
+                let notes = interp.call_method(host, &strum, if group == "notes" { "notes" } else { "coming" }, vec![])?;
                 interp.call_method(host, &notes, "get", vec![Value::Int(i)]).unwrap_or(Value::Null)
             }
             _ => return Ok(None),
@@ -307,7 +312,7 @@ pub(super) fn builtins() -> Vec<(&'static str, Value)> {
                 }
                 let (head, rest) = path.split_once('.').unwrap_or((&path, ""));
                 let obj = find_named(interp, host, head)?;
-                return if rest.is_empty() { Ok(obj) } else { path_get(interp, host, &obj, rest) };
+                return if rest.is_empty() { Ok(obj) } else { path_get(interp, host, &obj, &psych_field(rest, false)) };
             }
             path_get(interp, host, &arg(&a, 0), &arg(&a, 1).to_string())
         }),
@@ -449,7 +454,36 @@ impl Ctx<'_> {
         })
     }
 
-    fn rm_cam_ref(id: u64) -> Value {
+    /// Psych's `updateHitbox` on a character: its box takes the size of the pose
+    /// it's in, its top left corner staying; the picture, scaled about the new
+    /// middle, moves with it. False without a box of its own.
+    pub(super) fn fit_box(&mut self, slot: usize) -> bool {
+        let Some(b) = self.rm_box(slot) else { return false };
+        let Some(c) = self.rm_char(slot) else { return false };
+        let Some(old) = c.hitbox else { return false };
+        let (file, a) = (c.data_scale.max(1e-6), &mut c.actor);
+        let (frame, whole, off, g) = (a.frame_size(), a.unscaled_size(), a.anim_offset(), a.global_offsets);
+        let mut at = [a.x as f64, a.y as f64];
+        let (mut new, old_size) = (old, [old[2], old[3]]);
+        for i in 0..2 {
+            let (s, f, off, g) = (a.scale[i] as f64, frame[i] as f64, (off[i] - g[i]) as f64, g[i] as f64);
+            let feet = |s: f64| whole[i] as f64 * s / if i == 0 { 2.0 } else { 1.0 } - g;
+            // The pose's own offset, as its Psych file has it.
+            let own = old[2 + i] / file / 2.0 * (1.0 - file) + off * file + feet(file) + old[i];
+            at[i] = b[i] + f / 2.0 * (1.0 - s) - own + off * s;
+            new[i] = b[i] - at[i] - feet(s);
+            new[2 + i] = f * file;
+            c.focus[i] += (f * s - b[2 + i]) / 2.0;
+            // (Its camera offset is from the box's middle: that reads as before.)
+            let k = s / file;
+            c.data_cam[i] += (new[i] + f * s / 2.0) - (old[i] + old_size[i] * k / 2.0);
+        }
+        (a.x, a.y) = (at[0] as f32, at[1] as f32);
+        c.hitbox = Some(new);
+        true
+    }
+
+    pub(super) fn rm_cam_ref(id: u64) -> Value {
         Value::Host(HostRef { kind: K_CAMERA, id })
     }
 
@@ -480,7 +514,16 @@ impl Ctx<'_> {
     fn rm_sprite_get(&mut self, id: u64, field: &str) -> Option<Value> {
         Some(match field {
             "width" | "height" => {
-                let [w, h] = self.actor(id)?.size();
+                // (An arrow a script added without a picture is the skin's, and as big.)
+                let arrow = self.state.strum.iter().find_map(|st| {
+                    let l = st.extra.iter().position(|x| x.skin && x.sprite == id)?;
+                    let r = st.receptors[l % st.keys.clamp(1, st.receptors.len())];
+                    Some([r[2], r[3]])
+                });
+                let [w, h] = match arrow {
+                    Some(a) => a,
+                    None => self.actor(id)?.size(),
+                };
                 Value::Float(if field == "width" { w } else { h } as f64)
             }
             "scale" => {
@@ -516,7 +559,11 @@ impl Ctx<'_> {
         };
         match field {
             "scale" => {
+                let psych = self.world.as_deref().is_some_and(|w| w.psych);
                 let Some(a) = self.actor(id) else { return true };
+                if psych && id & CHAR == 0 {
+                    a.keep_box();
+                }
                 a.scale = pair(v);
             }
             "parallax" => {
@@ -529,6 +576,16 @@ impl Ctx<'_> {
             "depth" => return self.sprite_set(id, "zIndex", v),
             "color" => return self.sprite_set(id, "color", &Value::Int(color_value(v))),
             "x" | "y" | "angle" | "alpha" | "visible" => return self.sprite_set(id, field, v),
+            // A character a script spawned, on a spot like the slots' own.
+            "spot_x" | "spot_y" => {
+                let Some(a) = self.actor(id) else { return true };
+                let d = super::api_base::spawn_shift(a);
+                if field == "spot_x" {
+                    a.x = v.f() as f32 + d[0];
+                } else {
+                    a.y = v.f() as f32 + d[1];
+                }
+            }
             _ => return false,
         }
         true
@@ -595,6 +652,10 @@ impl Ctx<'_> {
                 let bool_or = |k: &str| Value::Bool(!matches!(opt(&o, k), Value::Bool(false)));
                 let args = vec![Self::sprite_ref(id), num("time", 1.0), num("every", 0.04), bool_or("show_after"), bool_or("force"), opt(&o, "done")];
                 self.class_call(interp, "FlxFlicker", "flicker", args).ok().flatten()
+            }
+            "offset" if id & super::CHAR == 0 && opt(&arg(a, 3), "exact").truthy() => {
+                self.actor(id)?.set_exact_offsets(&arg(a, 0).to_string(), arg(a, 1).f() as f32, arg(a, 2).f() as f32);
+                Some(Value::Null)
             }
             "offset" => self.sprite_call(interp, id, "addOffset", a),
             "size" => {
@@ -877,7 +938,7 @@ impl Ctx<'_> {
             ("cam", "hud") => Value::Host(HostRef { kind: K_RM_CAM, id: 1 }),
             ("cam", "top") => Value::Host(HostRef { kind: K_RM_CAM, id: 2 }),
             ("stage", "id") => Value::str(&st.stage_id),
-            ("stage", "pixel") => Value::Bool(st.note_style_id.to_lowercase().contains("pixel")),
+            ("stage", "pixel") => Value::Bool(st.pixel_notes || st.note_style_id.to_lowercase().contains("pixel")),
             ("stage", "zoom") => Value::Float(self.world.as_deref().map(|w| w.camera.stage_zoom).unwrap_or(1.0)),
             ("hud", "visible" | "alpha") => return self.get(interp, HostRef { kind: K_CAMERA, id: 1 }, field),
             ("cam", "speed") => Value::Float(self.world.as_deref().map(|w| w.camera.follow_rate / 0.04).unwrap_or(1.0)),
@@ -888,6 +949,7 @@ impl Ctx<'_> {
                 2 => "spectator",
                 _ => "",
             }),
+            ("cam", "turn") => Value::str(if self.world.as_deref().is_none_or(|w| w.player_turn) { "player" } else { "opponent" }),
             ("cam", "follow") => {
                 let [x, y] = self.world.as_deref().map(|w| w.camera.follow_point).unwrap_or([0.0; 2]);
                 Value::array(vec![Value::Float(x), Value::Float(y)])
@@ -1010,8 +1072,12 @@ impl Ctx<'_> {
                     "focus_y" => c.focus[1] = v.f(),
                     "idle_suffix" => c.actor.idle_suffix = v.to_string(),
                     "scale" => {
-                        let s = (v.f() * c.data_scale) as f32;
-                        c.actor.scale = [s, s];
+                        // One number, or [width, height].
+                        let s = match &v {
+                            Value::Array(l) => [0, 1].map(|i| l.borrow().get(i).map_or(1.0, |v| v.f())),
+                            v => [v.f(); 2],
+                        };
+                        c.actor.scale = s.map(|s| (s * c.data_scale) as f32);
                         // Grow from the feet: put them back where they were.
                         if let Some(now) = self.rm_feet(slot) {
                             if let Some(c) = self.rm_char(slot) {
@@ -1074,6 +1140,29 @@ impl Ctx<'_> {
                 // A stage item of that name already (a converted stage made it): that one.
                 if ns == "sprite" && method == "load" {
                     if let Some(i) = self.world.as_deref().and_then(|w| w.props.iter().position(|p| p.name == name)) {
+                        // The stage has it as a plain picture, but it's a sheet: the script adds its animations.
+                        let path = if arg(&a, 0).is_null() { String::new() } else { arg(&a, 0).to_string() };
+                        // Made again while the song plays: a new sprite, with nothing of the stage's left on it.
+                        if self.state.rm_ready {
+                            let item = Value::Host(HostRef { kind: K_RM_SPRITE, id: i as u64 });
+                            let engine = self.rm_target(interp, &item);
+                            self.class_call(interp, "FlxTween", "cancelTweensOf", vec![engine])?;
+                            let (x, y) = (opt(&arg(&a, 1), "x").f() as f32, opt(&arg(&a, 1), "y").f() as f32);
+                            if let Some(p) = self.actor(i as u64) {
+                                p.place_anew(x, y);
+                            }
+                            if !path.is_empty() {
+                                let kind = self.picture_kind(&path);
+                                self.load_logged(interp, i as u64, kind, &path);
+                            }
+                            return Ok(Some(item));
+                        }
+                        if !path.is_empty() && self.actor(i as u64).is_some_and(|p| p.is_picture()) {
+                            let kind = self.picture_kind(&path);
+                            if kind != "image" {
+                                self.load_logged(interp, i as u64, kind, &path);
+                            }
+                        }
                         return Ok(Some(Value::Host(HostRef { kind: K_RM_SPRITE, id: i as u64 })));
                     }
                 }
@@ -1194,7 +1283,25 @@ impl Ctx<'_> {
                     let side = obj.id as usize;
                     let l = arg(&a, 0).i().max(0) as usize;
                     // A Mixtape API object: its fields keep Mixtape API names (`scale_x`).
-                    Ok(Some(if l < self.state.strum[side].keys { self.rm_wrap(Value::Host(HostRef { kind: K_RECEPTOR, id: (side as u64) << 8 | l as u64 })) } else { Value::Null }))
+                    Ok(Some(if l < self.state.strum[side].keys { self.rm_wrap(Value::Host(HostRef { kind: K_RECEPTOR, id: (side as u64) << 8 | l as u64 })) } else {
+                        match self.state.strum[side].extra.get(l - self.state.strum[side].keys) {
+                            Some(x) => Value::Host(HostRef { kind: K_RM_SPRITE, id: x.sprite }),
+                            None => Value::Null,
+                        }
+                    }))
+                }
+                // A lane more, its receptor one of the script's sprites (drawn under the notes).
+                "add_lane" => {
+                    let s = arg(&a, 0);
+                    let Value::Host(HostRef { kind: K_RM_SPRITE, id }) = s else { return Err("add_lane wants a sprite".into()) };
+                    let key = opt(&arg(&a, 1), "key");
+                    let own = matches!(&key, Value::Str(k) if &**k == "notes");
+                    let key = if key.is_null() || own { None } else { super::flx_key(&key) };
+                    self.rm_sprite_call(interp, id, "remove", &[]);
+                    let st = &mut self.state.strum[obj.id as usize & 1];
+                    let like = own.then(|| st.extra.len() % st.keys.max(1));
+                    st.extra.push(super::ExtraLane { sprite: id, key, like, at: [0.0; 3], lit: None, skin: false });
+                    Ok(Some(Value::Int((st.keys + st.extra.len() - 1) as i64)))
                 }
                 _ => Ok(None),
             },
@@ -1210,6 +1317,7 @@ impl Ctx<'_> {
                 let time = if a.len() < 2 || a[1].is_null() { 0.3 } else { self.rm_secs(&a[1]) };
                 self.call(interp, cam, "shake", vec![Value::Float(power), Value::Float(time)])
             }
+            "clear_fade" => self.call(interp, cam, "stopFade", vec![]),
             "flash" | "fade" => {
                 let o = a.first().cloned().unwrap_or(Value::Null);
                 let busy = match (cam.id as usize).min(2) {
@@ -1260,7 +1368,7 @@ impl Ctx<'_> {
                 i @ 0..=1 => Value::Host(HostRef { kind: K_RM_LINE, id: i as u64 }),
                 _ => Value::Null,
             })),
-            ("cam", "shake" | "flash" | "fade") => self.rm_cam_effect(interp, HostRef { kind: K_CAMERA, id: 0 }, method, &a),
+            ("cam", "shake" | "flash" | "fade" | "clear_fade") => self.rm_cam_effect(interp, HostRef { kind: K_CAMERA, id: 0 }, method, &a),
             ("cam", "focus") => {
                 let target = arg(&a, 0);
                 let o = arg(&a, 1);
@@ -1449,13 +1557,19 @@ impl Ctx<'_> {
             }
             ("input", "key" | "key_just") => {
                 let name = arg(&a, 0).to_string();
-                let Some(k) = super::flx_key(&Value::str(&name)) else { return Err(format!("input.{method}: no key called \"{name}\"")) };
+                // A key that doesn't exist is never down (a script may ask for a letter of a text).
+                let Some(k) = super::flx_key(&Value::str(&name)) else {
+                    interp.warn_once(format!("input.{method}: no key called \"{name}\""));
+                    return Ok(Some(Value::Bool(false)));
+                };
                 let set = if method == "key" { &self.state.keys_down } else { &self.state.keys_pressed };
                 Ok(Some(Value::Bool(set.contains(&k))))
             }
             ("save", "get") => {
                 let (_, data) = self.rm_save();
-                Ok(Some(data.field(&arg(&a, 0).to_string()).filter(|v| !v.is_null()).unwrap_or_else(|| arg(&a, 1))))
+                // (A list or a map comes as the script's own, a copy.)
+                let v = data.field(&arg(&a, 0).to_string()).filter(|v| !v.is_null()).unwrap_or_else(|| arg(&a, 1));
+                Ok(Some(funkin_script::tape::native(&v)))
             }
             ("save", "set" | "remove") => {
                 let (_, data) = self.rm_save();
@@ -1723,6 +1837,7 @@ pub(super) fn event_for_hook(hook: &str) -> Option<&'static str> {
         "onNoteIncoming" => "note_spawn",
         "onNoteHit" => "note_hit",
         "onNoteMiss" => "note_miss",
+        "onNoteHoldMiss" => "hold_miss",
         "onNoteGhostMiss" => "press_miss",
         "onNoteHoldDrop" => "hold_drop",
         "onSongEvent" => "event",
@@ -1775,7 +1890,7 @@ pub(super) fn rm_event(event: &str, host_ev: &Value) -> Value {
             fields.push(("difficulty", f("difficultyId")));
             fields.push(("variation", f("variationId")));
         }
-        "note_hit" | "note_miss" | "note_spawn" | "hold_drop" | "hold_tick" => {
+        "note_hit" | "note_miss" | "note_spawn" | "hold_drop" | "hold_tick" | "hold_miss" => {
             let must = f("mustHit");
             let side = if must.is_null() { 0 } else { u64::from(!must.truthy()) };
             let lane = match f("dir") {
@@ -1834,6 +1949,13 @@ pub(super) fn rm_event(event: &str, host_ev: &Value) -> Value {
     ));
     fields.push(("cancelled", Value::Bool(h3.field("eventCanceled").is_some_and(|c| c.truthy()))));
     Value::object(fields)
+}
+
+/// The mod whose files come first in `song`: its own, if it keeps to its own
+/// songs (as Psych looks in the song's mod before any other).
+pub fn first_mod_of(song: &str) -> Option<std::path::PathBuf> {
+    let owner = funkin_core::vfs::mods().into_iter().rev().find(|m| m.join("songs").join(song).join("song.json").is_file())?;
+    (!runs_in_song_of(&owner, None)).then_some(owner)
 }
 
 /// Whether the mod in `m` runs its scripts in a song of the mod in `owner`.
@@ -1983,6 +2105,13 @@ pub struct RmScripts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psych_field_paths() {
+        assert_eq!(psych_field("scale.x", false), "scale_x");
+        assert_eq!(psych_field("letters[0].scale.x", false), "letters[0].scale_x");
+        assert_eq!(psych_field("letters[0].alpha", true), "letters[0].alpha");
+    }
 
     #[test]
     fn a_psych_mods_scripts_stay_in_its_own_songs() {

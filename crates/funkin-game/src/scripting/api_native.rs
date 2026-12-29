@@ -96,6 +96,37 @@ pub fn set_mod_option(owner: &str, name: &str, on: Option<bool>) {
     APP.with(|a| a.borrow_mut().mod_options.insert(owner.to_owned(), all));
 }
 
+/// An option as a mod's songs have it: the mod's choice, else the player's.
+pub fn option_for(owner: &str, name: &str) -> Option<bool> {
+    let all = mod_options(owner);
+    let twin = match name {
+        "shaders" => all.get("low_quality").map(|on| !on),
+        "low_quality" => all.get("shaders").map(|on| !on),
+        "botplay" => Some(false),
+        _ => None,
+    };
+    let own = || OPTIONS.with(|s| get_option(s.borrow_mut().get_or_insert_with(Default::default), name));
+    all.get(name).copied().or(twin).or_else(own)
+}
+
+/// The player's choice, on the options screen, for a mod's songs. The same as
+/// everywhere else: the mod just follows the player's setting again.
+pub fn choose_option(owner: &str, name: &str, on: bool) {
+    set_mod_option(owner, name, None);
+    set_mod_option(owner, if name == "shaders" { "low_quality" } else { name }, None);
+    if option_for(owner, name) != Some(on) {
+        set_mod_option(owner, name, Some(on));
+    }
+    save_mod_options(owner);
+}
+
+/// Keep what a mod chose for its songs.
+fn save_mod_options(owner: &str) {
+    let all = mod_options(owner);
+    let all = Value::object(all.iter().map(|(k, on)| (k.as_str(), Value::Bool(*on))).collect());
+    mod_saves::flush(owner, "rm", "options", &all);
+}
+
 /// One of the options a script can change.
 pub fn get_option(s: &crate::settings::Settings, name: &str) -> Option<bool> {
     Some(match name {
@@ -217,8 +248,9 @@ impl Ctx<'_> {
             ("song", "ending") => Value::Bool(st.ending),
             ("song", "game_over") => Value::Bool(st.game_over),
             ("song", "seen_cutscene") => Value::Bool(st.restart),
-            ("song", "skip_countdown") => Value::Bool(st.skip_countdown),
+            ("song", "skip_countdown") => Value::Bool(st.no_countdown || st.skip_countdown),
             ("song", "can_pause") => Value::Bool(!st.no_pause),
+            ("song", "can_reset") => Value::Bool(!st.no_reset),
             ("song", "difficulty_index") => Value::Int(st.chart_meta.as_ref().and_then(|m| m.play_data.difficulties.iter().position(|d| *d == st.difficulty)).unwrap_or(0) as i64),
             ("song", "week") => Value::from(self.week_of_song()),
             ("song", "has_voices") => Value::Bool(st.has_voices),
@@ -266,6 +298,8 @@ impl Ctx<'_> {
             ("cam", "at_x") => Value::Float(self.world.as_deref().map_or(0.0, |w| w.camera.scroll[0] + w.camera.view_w / 2.0)),
             ("cam", "at_y") => Value::Float(self.world.as_deref().map_or(0.0, |w| w.camera.scroll[1] + w.camera.view_h / 2.0)),
             ("strum", "skip_intro") => Value::Bool(st.skip_strum_intro),
+            ("strum", "pixel_size") => Value::Float(if st.pixel_size > 0.0 { st.pixel_size as f64 } else { 6.0 }),
+            ("strum", "coming_count") => Value::Int(st.coming.len() as i64),
             ("hud", "show_ratings") => Value::Bool(!st.hide_ratings),
             ("hud", "show_combo") => Value::Bool(!st.hide_combo),
             // None while that picture isn't up.
@@ -283,6 +317,7 @@ impl Ctx<'_> {
             ("screen", "width") => Value::Float(1280.0),
             ("screen", "height") => Value::Float(720.0),
             ("screen", "stage_moves") => Value::Bool(st.screen_moves),
+            ("screen", "camera") => st.screen_cam.clone().unwrap_or(Value::Host(HostRef { kind: K_CAMERA, id: 2 })),
             ("cam", "front") => Value::Host(HostRef { kind: K_CAMERA, id: self.world.as_deref().and_then(|w| w.cam_order.last().copied()).unwrap_or(2) }),
             ("screen", "icon") => APP.with(|a| a.borrow().icon.clone()).map_or(Value::Null, Value::from),
             ("screen", "title") => Value::from(APP.with(|a| a.borrow().title.clone()).unwrap_or_else(|| "RM Engine".into())),
@@ -319,7 +354,8 @@ impl Ctx<'_> {
     pub(super) fn rm_native_set(&mut self, ns: &str, field: &str, v: &Value) -> bool {
         match (ns, field) {
             ("song", "can_pause") => self.state.no_pause = !v.truthy(),
-            ("song", "skip_countdown") => self.state.skip_countdown = v.truthy(),
+            ("song", "can_reset") => self.state.no_reset = !v.truthy(),
+            ("song", "skip_countdown") => self.state.no_countdown = v.truthy(),
             ("song", "player_voice" | "opponent_voice") => {
                 self.state.voices_off.get_or_insert_default()[(field == "opponent_voice") as usize] = !v.truthy();
             }
@@ -327,6 +363,12 @@ impl Ctx<'_> {
             // `song.start()` (or `song.finish()`).
             ("song", "on_start") => self.state.rm_on_start = v.clone(),
             ("song", "on_end") => self.state.rm_on_end = v.clone(),
+            ("stats", "combo") => {
+                let t = &mut self.state.tallies;
+                t.combo = v.i().max(0) as u32;
+                t.max_combo = t.max_combo.max(t.combo);
+                self.state.combo_set = Some(t.combo);
+            }
             ("stats", "sicks" | "goods" | "bads" | "shits") => {
                 let n = v.i().max(0) as u32;
                 let t = &mut self.state.tallies;
@@ -350,6 +392,10 @@ impl Ctx<'_> {
             ("song", "miss_mutes") => self.state.keep_voices = !v.truthy(),
             ("song", f) => {
                 let Some(name) = game_over_field(f) else { return false };
+                // Another character is looked at where its own file says.
+                if f == "game_over_character" && self.state.class_statics.get(&("GameOverSubState".into(), name.into())).is_some_and(|c| c.to_string() != v.to_string()) {
+                    self.state.class_statics.remove(&("GameOverSubState".into(), "cameraFromFeet".into()));
+                }
                 self.state.class_statics.insert(("GameOverSubState".into(), name.into()), if f.starts_with("game_over_camera") || f == "game_over_extras" { v.clone() } else { Value::from(v.to_string()) });
             }
             ("cam", "bopping" | "zoom_decay" | "bop_strength" | "locked" | "follow_x" | "follow_y" | "at_x" | "at_y") => {
@@ -369,6 +415,20 @@ impl Ctx<'_> {
             ("hud", "show_combo") => self.state.hide_combo = !v.truthy(),
             ("cam", "background") => self.state.world_back = (!v.is_null()).then(|| rgb(v, 0)),
             ("strum", "skip_intro") => self.state.skip_strum_intro = v.truthy(),
+            ("strum", "pixel_size") => {
+                let st = &mut self.state;
+                let k = v.f() as f32 / if st.pixel_size > 0.0 { st.pixel_size } else { 6.0 };
+                st.pixel_size = v.f() as f32;
+                // What scripts read before the arrows are made.
+                if st.pixel_notes && k > 0.0 {
+                    for s in &mut st.strum {
+                        s.skin_scale = s.skin_scale.map(|v| v * k);
+                        for r in &mut s.receptors {
+                            (r[2], r[3]) = (r[2] * k, r[3] * k);
+                        }
+                    }
+                }
+            }
             ("input", "mouse_visible") => APP.with(|a| a.borrow_mut().mouse_visible = Some(v.truthy())),
             ("sound", "master_volume") => {
                 let m = v.f().clamp(0.0, 1.0) as f32;
@@ -376,6 +436,13 @@ impl Ctx<'_> {
                 APP.with(|a| a.borrow_mut().master = Some(m));
             }
             ("screen", "stage_moves") => self.state.screen_moves = v.truthy(),
+            ("screen", "camera") => {
+                self.state.screen_cam = match v {
+                    Value::Host(h) if h.kind == super::api_bind::K_RM_CAM => Some(Self::rm_cam_ref(h.id)),
+                    Value::Host(h) if h.kind == K_CAMERA => Some(v.clone()),
+                    _ => None,
+                };
+            }
             ("screen", "icon") => APP.with(|a| a.borrow_mut().icon = Some(v.to_string())),
             ("screen", "title") => APP.with(|a| a.borrow_mut().title = Some(v.to_string())),
             ("screen", "fullscreen") => APP.with(|a| a.borrow_mut().fullscreen = Some(v.truthy())),
@@ -399,6 +466,10 @@ impl Ctx<'_> {
                     "STARTING"
                 };
                 self.class_call(interp, "VideoCutscene", "play", vec![Value::from(a0.to_string()), Value::str(kind)])?;
+                let done = opt(&o, "done");
+                if !done.is_null() {
+                    self.state.video_signals[4].push((done, true));
+                }
                 Value::Null
             }
             // The next time a cutscene video starts showing, or ends.
@@ -421,12 +492,7 @@ impl Ctx<'_> {
                 Value::Null
             }
             ("options", "save") => {
-                let owner = mod_saves::owner();
-                let all = Value::object(vec![]);
-                if let Value::Object(o) = &all {
-                    o.borrow_mut().extend(mod_options(&owner).into_iter().map(|(k, on)| (k.as_str().into(), Value::Bool(on))));
-                }
-                mod_saves::flush(&owner, "rm", "options", &all);
+                save_mod_options(&mod_saves::owner());
                 Value::Null
             }
             ("sprite", "checkbox") => return self.checkbox(interp, &a0).map(Some),
@@ -444,9 +510,11 @@ impl Ctx<'_> {
                 if self.state.rm_screen.is_none() {
                     let name = a0.to_string();
                     self.state.rm_screen = Some(name.clone());
+                    self.state.screen_new = true;
                     self.state.screen_pauses = opt(&o, "pause").truthy();
                     self.state.screen_moves = false;
                     self.state.screen_items.clear();
+                    self.state.screen_cam = None;
                     if self.state.screen_pauses {
                         // What was running stands still with the song.
                         for t in self.state.tweens.iter_mut().filter(|t| !t.paused) {
@@ -481,8 +549,8 @@ impl Ctx<'_> {
                 None => Value::Bool(false),
             },
             ("screen", "add") => {
-                // On the camera over everything else.
-                let top = Value::Host(HostRef { kind: K_CAMERA, id: 2 });
+                // On its own camera, or the one over everything else.
+                let top = self.state.screen_cam.clone().unwrap_or(Value::Host(HostRef { kind: K_CAMERA, id: 2 }));
                 self.state.screen_items.push(a0.clone());
                 match &a0 {
                     Value::Host(h) if matches!(h.kind, super::K_GROUP | super::api_base::K_RM_GROUP) => {
@@ -551,8 +619,11 @@ impl Ctx<'_> {
                 s
             }
             ("input", "key_released") => {
-                let Some(k) = flx_key(&a0) else { return Err(format!("input.key_released: no key called \"{a0}\"")) };
-                Value::Bool(self.state.keys_released.contains(&k))
+                let k = flx_key(&a0);
+                if k.is_none() {
+                    interp.warn_once(format!("input.key_released: no key called \"{a0}\""));
+                }
+                Value::Bool(k.is_some_and(|k| self.state.keys_released.contains(&k)))
             }
             ("input", "mouse" | "mouse_just" | "mouse_released") => {
                 let b = button(&a0);
@@ -566,6 +637,7 @@ impl Ctx<'_> {
                 }))
             }
             ("hud", "reset_health_colors") => {
+                self.state.hud_bar_tint = None;
                 self.state.hud_bar_colors = None;
                 Value::Null
             }
@@ -585,7 +657,15 @@ impl Ctx<'_> {
                 Value::Null
             }
             ("hud", "health_colors") => {
-                self.state.hud_bar_colors = Some((rgb(&a0, 0xFFFF_0000), rgb(&o, 0xFF66_FF33)));
+                self.state.hud_bar_tint = None;
+                // A list is a fade from the first colour down to the last.
+                let ends = |v: &Value| match v {
+                    Value::Array(l) => (l.borrow().first().cloned().unwrap_or(Value::Null), l.borrow().last().cloned().filter(|_| l.borrow().len() > 1)),
+                    v => (v.clone(), None),
+                };
+                let ((l, l2), (r, r2)) = (ends(&a0), ends(&o));
+                self.state.hud_bar_colors = Some((rgb(&l, 0xFFFF_0000), rgb(&r, 0xFF66_FF33)));
+                self.state.hud_bar_low = [l2.map(|c| rgb(&c, 0)), r2.map(|c| rgb(&c, 0))];
                 Value::Null
             }
             ("hud", "time_colors") => {
@@ -641,6 +721,33 @@ impl Ctx<'_> {
             }
             ("song", "restart") => {
                 self.state.restart_song = true;
+                Value::Null
+            }
+            // A note of the script's own; `strum.add` puts it in the song.
+            ("strum", "new_note") => {
+                let f = |k: &str| opt(&o, k);
+                self.state.made_notes.push(super::MadeNote {
+                    time_ms: a0.f() * 1000.0,
+                    lane: arg(a, 1).i().max(0) as usize,
+                    length_ms: f("length").f() * 1000.0,
+                    kind: Some(f("kind")).filter(|k| !k.is_null()).map(|k| k.to_string()),
+                    player: f("player").truthy(),
+                    ..Default::default()
+                });
+                Value::Host(HostRef { kind: super::K_NOTE, id: 1 << 32 | (super::MADE_NOTE + self.state.made_notes.len() as u64 - 1) })
+            }
+            ("strum", "add") => {
+                if let Value::Host(h) = &a0 {
+                    let k = (h.id & 0xFFFF_FFFF).checked_sub(super::MADE_NOTE);
+                    if let Some(m) = k.filter(|_| h.kind == super::K_NOTE).and_then(|k| self.state.made_notes.get_mut(k as usize)).filter(|m| !m.added) {
+                        m.added = true;
+                        let hold = m.length_ms > 0.0;
+                        self.state.coming.push((h.id, false));
+                        if hold {
+                            self.state.coming.push((h.id, true));
+                        }
+                    }
+                }
                 Value::Null
             }
             ("song", "load") => {
@@ -878,6 +985,9 @@ impl Ctx<'_> {
         if let (Value::Array(s), Some(v)) = (opt(o, "size"), self.state.videos.get_mut(&id)) {
             v.size = Some([0, 1].map(|i| s.borrow().get(i).map_or(0.0, |n| n.f() as f32)));
         }
+        if let (Value::Int(_) | Value::Float(_), Some(s)) = (opt(o, "volume"), self.state.videos.get_mut(&id)) {
+            s.volume = opt(o, "volume").f() as f32;
+        }
         let front = opt(o, "front");
         if !front.is_null() {
             self.rm_layer(interp, &Value::Host(HostRef { kind: K_RM_SPRITE, id }), &front, false);
@@ -899,7 +1009,7 @@ impl Ctx<'_> {
         let time = self.state.song_pos;
         if name == "Camera Follow Pos" {
             // A fixed point (either number given) until it's triggered with neither.
-            let (x, y) = (text("value1").trim().parse::<f64>().ok(), text("value2").trim().parse::<f64>().ok());
+            let (x, y) = (crate::psych::chart::float_of(&text("value1")), crate::psych::chart::float_of(&text("value2")));
             if let Some(w) = self.world.as_deref_mut() {
                 w.cam_locked = x.is_some() || y.is_some();
                 if w.cam_locked {
@@ -913,7 +1023,7 @@ impl Ctx<'_> {
                 }
             }
         } else {
-            self.run_event(SongEventData { time, event_kind: name.to_owned(), value: value_to_json(params) });
+            self.run_event(SongEventData { time, event_kind: name.to_owned(), value: value_to_json(params), only: vec![] });
         }
         let value = if two { serde_json::json!({ "value1": text("value1"), "value2": text("value2") }) } else { value_to_json(params) };
         let host = super::event(vec![("eventData", song_event_data(name, time, &value))]);

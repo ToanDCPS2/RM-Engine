@@ -480,12 +480,17 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
         "danceEvery": if has("danceLeft") && has("danceRight") { 1 } else { 2 },
         "singTime": 1.1 * j.get("sing_duration").and_then(num).unwrap_or(4.0),
         "flipX": j.get("flip_x").and_then(Value::as_bool).unwrap_or(false),
-        "healthIcon": { "id": icon, "isPixel": icon.ends_with("-pixel") },
+        "healthIcon": { "id": game_icon(ctx, &icon), "isPixel": icon.ends_with("-pixel") },
         "animations": out_anims,
     });
     let mut data = data;
     if let Some(m) = j.get("_codename_atlas") {
         data["codenameAtlas"] = m.clone();
+    }
+    // Its health bar colour, for the Colored Health Bar setting.
+    let rgb: Vec<u8> = j.get("healthbar_colors").and_then(Value::as_array).into_iter().flatten().filter_map(num).map(|v| v.clamp(0.0, 255.0) as u8).collect();
+    if let [r, g, b] = rgb[..] {
+        data["rmHealthColor"] = json!(format!("#{r:02X}{g:02X}{b:02X}"));
     }
     if let Some(d) = death {
         data["death"] = d;
@@ -500,6 +505,15 @@ pub fn convert(ctx: &mut Ctx, id: &str, j: &Value, role: Option<Role>) -> Result
     let vocals_file = j.get("vocals_file").map(text).filter(|v| !v.trim().is_empty());
     ctx.characters.insert(id.to_owned(), Converted { vocals_file, health_icon: icon });
     Ok(())
+}
+
+/// The game's name for an icon that comes with Psych and not with the mod.
+fn game_icon(ctx: &Ctx, icon: &str) -> String {
+    let own = [format!("images/icons/icon-{icon}.png"), format!("images/icons/{icon}.png")].iter().any(|f| ctx.src.join(f).is_file());
+    match icon {
+        "senpai-pixel" | "spirit-pixel" if !own => icon.trim_end_matches("-pixel").to_owned(),
+        _ => icon.to_owned(),
+    }
 }
 
 /// Convert one Psych `characters/<id>.json` for the character editor.
@@ -528,6 +542,7 @@ pub fn import_file(path: &std::path::Path, base: &std::path::Path) -> Result<(Va
         lua_camera: false,
         copied_events: Default::default(),
         stand_ins: Default::default(),
+        album: "psych-mod",
         rm_writes: vec![],
     };
     convert(&mut ctx, &id, &j, None)?;

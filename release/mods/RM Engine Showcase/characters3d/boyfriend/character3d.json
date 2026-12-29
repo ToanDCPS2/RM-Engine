@@ -1,0 +1,1744 @@
+{
+ "format": "rm-character-3d",
+ "version": "1.0",
+ "name": "Boyfriend",
+ "file": "boyfriend.glb",
+ "for": [
+  "bf"
+ ],
+ "outline": 0.018,
+ "blend": 0.06,
+ "anims": [
+  {
+   "name": "idle",
+   "loop": true,
+   "length": 1.0,
+   "beats": 2,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        62
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        8,
+        -58
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -38,
+        -14
+       ]
+      },
+      "Body": {
+       "turn": [
+        9,
+        0,
+        3
+       ]
+      },
+      "Head": {
+       "turn": [
+        5,
+        0,
+        -4
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.05,
+        0
+       ],
+       "size": [
+        1.03,
+        0.909,
+        1.03
+       ]
+      },
+      "Hair": {
+       "turn": [
+        4,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.5,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        55
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        8,
+        -46
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -38,
+        -14
+       ]
+      },
+      "Body": {
+       "turn": [
+        1,
+        0,
+        -1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -4,
+        0,
+        2
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.015,
+        0
+       ],
+       "size": [
+        0.991,
+        1.027,
+        0.991
+       ]
+      },
+      "Hair": {
+       "turn": [
+        -6,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singLEFT",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        25,
+        -30
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        -17.5,
+        20.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        -32.5,
+        12.5
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        -12.5
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.12,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        25,
+        -30
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        -14.0,
+        16.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        -26.0,
+        10.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        -10.0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singDOWN",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -35,
+        -40
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -30,
+        -10
+       ]
+      },
+      "Body": {
+       "turn": [
+        22.5,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -15.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.15,
+        0
+       ],
+       "size": [
+        1.09,
+        0.727,
+        1.09
+       ]
+      },
+      "Hair": {
+       "turn": [
+        -12.5,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.12,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -35,
+        -40
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -30,
+        -10
+       ]
+      },
+      "Body": {
+       "turn": [
+        18.0,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -12.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.12,
+        0
+       ],
+       "size": [
+        1.072,
+        0.782,
+        1.072
+       ]
+      },
+      "Hair": {
+       "turn": [
+        -10.0,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singUP",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        47.5
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        35
+       ]
+      },
+      "Body": {
+       "turn": [
+        -17.5,
+        0,
+        0
+       ],
+       "size": [
+        1,
+        1.0625,
+        1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -25.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.08750000000000001,
+        0
+       ],
+       "size": [
+        0.9475,
+        1.159,
+        0.9475
+       ]
+      },
+      "Hair": {
+       "turn": [
+        17.5,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.12,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        38.0
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        35
+       ]
+      },
+      "Body": {
+       "turn": [
+        -14.0,
+        0,
+        0
+       ],
+       "size": [
+        1,
+        1.05,
+        1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -20.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.07,
+        0
+       ],
+       "size": [
+        0.958,
+        1.127,
+        0.958
+       ]
+      },
+      "Hair": {
+       "turn": [
+        14.0,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singRIGHT",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -15,
+        30
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        20.0,
+        -20.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        32.5,
+        -12.5
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        12.5
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.12,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -15,
+        30
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        16.0,
+        -16.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        26.0,
+        -10.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        10.0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singLEFTmiss",
+   "length": 0.4,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        25,
+        -30
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        -11.200000000000001,
+        12.8
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        -20.8,
+        8.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        -8.0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.1,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        25,
+        -30
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        -8.4,
+        9.6
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        -15.6,
+        6.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        -6.0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singDOWNmiss",
+   "length": 0.4,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -35,
+        -40
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -30,
+        -10
+       ]
+      },
+      "Body": {
+       "turn": [
+        14.4,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -9.600000000000001,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.096,
+        0
+       ],
+       "size": [
+        1.0576,
+        0.825,
+        1.0576
+       ]
+      },
+      "Hair": {
+       "turn": [
+        -8.0,
+        0,
+        0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.1,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -35,
+        -40
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -30,
+        -10
+       ]
+      },
+      "Body": {
+       "turn": [
+        10.799999999999999,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -7.199999999999999,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.072,
+        0
+       ],
+       "size": [
+        1.0432,
+        0.869,
+        1.0432
+       ]
+      },
+      "Hair": {
+       "turn": [
+        -6.0,
+        0,
+        0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singUPmiss",
+   "length": 0.4,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        30.400000000000002
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        35
+       ]
+      },
+      "Body": {
+       "turn": [
+        -11.200000000000001,
+        0,
+        0
+       ],
+       "size": [
+        1,
+        1.04,
+        1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -16.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.05600000000000001,
+        0
+       ],
+       "size": [
+        0.9664,
+        1.102,
+        0.9664
+       ]
+      },
+      "Hair": {
+       "turn": [
+        11.200000000000001,
+        0,
+        0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.1,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        22.8
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        35
+       ]
+      },
+      "Body": {
+       "turn": [
+        -8.4,
+        0,
+        0
+       ],
+       "size": [
+        1,
+        1.03,
+        1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -12.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.042,
+        0
+       ],
+       "size": [
+        0.9748,
+        1.076,
+        0.9748
+       ]
+      },
+      "Hair": {
+       "turn": [
+        8.4,
+        0,
+        0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singRIGHTmiss",
+   "length": 0.4,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -15,
+        30
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        12.8,
+        -12.8
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        20.8,
+        -8.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        8.0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.1,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        -10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -15,
+        30
+       ]
+      },
+      "Body": {
+       "turn": [
+        4,
+        9.6,
+        -9.6
+       ]
+      },
+      "Head": {
+       "turn": [
+        -2,
+        15.6,
+        -6.0
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.02,
+        0
+       ],
+       "size": [
+        1.012,
+        0.964,
+        1.012
+       ]
+      },
+      "Hair": {
+       "turn": [
+        0,
+        0,
+        6.0
+       ]
+      },
+      "Left brow": {
+       "turn": [
+        0,
+        0,
+        -26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      },
+      "Right brow": {
+       "turn": [
+        0,
+        0,
+        26
+       ],
+       "shift": [
+        0,
+        0.03,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "hey",
+   "length": 0.8,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        48
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -10,
+        55
+       ]
+      },
+      "Body": {
+       "turn": [
+        -4,
+        0,
+        -6
+       ]
+      },
+      "Head": {
+       "turn": [
+        -6,
+        0,
+        -8
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.05,
+        0
+       ],
+       "size": [
+        0.97,
+        1.091,
+        0.97
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.15,
+     "bones": {
+      "Right arm": {
+       "turn": [
+        0,
+        30,
+        58
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        70,
+        -34
+       ]
+      },
+      "Right hand": {
+       "turn": [
+        0,
+        10,
+        0
+       ]
+      },
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        40
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -10,
+        55
+       ]
+      },
+      "Body": {
+       "turn": [
+        -4,
+        0,
+        -6
+       ]
+      },
+      "Head": {
+       "turn": [
+        -6,
+        0,
+        -8
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        0.05,
+        0
+       ],
+       "size": [
+        0.97,
+        1.091,
+        0.97
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "credits": [
+  {
+   "title": "bf fnf",
+   "author": "samuel.lopes (lvia.taveira on Sketchfab)",
+   "license": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: made bigger, and given bones and animations for RM Engine.",
+   "link": "https://sketchfab.com/3d-models/bf-fnf-b5d86a31de2f492ea6e0572843152bc2",
+   "files": [
+    "boyfriend.glb"
+   ]
+  }
+ ]
+}

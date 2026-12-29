@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{Ordered, Source};
 use crate::song::{
+    DifficultySet,
     NoteParamData, SongChartData, SongCharacterData, SongEventData, SongMetadata, SongNoteData, SongOffsets, SongPlayData, SongTimeChange,
     SongTimeFormat,
 };
@@ -311,13 +312,18 @@ pub struct Event {
     pub beat: f64,
     pub kind: String,
     pub params: Value,
+    /// The difficulties it plays in; empty: all of them.
+    pub only: Vec<String>,
 }
 
 impl Serialize for Event {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut a = vec![json!(round(self.beat)), json!(self.kind)];
-        if !self.params.is_null() {
+        if !self.params.is_null() || !self.only.is_empty() {
             a.push(self.params.clone());
+        }
+        if !self.only.is_empty() {
+            a.push(json!(self.only));
         }
         a.serialize(s)
     }
@@ -330,11 +336,12 @@ impl<'de> Deserialize<'de> for Event {
             beat: a.first().and_then(|v| v.as_f64()).ok_or_else(|| serde::de::Error::custom("an event starts with its beat"))?,
             kind: a.get(1).and_then(|v| v.as_str()).ok_or_else(|| serde::de::Error::custom("an event's second value is its kind"))?.to_owned(),
             params: a.get(2).cloned().unwrap_or(Value::Null),
+            only: a.get(3).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Difficulty {
     #[serde(default = "super::one")]
     pub speed: f64,
@@ -347,6 +354,15 @@ pub struct Difficulty {
     /// Player options locked for this difficulty only (see [`Song::player_options`]).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub player_options: Map<String, Value>,
+    /// Its own stage; none: the variation's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Characters it swaps, per slot; the others are the variation's.
+    #[serde(default, skip_serializing_if = "Ordered::is_empty")]
+    pub actors: Ordered<String>,
+    /// Its own note skin; none: the variation's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -611,8 +627,17 @@ impl Song {
                     }
                     notes.get_mut(id).expect("line").push(Note { beat, lane: n.data.rem_euclid(4) as u32, length, kind, params });
                 }
+                let own = pd.sets.get(&d).cloned().unwrap_or_default();
                 let speed = chart.scroll_speed.get(&d).copied().unwrap_or_else(|| chart.scroll_speed(&d));
-                difficulties.insert(d.clone(), Difficulty { speed, rating: pd.ratings.get(&d).copied(), notes, player_options: Map::new() });
+                difficulties.insert(d.clone(), Difficulty {
+                    speed,
+                    rating: pd.ratings.get(&d).copied(),
+                    notes,
+                    stage: own.stage,
+                    skin: own.note_style,
+                    actors: Ordered([("player", own.player), ("opponent", own.opponent), ("spectator", own.girlfriend)].into_iter().filter_map(|(k, v)| Some((k.to_owned(), v?))).collect()),
+                    ..Default::default()
+                });
             }
             let events = chart.events.iter().map(|e| event_from_vslice(e, &map)).collect();
             let mut freeplay = Map::new();
@@ -760,6 +785,15 @@ impl Song {
                 freeplay_player: fp("player"),
                 preview_start: preview.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
                 preview_end: preview.get(1).and_then(|v| v.as_f64()).unwrap_or(crate::constants::DEFAULT_PREVIEW_END_TIME),
+                sets: var
+                    .difficulties
+                    .iter()
+                    .filter(|(_, d)| d.stage.is_some() || d.skin.is_some() || !d.actors.is_empty())
+                    .map(|(n, d)| {
+                        let a = |k: &str| d.actors.get(k).cloned();
+                        (n.to_owned(), DifficultySet { player: a("player"), girlfriend: a("spectator"), opponent: a("opponent"), stage: d.stage.clone(), note_style: d.skin.clone() })
+                    })
+                    .collect(),
             },
             generated_by: crate::song::default_generated_by(),
             time_format: SongTimeFormat::default(),
@@ -819,9 +853,10 @@ fn event_from_vslice(e: &SongEventData, map: &TempoMap) -> Event {
     let (kind, params) = match e.event_kind.as_str() {
         "FocusCamera" => {
             let mut o = m("char");
+            let named = o.remove("camera");
             let target = match o.remove("char").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
                 Some(c) if (0.0..3.0).contains(&c) => json!(SLOTS[c as usize]),
-                _ => json!("point"),
+                _ => named.unwrap_or_else(|| json!("point")),
             };
             o.insert("target".into(), target);
             steps_to_beats(&mut o);
@@ -853,9 +888,9 @@ fn event_from_vslice(e: &SongEventData, map: &TempoMap) -> Event {
             ("actor.play", Value::Object(o))
         }
         "ScrollSpeed" => ("scroll.speed", Value::Object(m("scroll"))),
-        k => return Event { beat, kind: k.to_owned(), params: e.value.clone() },
+        k => return Event { beat, kind: k.to_owned(), params: e.value.clone(), only: e.only.clone() },
     };
-    Event { beat, kind: kind.into(), params }
+    Event { beat, kind: kind.into(), params, only: e.only.clone() }
 }
 
 fn event_to_vslice(e: &Event, map: &TempoMap) -> SongEventData {
@@ -868,10 +903,15 @@ fn event_to_vslice(e: &Event, map: &TempoMap) -> SongEventData {
     };
     let kind = match e.kind.as_str() {
         "cam.focus" => {
-            let c = match o.remove("target").as_ref().and_then(|v| v.as_str()) {
+            let target = o.remove("target").and_then(|v| v.as_str().map(str::to_owned));
+            let c = match &target {
                 Some(t) => SLOTS.iter().position(|s| *s == t).map_or(-1, |i| i as i64),
                 None => -1,
             };
+            // A 3D stage's own camera.
+            if let Some(n) = target.filter(|t| c < 0 && t != "point") {
+                o.insert("camera".into(), json!(n));
+            }
             o.insert("char".into(), json!(c));
             beats_to_steps(&mut o);
             "FocusCamera"
@@ -899,14 +939,34 @@ fn event_to_vslice(e: &Event, map: &TempoMap) -> SongEventData {
             "PlayAnimation"
         }
         "scroll.speed" => "ScrollSpeed",
-        k => return SongEventData { time, event_kind: k.to_owned(), value: e.params.clone() },
+        k => return SongEventData { time, event_kind: k.to_owned(), value: e.params.clone(), only: e.only.clone() },
     };
-    SongEventData { time, event_kind: kind.into(), value: Value::Object(o) }
+    SongEventData { time, event_kind: kind.into(), value: Value::Object(o), only: e.only.clone() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_difficulty_can_have_its_own_cast_and_events() {
+        let text = r#"{ "format": "rm-chart", "title": "T", "tempo": [{ "beat": 0, "bpm": 60 }], "variations": { "default": {
+            "stage": "a", "skin": "funkin", "actors": { "player": "bf", "opponent": "dad", "spectator": "gf" }, "lines": [],
+            "difficulties": { "easy": { "notes": {} }, "hard": { "notes": {}, "stage": "b", "skin": "pixel", "actors": { "opponent": "pico" } } },
+            "events": [[1, "X", { "v": 1 }], [2, "Y", null, ["hard"]]] } } }"#;
+        let song = Song::parse(text).unwrap();
+        let again = Song::parse(&song.to_pretty()).unwrap();
+        assert_eq!(again.variations, song.variations);
+        let (metadata, chart) = song.to_runtime("default").unwrap();
+        let back = Song::from_vslice(&[(metadata.clone(), chart.clone())], Source::VSlice).unwrap();
+        assert_eq!(back.variations.get("default").unwrap().difficulties, { let mut d = song.variations.get("default").unwrap().difficulties.clone(); d.0.iter_mut().for_each(|x| { x.1.rating = Some(0); x.1.notes = back.variations.get("default").unwrap().difficulties.get(&x.0).unwrap().notes.clone(); }); d });
+        let v = crate::song::SongVariation { metadata, chart };
+        let (easy, hard) = (v.for_difficulty("easy"), v.for_difficulty("hard"));
+        let set = |v: &crate::song::SongVariation| { let p = &v.metadata.play_data; [p.stage.clone(), p.note_style.clone(), p.characters.player.clone(), p.characters.opponent.clone()] };
+        assert_eq!(set(&easy), ["a", "funkin", "bf", "dad"]);
+        assert_eq!(set(&hard), ["b", "pixel", "bf", "pico"]);
+        assert_eq!((easy.chart.events.len(), hard.chart.events.len()), (1, 2));
+    }
 
     fn vslice() -> (SongMetadata, SongChartData) {
         let meta: SongMetadata = serde_json::from_str(

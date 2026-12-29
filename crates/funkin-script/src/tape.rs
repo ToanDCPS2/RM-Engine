@@ -194,6 +194,43 @@ fn to_tape(rt: &TapeRt, host: &mut dyn Host, v: Value) -> mt::Value {
     }
 }
 
+/// A list or a map (and those inside it) as Mixtape's own, for a script to
+/// count, change and loop over like one it made. Anything else as it is.
+pub fn native(v: &Value) -> Value {
+    fn go(v: &Value) -> Option<mt::Value> {
+        let item = |v: &Value| go(v).unwrap_or_else(|| match v {
+            Value::Bool(b) => mt::Value::Bool(*b),
+            Value::Int(i) => mt::Value::Int(*i),
+            Value::Float(x) => mt::Value::Float(*x),
+            Value::Str(s) => mt::Value::Str(s.clone()),
+            Value::Null => mt::Value::None,
+            v => foreign(Fv::Val(v.clone(), false)),
+        });
+        let mut m = mt::Map::default();
+        match v {
+            Value::Array(a) => return Some(mt::Value::list(a.borrow().iter().map(item).collect())),
+            Value::Object(o) => {
+                for (k, v) in o.borrow().iter() {
+                    m.insert(mt::MapKey::Str(k.clone()), item(v));
+                }
+            }
+            Value::Map(o) => {
+                let o = o.borrow();
+                for (k, v) in o.keys.iter().zip(&o.values) {
+                    let k = mt::MapKey::from_value(&item(k)).unwrap_or_else(|_| mt::MapKey::Str(k.to_string().into()));
+                    m.insert(k, item(v));
+                }
+            }
+            _ => return None,
+        }
+        Some(mt::Value::map(m))
+    }
+    match go(v) {
+        Some(t) => Value::Func(Rc::new(Func::Tape(t))),
+        None => v.clone(),
+    }
+}
+
 /// The engine side of a Mixtape call.
 struct Bridge<'a> {
     interp: &'a mut Interp,
@@ -838,6 +875,28 @@ impl Interp {
         let i = self.module_files.iter().position(|f| which(f))?;
         let id = self.modules[i].0;
         self.call_in_ids(host, name, args, vec![id]).pop()
+    }
+
+    /// A top-level variable of the first plain script whose file `which` picks
+    /// (`scripts.get_in`).
+    pub fn var_in_file(&mut self, which: impl Fn(&str) -> bool, name: &str, host: &mut dyn Host) -> Option<Value> {
+        let i = self.module_files.iter().position(|f| which(f))?;
+        let rt = self.tape.clone()?;
+        // SAFETY: reading a global between instructions.
+        let v = unsafe { (*rt.vm.get()).global(self.modules[i].0, name).cloned() }?;
+        Bridge { interp: self, host, rt: rt.clone() }.to_funkin(&v).ok()
+    }
+
+    /// Set it (`scripts.set_in`). False when no such script runs, or it has no
+    /// variable by that name.
+    pub fn set_var_in_file(&mut self, host: &mut dyn Host, which: impl Fn(&str) -> bool, name: &str, v: Value) -> bool {
+        let Some(i) = self.module_files.iter().position(|f| which(f)) else { return false };
+        let Some(rt) = self.tape.clone() else { return false };
+        let v = to_tape(&rt, host, v);
+        // SAFETY: writing a global between instructions.
+        let cur = CUR_VM.with(|c| c.get());
+        let vm = if cur.is_null() { rt.vm.get() } else { cur };
+        unsafe { (*vm).set_global(self.modules[i].0, name, v) }
     }
 
     fn call_in(&mut self, host: &mut dyn Host, name: &str, args: Vec<Value>, skip: Option<mt::ScriptId>) -> Vec<Value> {

@@ -242,7 +242,7 @@ pub fn legacy_chart(data: &FnfLegacyData) -> SongChartData {
         let Some(first) = s.notes.first() else { continue };
         if Some(s.must_hit) != last {
             last = Some(s.must_hit);
-            events.push(SongEventData { time: first.time, event_kind: "FocusCamera".into(), value: serde_json::json!({ "char": if s.must_hit { 0 } else { 1 } }) });
+            events.push(SongEventData { time: first.time, event_kind: "FocusCamera".into(), value: serde_json::json!({ "char": if s.must_hit { 0 } else { 1 } }), only: vec![] });
         }
     }
     match &data.speed {

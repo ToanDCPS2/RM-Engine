@@ -13,6 +13,7 @@
     {"name": "start_music", "kind": "fn", "args": [{"name": "opts", "type": "#{ volume?, force? }", "optional": true}], "status": "native", "doc": "Start the game over music.", "from": {"vslice": ["startDeathMusic"]}},
     {"name": "play_quote", "kind": "fn", "args": [], "status": "native", "doc": "Play one of the opponent's lines.", "from": {"vslice": ["playDeathQuote"]}},
     {"name": "play_sound", "kind": "fn", "args": [], "status": "native", "doc": "Play the death sound.", "from": {"vslice": ["playBlueBalledSFX"]}},
+    {"name": "center_player", "kind": "fn", "args": [], "status": "native", "doc": "Put the fallen player in the middle of what the camera shows right now (the camera still goes on to its focus).", "from": {"psych": ["GameOverSubstate.instance.boyfriend.screenCenter()"]}},
     {"name": "reset_zoom", "kind": "fn", "args": [], "status": "native", "doc": "Put the camera's zoom back to the stage's.", "from": {"vslice": ["resetCameraZoom"]}},
     {"name": "add", "kind": "fn", "args": [{"name": "sprite", "type": "sprite"}], "status": "native", "doc": "Show a sprite on the game over screen.", "from": {"vslice": ["GameOverSubState.instance.add"]}}
   ]

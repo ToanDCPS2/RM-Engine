@@ -62,6 +62,7 @@ mod shaders;
 mod dialogue;
 mod settings;
 mod spectrum;
+mod stage3d;
 mod stickers;
 mod video;
 mod world;
@@ -186,13 +187,13 @@ fn run(args: &[String]) -> Result<(), String> {
             for d in dirs {
                 let src = PathBuf::from(d);
                 let kind = crate::menus::mods::read_mod(&src).kind;
-                if matches!(kind, crate::menus::mods::ModKind::Psych | crate::menus::mods::ModKind::Codename) && base.is_none() {
+                if matches!(kind, crate::menus::mods::ModKind::Psych | crate::menus::mods::ModKind::Codename | crate::menus::mods::ModKind::CopyOver) && base.is_none() {
                     base = Some(base_asset_root(args)?);
                 }
                 let result = match kind {
                     crate::menus::mods::ModKind::VSlice | crate::menus::mods::ModKind::OldRm => crate::rm_mod::convert_vslice(&src, &crate::psych::Progress::default()),
                     // A Psych mod's conversion reads the base game's files (its characters and stages).
-                    crate::menus::mods::ModKind::Psych => crate::psych::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
+                    crate::menus::mods::ModKind::Psych | crate::menus::mods::ModKind::CopyOver => crate::psych::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
                     crate::menus::mods::ModKind::Codename => crate::codename::convert_mod(&src, base.as_deref().unwrap_or(Path::new(".")), &crate::psych::Progress::default()),
                     _ => {
                         eprintln!("{d}: not a V-Slice, Psych Engine or Codename Engine mod ({})", kind.label());

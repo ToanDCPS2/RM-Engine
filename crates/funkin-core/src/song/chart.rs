@@ -101,7 +101,7 @@ pub struct NoteParamData {
 
 /// Port of `SongEventData`. The value is kept as raw JSON; event handlers
 /// (camera focus, play animation, ...) interpret it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongEventData {
     #[serde(rename = "t")]
     pub time: f64,
@@ -109,6 +109,9 @@ pub struct SongEventData {
     pub event_kind: String,
     #[serde(rename = "v", default, skip_serializing_if = "serde_json::Value::is_null")]
     pub value: serde_json::Value,
+    /// The difficulties it plays in; empty: all of them (RM songs only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
 impl SongEventData {

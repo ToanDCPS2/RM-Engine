@@ -1,0 +1,27 @@
+Abandoned Factory
+Made in RM Engine's 3D stage editor. It uses work by:
+
+Abandoned Factory - Free Asset Pack (117 assets) by AlefranDev (@alefrandev)
+  License: CC0 1.0 Universal (public domain), https://creativecommons.org/publicdomain/zero/1.0/
+  https://alefrandev.itch.io/117-abandoned-factory-free-assets-pack
+  - models/barrel01.glb
+  - models/barrel02.glb
+  - models/bigroof01.glb
+  - models/fusebox01.glb
+  - models/mach_01_kosmos7_mainframe.glb
+  - models/mach_02_perun_missilelauncher.glb
+  - models/mach_05_rls40_radarstation.glb
+  - models/mach_07_rbmk12_reactorcore.glb
+  - models/mach_11_dg7_dieselgenerator.glb
+  - models/mach_12_tm400_powertransformer.glb
+  - models/mach_13_mr6_roboticarm.glb
+  - models/mach_14_iskra9_arccoil.glb
+  - models/mach_15_terminalt3_retrocomputer.glb
+  - models/oilcan02.glb
+  - models/server.glb
+  - models/suit-yellow.glb
+  - models/trash.glb
+  - models/wheel.glb
+  - models/woodbox01.glb
+  - models/woodbox02.glb
+  - models/woodbox03.glb

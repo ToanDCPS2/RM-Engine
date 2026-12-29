@@ -66,6 +66,17 @@ impl Song {
     }
 }
 
+impl SongVariation {
+    /// The variation as one difficulty plays it: its own cast, stage and
+    /// skin, and only the events it has.
+    pub fn for_difficulty(&self, difficulty: &str) -> Self {
+        let mut v = self.clone();
+        v.metadata.play_data.use_difficulty(difficulty);
+        v.chart.events.retain(|e| e.only.is_empty() || e.only.iter().any(|d| d == difficulty));
+        v
+    }
+}
+
 /// Indexes songs and levels in an asset root (the game's `assets/` directory).
 #[derive(Debug, Clone)]
 pub struct SongRegistry {
@@ -250,6 +261,13 @@ impl SongRegistry {
         self.root.join("songs").join(id.to_lowercase())
     }
 
+    /// A song's track: `<name>.ogg`, or its `.mp3` when that's the one there.
+    fn track(&self, id: &str, name: &str) -> PathBuf {
+        let ogg = self.songs_audio_dir(id).join(format!("{name}.ogg"));
+        let mp3 = ogg.with_extension("mp3");
+        if !crate::vfs::is_file(&ogg) && crate::vfs::is_file(&mp3) { mp3 } else { ogg }
+    }
+
     /// `songs/<id>/Inst[-<suffix>].ogg`. `instrumental` is the metadata's
     /// `characters.instrumental` (or an alt instrumental id).
     pub fn inst_path(&self, id: &str, instrumental: &str) -> PathBuf {
@@ -258,11 +276,11 @@ impl SongRegistry {
         } else {
             format!("-{instrumental}")
         };
-        self.songs_audio_dir(id).join(format!("Inst{suffix}.ogg"))
+        self.track(id, &format!("Inst{suffix}"))
     }
 
     fn voices_path(&self, id: &str, suffix: &str) -> PathBuf {
-        self.songs_audio_dir(id).join(format!("Voices{suffix}.ogg"))
+        self.track(id, &format!("Voices{suffix}"))
     }
 
     /// Port of `SongDifficulty.buildVoiceList`: player voices, then opponent voices,

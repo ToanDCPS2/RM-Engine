@@ -747,6 +747,10 @@ fn lua_props(src: &str, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> (Vec
     let mut sprites: HashMap<String, Prop> = HashMap::new();
     let mut order: Vec<(String, bool)> = vec![];
     let mut skipped = 0;
+    // (A function of its own that makes or adds sprites: the same.)
+    let mut partial = funcs.iter().any(|(name, body)| {
+        !name.starts_with("on") && ["makeLuaSprite(", "makeAnimatedLuaSprite(", "addLuaSprite("].iter().any(|c| body.contains(c)) && code.contains(&format!("{name}("))
+    });
     let mut graphic_size: HashMap<String, (f64, f64)> = HashMap::new();
     // Numeric `local x = ...` (and `x = ...`) lines, in order.
     let mut vars: HashMap<String, f64> = HashMap::new();
@@ -799,6 +803,13 @@ fn lua_props(src: &str, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> (Vec
         let tag = a(0).s().map(str::to_owned).unwrap_or_default();
         let sprite = sprites.get_mut(&tag);
         match (f.as_str(), sprite) {
+            // A picture or place only known while it runs: the converted script makes this one itself
+            // (it would take the stage's, at the wrong place, for its own).
+            ("makeLuaSprite" | "makeAnimatedLuaSprite", _) if (0..4).any(|i| raw.get(i).is_some_and(|r| !matches!(r.trim(), "" | "nil")) && matches!(a(i), Arg::Other)) => {
+                sprites.remove(&tag);
+                order.retain(|(t, _)| *t != tag);
+                partial = true;
+            }
             ("makeLuaSprite" | "makeAnimatedLuaSprite", _) => {
                 let p = Prop::new(&tag, a(1).s().unwrap_or(""), a(2).n().unwrap_or(0.0), a(3).n().unwrap_or(0.0));
                 sprites.insert(tag, p);
@@ -907,6 +918,11 @@ fn lua_props(src: &str, size: &dyn Fn(&str, bool) -> Option<(f64, f64)>) -> (Vec
             }
         }
     }
+    // With some of them left to the script, the order of the rest among those
+    // is only known there: it makes and adds them all.
+    if partial {
+        return (vec![], vec![], skipped);
+    }
     (back, front, skipped)
 }
 
@@ -973,6 +989,15 @@ mod tests {
         assert_eq!((back[1].x, back[1].y), (2080.0, -768.0));
         assert_eq!((front[0].x, front[0].y), (4360.0, 592.0));
         assert_eq!((front[1].x, front[1].y), (640.0, 700.0));
+    }
+
+    #[test]
+    fn places_only_known_while_running() {
+        let src = "local at = {-735, -500}\nfunction onCreate()\n makeAnimatedLuaSprite('noise', 'noise', at[1], at[2] + 5)\n addLuaSprite('noise')\n makeLuaSprite('plain', nil, -20, 30)\n makeGraphic('plain', 10, 10, 'FFFFFF')\n addLuaSprite('plain')\nend\n";
+        let (back, _, _) = lua_props(src, &|_, _| None);
+        assert!(back.is_empty());
+        let (back, _, _) = lua_props(&src.replace("at[1], at[2] + 5", "-735, -495"), &|_, _| None);
+        assert_eq!(back.iter().map(|p| (p.name.as_str(), p.x)).collect::<Vec<_>>(), [("noise", -735.0), ("plain", -20.0)]);
     }
 
     #[test]

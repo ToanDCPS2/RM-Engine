@@ -19,7 +19,7 @@ Characters. player, opponent and spectator are the three slots: they always mean
 | `actor.alpha: float` | Opacity, 0 to 1. |
 | `actor.visible: bool` | Shown or hidden. |
 | `actor.angle: float` | Rotation in degrees. |
-| `actor.scale: float` | Size (1 = as the character file sets it), growing from the feet. |
+| `actor.scale: float` | Size (1 = as the character file sets it), growing from the feet. Setting it takes [width, height] too. |
 | `actor.color: color` | Tint. |
 | `actor.anim: string (read only)` | The animation playing now. |
 | `actor.idle_suffix: string` | Added to dance animations from now on ("-alt"). |
@@ -32,10 +32,16 @@ Characters. player, opponent and spectator are the three slots: they always mean
 | `actor.dance()` | The next step of the dance. |
 | `actor.has_anim(anim)` | Does the character have this animation? |
 | `actor.swap_to(id)` | Put another character in this slot. |
+| `actor.parallax: [x, y]` | How much it moves with the camera: 1 moves with the world, 0 stays put. |
+| `actor.parallax_x: float` | How much it moves with the camera sideways. |
+| `actor.parallax_y: float` | How much it moves with the camera up and down. |
 | `actor.scale_x: float` | Width multiplier. |
 | `actor.scale_y: float` | Height multiplier. |
+| `actor.update_size()` | Measure the character again: its box (left, top, width, height) takes the size of the pose it is in, keeping its top left corner. In a song from Psych. |
 | `actor.no_dance: bool` | Stop it dancing until this is false again. It still sings. |
 | `actor.hold_anim: bool` | Keep the current animation until it ends: no dancing over it. |
+| `actor.pose_time: float` | Seconds left of a held pose: a hold_anim animation stays up this long after it ends, and a "hey" or "cheer" goes back to dancing when it runs out. |
+| `actor.frame_count: int (read only)` | How many frames the animation playing now has. |
 | `actor.frame: int` | The frame of the animation showing now. |
 | `actor.sheet: string (read only)` | The picture sheet the character is drawn from, for `sprite.load`. |
 | `actor.frame_name: string (read only)` | The name of the sheet frame showing now. |
@@ -43,8 +49,9 @@ Characters. player, opponent and spectator are the three slots: they always mean
 | `actor.offset_y: float (read only)` | How far up the current animation is drawn from the hitbox corner. |
 | `actor.dance_every: float` | Dance every this many beats. |
 | `actor.hold_time: float` | Seconds the current sing pose has been held; 0 holds it longer. |
-| `actor.sing_time: float` | How long a sing pose is held, in steps. |
-| `actor.icon: string` | The health icon's name. *(planned)* |
+| `actor.health_color: list (read only)` | The character's health bar colour as [red, green, blue], 0 to 255: the one in its file, or its icon's main colour. |
+| `actor.sing_time: float` | How long a sing pose is held (one is 1.1 steps, as in Psych's character files). |
+| `actor.icon: string (read only)` | The name of the character's health icon. To show another, set hud.icon_player.icon or hud.icon_opponent.icon. |
 | `actor.shader: shader` | A shader drawn over the character. |
 | `actor.order: int` | Its place in the stage's draw order: higher draws on top. |
 | `actor.focus_x: float` | Where the camera looks for them: x. |
@@ -53,7 +60,7 @@ Characters. player, opponent and spectator are the three slots: they always mean
 | `actor.on_anim_done: fn(name)` | Run each time an animation ends; none stops it. |
 | `actor.on_anim_frame: fn(name, frame, index)` | Run each time the frame changes; none stops it. |
 | `actor.frame_info: #{ uv, angle } (read only)` | The picture showing now: uv is its box on the sheet (x, y, width, height from 0 to 1), angle how far it is turned there. |
-| `actor.spawn(id)` | Another character, to place with `stage.add` (`#{ events: true }`: it hears the song's events and dances). |
+| `actor.spawn(id, options?)` | Another character, to place with `stage.add` (`#{ events: true }`: it hears the song's events and dances). `player: true`: it faces the player's way. |
 
 ## Examples
 

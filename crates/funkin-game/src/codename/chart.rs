@@ -364,7 +364,7 @@ pub fn convert_events(
     let slot = |line: f64| lay.slots.get(line.max(0.0) as usize).copied();
     let target = |s: usize| ["bf", "dad", "gf"][s.min(2)];
     let mut out = vec![];
-    let mut push = |t: f64, kind: &str, value: Value| out.push(SongEventData { time: t, event_kind: kind.into(), value });
+    let mut push = |t: f64, kind: &str, value: Value| out.push(SongEventData { time: t, event_kind: kind.into(), value, only: vec![] });
     let mut focused_at_start = false;
     for e in &c.events {
         let t = e.time;
@@ -481,7 +481,7 @@ pub fn convert_events(
     // Codename looks at strum line 0 until a camera event says otherwise.
     if !focused_at_start {
         if let Some(&s) = lay.slots.first() {
-            out.insert(0, SongEventData { time: 0.0, event_kind: "FocusCamera".into(), value: json!({ "char": s, "cneLine": 0 }) });
+            out.insert(0, SongEventData { time: 0.0, event_kind: "FocusCamera".into(), value: json!({ "char": s, "cneLine": 0 }), only: vec![] });
         }
     }
     // An extra strum line whose character stands in the girlfriend's spot
@@ -494,7 +494,7 @@ pub fn convert_events(
         }
         for n in l.notes.iter().filter(|n| n.id >= 0) {
             let dir = ["LEFT", "DOWN", "UP", "RIGHT"][(n.id % 4) as usize];
-            out.push(SongEventData { time: n.time, event_kind: "PlayAnimation".into(), value: json!({ "target": "gf", "anim": format!("sing{dir}"), "force": true }) });
+            out.push(SongEventData { time: n.time, event_kind: "PlayAnimation".into(), value: json!({ "target": "gf", "anim": format!("sing{dir}"), "force": true }), only: vec![] });
             sung += 1;
         }
     }
@@ -667,7 +667,7 @@ pub fn write_song(ctx: &mut Ctx, s: &SongSource, [player, gf, opponent]: [&Strin
             let mut ev = c.camera_events(&[], false);
             let mut sk = HashMap::new();
             let mut resolve = |name: &str, slot: usize| crate::psych::resolve_character(ctx, Some(name), [Role::Player, Role::Opponent, Role::Girlfriend][slot.min(2)]);
-            ev.extend(crate::psych::chart::convert_events(&c.events, &tcs, &mut sk, &mut resolve));
+            ev.extend(crate::psych::chart::convert_events(&c.events, &tcs, &mut sk, c.player2.as_deref().is_some_and(|p| p.starts_with("gf")), &mut resolve));
             skipped.extend(sk);
             (ev, tcs, (String::new(), String::new()))
         }

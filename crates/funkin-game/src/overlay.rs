@@ -167,7 +167,7 @@ pub struct SoundTray {
     max: Option<Arc<Pcm>>,
 }
 
-const TRAY_SCALE: f32 = 0.3;
+pub(crate) const TRAY_SCALE: f32 = 0.3;
 
 impl SoundTray {
     pub fn new(gfx: &mut Gfx, assets: &Assets) -> Self {
@@ -277,10 +277,10 @@ pub(crate) fn timestamp() -> String {
     }
 }
 
-const PREVIEW_INITIAL_DELAY: f32 = 0.25;
-const PREVIEW_FADE_IN: f32 = 0.3;
-const PREVIEW_HOLD: f32 = 1.25;
-const PREVIEW_FADE_OUT: f32 = 0.3;
+pub(crate) const PREVIEW_INITIAL_DELAY: f32 = 0.25;
+pub(crate) const PREVIEW_FADE_IN: f32 = 0.3;
+pub(crate) const PREVIEW_HOLD: f32 = 1.25;
+pub(crate) const PREVIEW_FADE_OUT: f32 = 0.3;
 
 pub struct Screenshots {
     sfx: Option<Arc<Pcm>>,

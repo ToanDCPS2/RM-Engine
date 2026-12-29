@@ -80,6 +80,14 @@ impl Strumline {
         self.keys_held = [false; MAX_KEY_COUNT];
     }
 
+    /// These notes instead, played ones too (a script added or moved some).
+    pub fn replace_notes(&mut self, notes: Vec<PlayNote>) {
+        self.notes = notes;
+        self.notes.sort_by(|a, b| a.strum_time().total_cmp(&b.strum_time()));
+        self.cursor = 0;
+        self.advance_cursor();
+    }
+
     /// Index of the first note that may still change state.
     pub fn cursor(&self) -> usize {
         self.cursor

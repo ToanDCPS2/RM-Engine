@@ -119,6 +119,7 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         lua_camera: false,
         copied_events: Default::default(),
         stand_ins: HashMap::new(),
+        album: "fnf-mod",
         rm_writes: vec![],
     };
     let result = run(&mut ctx, progress).and_then(|mut outcome| {
@@ -322,6 +323,7 @@ fn run(ctx: &mut Ctx, progress: &Progress) -> Result<Outcome, String> {
     progress.tick();
 
     let outcome = Outcome {
+        mod_bugs: 0,
         dir: PathBuf::new(),
         songs: converted.len(),
         characters: ctx.characters.len(),

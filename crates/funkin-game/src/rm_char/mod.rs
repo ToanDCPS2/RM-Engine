@@ -968,7 +968,7 @@ fn empty_character(name: &str) -> Character {
 }
 
 /// Character folders (`characters/<id>/character.json`).
-fn list_chars(root: &std::path::Path) -> Vec<String> {
+pub(crate) fn list_chars(root: &std::path::Path) -> Vec<String> {
     let dir = root.join("characters");
     let mut out: Vec<String> = funkin_core::vfs::read_dir(&dir)
         .map(|l| l.into_iter().filter(|e| funkin_core::vfs::is_file(&e.path.join("character.json"))).filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect())

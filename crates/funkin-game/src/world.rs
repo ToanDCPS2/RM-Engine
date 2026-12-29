@@ -1,6 +1,7 @@
 //! The game world behind the HUD: a stage (`Stage.hx`), its three characters
 //! (`BaseCharacter.hx`), and the game camera driven by song events.
 
+use std::collections::HashMap;
 use funkin_core::camera::GameCamera;
 use funkin_core::play::NoteDirection;
 use funkin_core::song::SongEventData;
@@ -15,6 +16,18 @@ pub enum CharType {
     Bf,
     Dad,
     Gf,
+}
+
+/// A finished animation goes on into its `<name>-hold`, or its `<name>-loop`
+/// (Psych Engine's name for it), when the character has one.
+fn play_follow_up(a: &mut Actor) {
+    let cur = a.current();
+    if !a.finished() || cur.ends_with("-hold") || cur.ends_with("-loop") {
+        return;
+    }
+    if let Some(next) = ["-hold", "-loop"].map(|e| format!("{cur}{e}")).into_iter().find(|n| a.has_anim(n)) {
+        a.play(&next, false, false);
+    }
 }
 
 pub struct Character {
@@ -69,6 +82,9 @@ fn psych_sing_steps(id: &str) -> f64 {
 fn dir_upper(d: NoteDirection) -> &'static str {
     ["LEFT", "DOWN", "UP", "RIGHT"][d.index() % 4]
 }
+
+/// Psych Engine's note kind whose singer does their "hey" (Girlfriend: "cheer") instead.
+pub const HEY_NOTE: &str = "Hey!";
 
 impl Character {
     /// The sing direction as drawn: a mirrored character's left is its right.
@@ -236,7 +252,7 @@ impl Character {
             l.push(force);
             return;
         }
-        if self.actor.no_dance || (self.actor.held && !self.actor.finished()) {
+        if self.actor.no_dance || self.actor.held {
             return;
         }
         if !force {
@@ -317,10 +333,22 @@ impl Character {
                 self.hold_timer = 0.0;
             } else if psych && kind == "alt" {
                 self.sing_suffix(dir, !hit, "alt");
-            } else {
+            } else if !(hit && kind == HEY_NOTE && self.hey()) {
                 self.sing(dir, !hit);
             }
         }
+    }
+
+    /// A [`HEY_NOTE`]'s pose, for as long as in Psych. False: the character has none.
+    fn hey(&mut self) -> bool {
+        let name = if self.kind == CharType::Gf { "cheer" } else { "hey" };
+        if !self.actor.has_anim(name) {
+            return false;
+        }
+        self.actor.play(name, true, true);
+        self.hold_timer = 0.0;
+        self.actor.pose_time = 0.6;
+        true
     }
 
     pub fn on_step(&mut self, step: i64) {
@@ -390,13 +418,22 @@ impl Character {
     pub fn update(&mut self, elapsed: f64, step_ms: f64, sustaining: bool, keys_held: bool) {
         let was_finished = self.actor.finished();
         self.actor.update(elapsed as f32);
-        // A held animation is over: back to dancing.
-        if self.actor.held && self.actor.finished() {
+        // A held animation is over: back to dancing, a frame after its last so
+        // scripts can see it finished (and change the idle first).
+        if self.actor.held && was_finished && self.actor.pose_time <= 0.0 {
             self.actor.held = false;
             self.hold_timer = 0.0;
             self.dance(true);
         }
         let cur = self.actor.current().to_owned();
+        // Psych's `heyTimer`: then a "hey" or "cheer" is over.
+        if self.actor.pose_time > 0.0 {
+            self.actor.pose_time -= elapsed;
+            if self.actor.pose_time <= 0.0 && matches!(cur.as_str(), "hey" | "cheer") {
+                self.actor.unlock();
+                self.dance(true);
+            }
+        }
         // onAnimationFinished: back to the idle straight after an `-end`, combo or drop animation.
         if !was_finished
             && self.actor.finished()
@@ -404,10 +441,7 @@ impl Character {
         {
             self.dance(true);
         }
-        let cur = self.actor.current().to_owned();
-        if self.actor.finished() && !cur.ends_with("-hold") && self.actor.has_anim(&format!("{cur}-hold")) {
-            self.actor.play(&format!("{cur}-hold"), false, false);
-        }
+        play_follow_up(&mut self.actor);
         // PlayState zeroes the hold timer while a sustain is held: always for
         // the opponent, for BF only in botplay (no keys down while it sustains).
         if sustaining && !self.psych && (self.kind != CharType::Bf || !keys_held) {
@@ -435,7 +469,7 @@ impl Character {
             if self.hold_timer > sing_sec && should_stop {
                 self.hold_timer = 0.0;
                 let cur = self.actor.current().to_owned();
-                let base = cur.strip_suffix("-hold").unwrap_or(&cur);
+                let base = cur.strip_suffix("-hold").or_else(|| cur.strip_suffix("-loop")).unwrap_or(&cur);
                 let end = format!("{base}-end");
                 if self.actor.has_anim(&end) {
                     self.actor.play(&end, false, false);
@@ -470,6 +504,10 @@ impl Character {
     }
 }
 
+/// What Psych's play screen lists after the characters: its messages, time
+/// bar (3), strums, splashes, camera point, health bar (2), icons and texts (2).
+const PSYCH_HUD_PARTS: usize = 13;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     Prop(usize),
@@ -483,6 +521,24 @@ pub enum TrailOf {
     Char(usize),
     Prop(usize),
 }
+
+/// The `stage.lights` event: the stage in the dark behind the characters, who
+/// take the lights' colour (Psych 0.5's "Blammed Lights").
+#[derive(Default)]
+struct StageLights {
+    /// How dark the stage is: now, and the fade's start and end.
+    dark: [f32; 3],
+    /// The characters' colours at the start of the fade, and the one they fade to.
+    from: [[f32; 3]; 3],
+    to: [f32; 3],
+    /// Seconds into the fade, and how long it is; none: no fade.
+    fade: Option<(f32, f32)>,
+    /// The colour on now; none: the lights are off.
+    on: Option<[f32; 3]>,
+}
+
+/// The colours "random" picks from.
+const LIGHTS: [&str; 5] = ["#31A2FD", "#31FD8C", "#F794F7", "#F96D63", "#FBA633"];
 
 /// `FunkTrail` / `FlxTrail`: fading copies of a character's recent frames
 /// (Spirit's `evilTrail`), made by a script and drawn once `add`ed.
@@ -604,9 +660,17 @@ pub struct World {
     /// Camera bops on the beat (`Preferences.zoomCamera`).
     pub zoom_camera: bool,
     trails: Vec<Trail>,
+    lights: StageLights,
     pub(crate) singers: Vec<PropSinger>,
+    /// How long characters scripts spawned have held their sing pose.
+    pub(crate) spawn_holds: HashMap<usize, f64>,
+    /// Sing times scripts gave spawned characters, in steps.
+    spawn_sings: HashMap<usize, f64>,
     /// The last `FocusCamera` target (0 player, 1 opponent, 2 girlfriend, -1 a point).
     pub focus_char: i64,
+    /// It's the player's turn: the camera was last sent to the player, or to
+    /// the girlfriend on the player's side (`turn`).
+    pub player_turn: bool,
     /// `cam.lock(true)` (Mixtape API): chart camera events leave the camera alone.
     pub cam_locked: bool,
     /// That event's `x`/`y` offset from the character's focus point.
@@ -624,6 +688,8 @@ pub struct World {
     pub psych: bool,
     /// The song came from Psych or Codename ([`Character::use_ported_sings`]).
     pub ported_sings: bool,
+    /// The 3D stage this song plays on, if it's one.
+    pub scene3d: Option<Box<std::cell::RefCell<crate::stage3d::scene::Scene>>>,
 }
 
 impl World {
@@ -703,6 +769,9 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 
 impl World {
     pub fn load(gfx: &mut Gfx, assets: &Assets, stage_id: &str, bf: &str, dad: &str, gf: &str) -> Result<Self, String> {
+        if let Some(id) = stage_id.strip_prefix(crate::stage3d::format::PREFIX) {
+            return crate::stage3d::scene::load_world(gfx, assets, id, [bf, dad, gf]);
+        }
         let stage = load_stage(&assets.root, stage_id).map_err(|e| e.to_string())?;
         Ok(Self::from_data(gfx, assets, None, stage, bf, dad, gf).0)
     }
@@ -765,7 +834,7 @@ impl World {
 
         let added: std::collections::HashMap<Slot, u64> = order.iter().enumerate().map(|(n, s)| (*s, n as u64)).collect();
         let next_added = order.len() as u64;
-        (Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), tracked: None, still_box: None, top: TopCam::default(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0, cam_locked: false, focus_offset: [0.0; 2], last_focus: None, focus_held: false, psych: false, ported_sings: false, over_hud: Vec::new() }, built)
+        (Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), tracked: None, still_box: None, top: TopCam::default(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), lights: StageLights::default(), singers: Vec::new(), spawn_holds: HashMap::new(), spawn_sings: HashMap::new(), focus_char: 0, player_turn: true, cam_locked: false, focus_offset: [0.0; 2], last_focus: None, focus_held: false, psych: false, ported_sings: false, over_hud: Vec::new(), scene3d: None }, built)
     }
 
     /// The draw order a stage loads in: props in file order, then the
@@ -820,8 +889,12 @@ impl World {
             camera: GameCamera::new(1.0, 1280.0, 720.0),
             zoom_camera: false,
             trails: Vec::new(),
+            lights: StageLights::default(),
             singers: Vec::new(),
+            spawn_holds: HashMap::new(),
+            spawn_sings: HashMap::new(),
             focus_char: 0,
+            player_turn: true,
             cam_locked: false,
             focus_offset: [0.0; 2],
             last_focus: None,
@@ -829,6 +902,7 @@ impl World {
             over_hud: Vec::new(),
             psych: false,
             ported_sings: false,
+            scene3d: None,
         }
     }
 
@@ -864,6 +938,69 @@ impl World {
         } else {
             chars.min().map_or(0, |z| z.saturating_sub(1))
         }
+    }
+
+    /// `sprite.place(n)`: a sprite (or a character) as number `n` of what's
+    /// shown, counted from the back; past the end, in front of it all.
+    pub fn place(&mut self, i: usize, character: bool, n: usize) {
+        let me = if character { Slot::Char(i) } else { Slot::Prop(i) };
+        let z = |s: &Slot, w: &World| match s {
+            Slot::Prop(i) => w.props[*i].z_index,
+            Slot::Char(i) => w.chars[*i].as_ref().map_or(0, |c| c.actor.z_index),
+            Slot::Trail(i) => w.trails[*i].z,
+        };
+        let others: Vec<(Slot, i32)> = self.order.iter().filter(|s| **s != me).map(|s| (*s, z(s, self))).collect();
+        // In a song from Psych, its list has the places of a hidden girlfriend and
+        // of the HUD's own parts too, straight after the characters.
+        let mut n = n;
+        if let (true, Some(last)) = (self.psych, others.iter().rposition(|(s, _)| matches!(s, Slot::Char(_)))) {
+            if n > last {
+                let hidden = self.chars.len() - others.iter().filter(|(s, _)| matches!(s, Slot::Char(_))).count();
+                n = n.saturating_sub(hidden + PSYCH_HUD_PARTS).max(last + 1);
+            }
+        }
+        let mut at = match others.get(n) {
+            Some((_, front)) => {
+                if n > 0 && others[n - 1].1 >= front - 1 {
+                    // No room between the two: the front ones move up.
+                    for (s, z) in &others[n..] {
+                        let z = z.saturating_add(2);
+                        match s {
+                            Slot::Prop(i) => self.props[*i].z_index = z,
+                            Slot::Char(i) => {
+                                if let Some(c) = &mut self.chars[*i] {
+                                    c.actor.z_index = z;
+                                }
+                            }
+                            Slot::Trail(i) => self.trails[*i].z = z,
+                        }
+                    }
+                    front + 1
+                } else {
+                    front - 1
+                }
+            }
+            None => others.last().map_or(1, |(_, z)| z.saturating_add(1)),
+        };
+        // (A sprite at 0 has no order of its own yet.)
+        if at == 0 && !character {
+            let room = n == 0 || others.get(n - 1).is_none_or(|(_, z)| *z < -1);
+            at = if room { -1 } else { 0 };
+        }
+        match me {
+            Slot::Char(i) => {
+                if let Some(c) = &mut self.chars[i] {
+                    c.actor.z_index = at;
+                }
+            }
+            Slot::Prop(i) => {
+                if let Some(p) = self.props.get_mut(i) {
+                    p.z_index = at;
+                }
+            }
+            Slot::Trail(_) => {}
+        }
+        self.refresh();
     }
 
     /// `props[i]` behind everything on the stage.
@@ -958,10 +1095,65 @@ impl World {
         Character::load(gfx, assets, id, kind, &stage_slot, !self.psych)
     }
 
+    /// Psych's girlfriend as the opponent (Tutorial): they stand on the
+    /// girlfriend's own spot and that one hides, or two would show. `first`:
+    /// at the start of a song, where Psych also leaves out the `position` in
+    /// their file.
+    fn girlfriend_opponent(&mut self, first: bool) {
+        use crate::psych::SLOT_SHIFT;
+        let spot = |s: &Option<funkin_core::stage::StageCharacter>, k: usize| s.as_ref().map(|s| [s.position[0] - SLOT_SHIFT[k][0], s.position[1] - SLOT_SHIFT[k][1]]);
+        let (gf, dad) = (spot(&self.stage.characters.gf, 2), spot(&self.stage.characters.dad, 1));
+        let Some(c) = self.chars[1].as_mut().filter(|c| c.id.starts_with("gf")) else { return };
+        if let (Some(gf), Some(dad)) = (gf, dad) {
+            let own = c.hitbox.filter(|_| first).map_or([0.0; 2], |h| [h[0] + SLOT_SHIFT[1][0], h[1] + SLOT_SHIFT[1][1]]);
+            let d = [0, 1].map(|i| gf[i] - dad[i] - own[i]);
+            for i in 0..2 {
+                c.focus[i] += d[i];
+                c.death_focus[i] += d[i];
+                c.feet[i] += d[i] as f32;
+                c.original[i] += d[i] as f32;
+            }
+            c.actor.x += d[0] as f32;
+            c.actor.y += d[1] as f32;
+        }
+        c.actor.scroll = [0.95, 0.95];
+        c.actor.dance_every = 2.0;
+        if let Some(gf) = self.chars[2].as_mut() {
+            gf.actor.visible = false;
+        }
+    }
+
+    /// From here on the song plays by Psych's rules.
+    pub fn use_psych_rules(&mut self) {
+        self.psych = true;
+        for c in self.chars.iter_mut().flatten() {
+            c.use_psych_rules();
+        }
+        self.girlfriend_opponent(true);
+        // At the same depth, Psych's player is in front of the opponent.
+        let (bf, dad) = (self.added.get(&Slot::Char(0)).copied().unwrap_or(0), self.added.get(&Slot::Char(1)).copied().unwrap_or(0));
+        if bf <= dad {
+            self.added.insert(Slot::Char(0), dad.max(1));
+            self.added.insert(Slot::Char(1), bf.min(dad.max(1) - 1));
+            self.refresh();
+        }
+    }
+
     /// Put a character in a slot, replacing the one there (and its health icon).
     pub fn put_character(&mut self, slot: usize, mut c: Character) {
         if self.psych {
+            // The girlfriend shows again once the opponent isn't one.
+            let is_gf = |id: &str| id == "gf" || id.starts_with("gf-");
+            if slot == 1 && !is_gf(&c.id) && self.chars[1].as_ref().is_some_and(|was| is_gf(&was.id)) {
+                if let Some(gf) = self.chars[2].as_mut() {
+                    gf.actor.visible = true;
+                }
+            }
             c.use_psych_rules();
+            // `Change Character` keeps `lastAlpha`.
+            if let Some(was) = &self.chars[slot] {
+                c.actor.alpha = was.actor.alpha;
+            }
         }
         if self.ported_sings {
             c.use_ported_sings();
@@ -969,11 +1161,17 @@ impl World {
         let id = c.id.clone();
         let listed = self.order.iter().any(|s| matches!(s, Slot::Char(j) if *j == slot));
         self.chars[slot] = Some(c);
+        if self.psych && slot == 1 {
+            self.girlfriend_opponent(false);
+        }
         if !listed {
             self.order.push(Slot::Char(slot));
         }
-        self.added.insert(Slot::Char(slot), self.next_added);
-        self.next_added += 1;
+        // (Psych's take the place in the drawing order of the one before.)
+        if !(self.psych && listed) {
+            self.added.insert(Slot::Char(slot), self.next_added);
+            self.next_added += 1;
+        }
         // Stage.addCharacter calls initHealthIcon for bf and dad.
         if slot < 2 {
             self.swapped.push((slot, id));
@@ -994,6 +1192,24 @@ impl World {
     /// `remove(sprite)`.
     pub fn remove_prop(&mut self, i: usize) {
         self.order.retain(|s| !matches!(s, Slot::Prop(j) if *j == i));
+    }
+
+    /// How long a character holds a sing pose, in steps (`id`: `CHAR | slot`, or a prop).
+    pub fn sing_steps(&self, id: u64) -> Option<f64> {
+        if id & crate::scripting::CHAR != 0 {
+            return self.chars.get((id & 0xFF) as usize)?.as_ref().map(|c| c.sing_time_steps);
+        }
+        self.spawn_sings.get(&(id as usize)).copied()
+    }
+
+    pub fn set_sing_steps(&mut self, id: u64, steps: f64) {
+        if id & crate::scripting::CHAR != 0 {
+            if let Some(Some(c)) = self.chars.get_mut((id & 0xFF) as usize) {
+                c.sing_time_steps = steps;
+            }
+        } else {
+            self.spawn_sings.insert(id as usize, steps);
+        }
     }
 
     /// `character.characterType = t` on a fetched character.
@@ -1059,6 +1275,9 @@ impl World {
             return;
         }
         if let Some(c) = self.char_mut(who) {
+            if kind == HEY_NOTE && c.hey() {
+                return;
+            }
             c.hold_tick(dir, suffix.unwrap_or(if kind == "alt" { "-alt" } else { "" }));
         }
     }
@@ -1074,9 +1293,16 @@ impl World {
         for c in self.chars.iter_mut().flatten() {
             c.on_step(step);
         }
+        if let Some(s) = &self.scene3d {
+            s.borrow_mut().on_step(step);
+        }
     }
 
     pub fn update(&mut self, elapsed: f64, step_ms: f64, holding: [bool; 3], keys_held: bool) {
+        self.fade_lights(elapsed as f32);
+        if let Some(s) = &self.scene3d {
+            s.borrow_mut().update(elapsed as f32, step_ms as f32);
+        }
         // A Psych song aims at where the character stands and how big it is now
         // (a script's `scaleObject` or move), as `moveCameraSection` does.
         if self.psych {
@@ -1110,7 +1336,19 @@ impl World {
             c.cam.update_shake(elapsed);
         }
         for p in &mut self.props {
+            let was_finished = p.finished();
             p.update(elapsed as f32);
+            // A spawned character's `hold_anim` ends with the animation, as the slots' own do.
+            if p.held && p.char_dance && was_finished {
+                p.held = false;
+                p.bop(true);
+            }
+            if p.char_dance {
+                play_follow_up(p);
+            }
+        }
+        for (i, t) in &mut self.spawn_holds {
+            *t = if self.props.get(*i).is_some_and(|a| a.current().starts_with("sing")) { *t + elapsed } else { 0.0 };
         }
         for s in &mut self.singers {
             let Some(a) = self.props.get(s.prop) else { continue };
@@ -1178,8 +1416,23 @@ impl World {
             let dir = if has_dir || ease == "linear" { String::new() } else { text(m, "easeDir").unwrap_or_else(|| "In".to_owned()) };
             (ease.clone(), format!("{ease}{dir}"))
         };
+        if ev.event_kind == "FocusCamera" {
+            let m = ev.value_as_struct("char");
+            match num(&m, "char").unwrap_or(0.0) as i64 {
+                0 => self.player_turn = true,
+                1 => self.player_turn = false,
+                2 => self.player_turn = text(&m, "turn").as_deref() == Some("player"),
+                _ => {}
+            }
+        }
         match ev.event_kind.as_str() {
-            "FocusCamera" if self.cam_locked || (self.psych && self.focus_held && !own_focus(ev)) => self.last_focus = Some(ev.clone()),
+            "FocusCamera" if self.cam_locked || (self.psych && self.focus_held && !own_focus(ev)) => {
+                // Whose turn it is goes on under a script's own camera (`mustHitSection`).
+                if let Some(c) = num(&ev.value_as_struct("char"), "char").filter(|c| (0.0..=2.0).contains(c)) {
+                    self.focus_char = c as i64;
+                }
+                self.last_focus = Some(ev.clone());
+            }
             "FocusCamera" => {
                 self.focus_held = false;
                 self.last_focus = Some(ev.clone());
@@ -1193,7 +1446,9 @@ impl World {
                     2 => self.chars[2].as_ref().map(|c| c.focus),
                     _ => Some([0.0, 0.0]),
                 };
-                let Some(base) = base else { return };
+                // One of a 3D stage's own cameras.
+                let named = text(&m, "camera").filter(|_| self.scene3d.is_some()).and_then(|c| self.stage.rm_camera_nodes.iter().find(|n| n.name == c)).map(|n| [n.x, n.y]);
+                let Some(base) = named.or(base) else { return };
                 self.focus_offset = [x, y];
                 let (tx, ty) = (base[0] + x, base[1] + y);
                 let (ease, full) = ease_name(&m, "CLASSIC");
@@ -1283,6 +1538,10 @@ impl World {
                     self.camera.shake_hud(i, d);
                 }
             }
+            "stage.lights" => {
+                let m = ev.value_as_struct("color");
+                self.stage_lights(text(&m, "color").as_deref().unwrap_or(""), num(&m, "seconds").unwrap_or(1.0) as f32);
+            }
             "SetTargetBopSpeed" => {
                 let m = ev.value_as_struct("target");
                 let target = text(&m, "target").unwrap_or_else(|| "boyfriend".to_owned());
@@ -1302,6 +1561,51 @@ impl World {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Turn the stage lights to a colour ("#RRGGBB" or "random"), or off (empty).
+    /// The dark fades in; with the lights already on, the colour changes at once.
+    fn stage_lights(&mut self, color: &str, seconds: f32) {
+        let pick = |s: &str| crate::rm_char::hex(s).map(|c| [c[0], c[1], c[2]]);
+        let color = if color.trim().eq_ignore_ascii_case("random") {
+            use std::hash::{BuildHasher, Hasher};
+            let n = std::collections::hash_map::RandomState::new().build_hasher().finish() as usize;
+            let others: Vec<[f32; 3]> = LIGHTS.iter().filter_map(|c| pick(c)).filter(|c| Some(*c) != self.lights.on).collect();
+            Some(others[n % others.len()])
+        } else {
+            pick(color.trim())
+        };
+        let l = &mut self.lights;
+        let was_dark = l.dark[0] > 0.0;
+        l.on = color;
+        l.to = color.unwrap_or([1.0; 3]);
+        l.dark = [l.dark[0], l.dark[0], if color.is_some() { 1.0 } else { 0.0 }];
+        for (from, c) in l.from.iter_mut().zip(&self.chars) {
+            *from = c.as_ref().map_or([1.0; 3], |c| [c.actor.color[0], c.actor.color[1], c.actor.color[2]]);
+        }
+        let now = color.is_some() && was_dark;
+        l.fade = Some((0.0, if now { 0.0 } else { seconds.max(0.0) }));
+        self.fade_lights(0.0);
+    }
+
+    fn fade_lights(&mut self, elapsed: f32) {
+        let l = &mut self.lights;
+        let Some((t, len)) = l.fade.as_mut() else { return };
+        *t += elapsed;
+        let x = if *len > 0.0 { (*t / *len).min(1.0) } else { 1.0 };
+        // quadInOut
+        let e = if x < 0.5 { 2.0 * x * x } else { 1.0 - (2.0 - 2.0 * x) * (2.0 - 2.0 * x) / 2.0 };
+        l.dark[0] = l.dark[1] + (l.dark[2] - l.dark[1]) * e;
+        for (from, c) in l.from.iter().zip(&mut self.chars) {
+            if let Some(c) = c {
+                for i in 0..3 {
+                    c.actor.color[i] = from[i] + (l.to[i] - from[i]) * e;
+                }
+            }
+        }
+        if x >= 1.0 {
+            l.fade = None;
         }
     }
 
@@ -1424,8 +1728,19 @@ impl World {
     }
 
     pub fn draw(&self, gfx: &mut Gfx) {
+        if let Some(s) = &self.scene3d {
+            // The characters stand in the 3D scene; sprites from scripts go over it.
+            s.borrow_mut().draw(gfx, self);
+        }
+        let mut dark = self.lights.dark[0];
         for s in &self.order {
+            // Behind whoever stands furthest back.
+            if dark > 0.0 && matches!(s, Slot::Char(_)) {
+                gfx.rect(-1280.0, -720.0, 3840.0, 2160.0, [0.0, 0.0, 0.0, dark]);
+                dark = 0.0;
+            }
             match s {
+                Slot::Char(_) | Slot::Trail(_) if self.scene3d.is_some() => {}
                 Slot::Prop(i) if self.prop_cam(*i) != 0 => {}
                 Slot::Prop(i) => match (&self.props[*i].ghost, &self.props[*i]) {
                     (Some(g), p) => {
@@ -1475,6 +1790,23 @@ pub fn char_slot(target: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stage_lights_fade_in_and_switch_at_once() {
+        let mut w = World::empty();
+        let ev = |c: &str| SongEventData { time: 0.0, event_kind: "stage.lights".into(), value: serde_json::json!({ "color": c }), only: vec![] };
+        w.handle_event(&ev("#31A2FD"), 100.0);
+        assert_eq!(w.lights.dark[0], 0.0);
+        w.fade_lights(0.5);
+        assert_eq!(w.lights.dark[0], 0.5);
+        w.fade_lights(0.6);
+        assert_eq!(w.lights.dark[0], 1.0);
+        w.handle_event(&ev("random"), 100.0);
+        assert!(w.lights.fade.is_none() && w.lights.on.is_some() && w.lights.on != crate::rm_char::hex("#31A2FD").map(|c| [c[0], c[1], c[2]]));
+        w.handle_event(&ev(""), 100.0);
+        w.fade_lights(1.0);
+        assert_eq!((w.lights.dark[0], w.lights.on), (0.0, None));
+    }
+
     /// A Psych song's sections aim the camera again, but not over a camera
     /// event of the chart's own or a move a script holds.
     #[test]
@@ -1485,7 +1817,7 @@ mod tests {
                 v["ease"] = e.into();
                 v["duration"] = 4.0.into();
             }
-            SongEventData { time: 0.0, event_kind: "FocusCamera".into(), value: v }
+            SongEventData { time: 0.0, event_kind: "FocusCamera".into(), value: v, only: vec![] }
         };
         let mut w = World::empty();
         w.psych = true;

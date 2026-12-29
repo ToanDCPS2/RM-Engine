@@ -1,0 +1,6 @@
+Daddy Dearest
+Made in RM Engine's 3D character editor. It uses work by:
+
+Daddy Dearest Roblox by Boris anderson & Helluva boss (Guto.brazil.gameplays on Sketchfab)
+  CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: made smaller, turned round, and given bones and animations for RM Engine.
+  https://sketchfab.com/3d-models/daddy-dearest-roblox-ca51acb805bf47578cfb866660608d27

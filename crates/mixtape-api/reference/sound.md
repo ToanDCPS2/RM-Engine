@@ -10,6 +10,7 @@ Sound effects and music.
 | `sound.master_volume: float (read only)` | The game's master volume, 0 to 1. |
 | `sound.volume: float` | 0 silent to 1 full. |
 | `sound.time: float` | Where it's playing, in seconds. |
+| `sound.length: float (read only)` | How long it is, in seconds. |
 | `sound.pitch: float` | Speed and pitch: 1 is normal. *(planned)* |
 | `sound.stop()` | Stop it. |
 | `sound.pause()` | Pause it. |

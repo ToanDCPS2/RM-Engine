@@ -5,7 +5,7 @@
     {"name": "health", "kind": "field", "type": "float", "status": "native", "doc": "0 to 2; 0 is game over.", "from": {"psych": ["getHealth()", "setHealth(v)", "health"], "vslice": ["PlayState.instance.health"], "codename": ["health"]}},
     {"name": "score", "kind": "field", "type": "int", "status": "native", "doc": "The score.", "from": {"psych": ["score", "setScore(v)"], "vslice": ["PlayState.instance.songScore"], "codename": ["songScore"]}},
     {"name": "misses", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "Misses so far.", "from": {"psych": ["misses"], "codename": ["misses"]}},
-    {"name": "combo", "kind": "field", "type": "int", "read_only": true, "status": "native", "doc": "The current combo.", "from": {"psych": ["combo"], "codename": ["combo"]}},
+    {"name": "combo", "kind": "field", "type": "int", "status": "native", "doc": "The current combo. Set it when a script judges its own notes.", "from": {"psych": ["combo"], "codename": ["combo"]}},
     {"name": "botplay", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Botplay is on.", "from": {"psych": ["botPlay"], "vslice": ["isBotPlayMode"]}},
     {"name": "practice", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Practice mode is on.", "from": {"psych": ["practice"], "vslice": ["isPracticeMode"]}},
     {"name": "accuracy", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "Hit accuracy, 0 to 1.", "from": {"psych": ["rating"], "codename": ["accuracy"]}},

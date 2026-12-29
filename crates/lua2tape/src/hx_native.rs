@@ -76,6 +76,11 @@ pub struct Shared {
     /// How wide a letter of the mod's `vcr` font is, as a part of its size
     /// (0: its letters differ). None: the game's own.
     pub vcr: Option<f64>,
+    /// The mod was written for Psych 0.6: it names the game's classes without
+    /// their packages, which later versions don't find.
+    pub(crate) psych_06: bool,
+    /// The key held for the notes of a lane a script makes (`new StrumNote`).
+    lane_key: Option<String>,
 }
 
 impl Shared {
@@ -93,7 +98,7 @@ impl Shared {
 
 fn type_named(n: &str) -> Option<T> {
     Some(match n {
-        "FlxSprite" | "ModchartAnimateSprite" | "FlxBackdrop" | "ModchartSprite" | "BGSprite" | "FlxTrail" | "FlxAnimate" | "HealthIcon" => T::Sprite,
+        "StrumNote" | "FlxSprite" | "ModchartAnimateSprite" | "FlxBackdrop" | "ModchartSprite" | "BGSprite" | "FlxTrail" | "FlxAnimate" | "HealthIcon" => T::Sprite,
         "FlxText" => T::Text,
         "Alphabet" => T::Letters,
         "FlxButton" => T::Button,
@@ -167,10 +172,22 @@ fn held_types(src: &str, types: &HashMap<String, T>) -> Vec<(String, T)> {
 }
 
 impl Shared {
+    /// Whether one of the mod's scripts gives `setVar` this name.
+    pub(crate) fn has_var(&self, name: &str) -> bool {
+        self.vars.contains(name)
+    }
+
     pub fn scan<'a>(sources: impl IntoIterator<Item = &'a str>) -> Self {
         let mut s = Shared::default();
         for src in sources {
             s.vars.extend(first_strings(src, "setVar("));
+            if src.contains("new StrumNote(") {
+                s.lane_key = s.lane_key.or_else(|| first_strings(src, "keyPressed(").into_iter().next());
+            }
+            s.psych_06 |= src.split("PropertyFromClass(").skip(1).any(|r| {
+                let name = r.trim_start().get(1..).unwrap_or("").split(['"', '\'']).next().unwrap_or("");
+                matches!(name, "PlayState" | "ClientPrefs" | "GameOverSubstate" | "Conductor")
+            });
             for c in ["setOnHScript(", "setOnScripts("] {
                 for f in first_strings(src, c) {
                     if let Some((_, r)) = src.split_once(&format!("function {f}(")) {
@@ -305,6 +322,7 @@ const HELPERS: &[(&str, &[&str], &str)] = &[
     ("place_of", &[], "// Where something is in a list or text; -1 when it isn't.\nfn place_of(l, v) {\n    let i = if type_of(l) == \"string\" { l.find(v) } else { l.index_of(v) };\n    if i == none { -1 } else { i }\n}"),
     ("part_of", &[], "// `n` letters of some text from `at` (all of the rest without `n`).\nfn part_of(s, at, n) {\n    let len = s.len();\n    let a = if at < 0 { max(len + at, 0) } else { min(at, len) };\n    s.slice(a, if n == none { len } else { min(a + n, len) })\n}"),
     ("all_lanes", &["lanes_of"], "// Every lane: the opponent's, then the player's.\nfn all_lanes() {\n    let mut l = lanes_of(strum.opponent);\n    l.extend(lanes_of(strum.player));\n    l\n}"),
+    ("lanes_camera", &["all_lanes"], "// Show both strumlines' arrows on a camera.\nfn lanes_camera(c) {\n    for l in all_lanes() { l.camera = c; }\n}"),
     ("lanes_of", &[], "fn lanes_of(line) {\n    let mut l = [];\n    for i in 0..line.keys { l.push(line.lane(i)); }\n    l\n}"),
     ("follow_of", &[], "// Whose focus point a name means.\nfn follow_of(who) {\n    let n = (\"\" + who).to_lower().trim();\n    if n == \"bf\" || n == \"boyfriend\" || n == \"0\" { return player; }\n    if n == \"gf\" || n == \"girlfriend\" || n == \"2\" { return spectator; }\n    opponent\n}"),
     ("move_camera", &[], "// Slide the camera to a point, unless a script holds it.\nfn move_camera(x, y, time, ease_by) {\n    if !cam.locked {\n        cam.focus([x, y], #{ time: time, ease: ease_by, hold: true });\n    }\n}"),
@@ -312,6 +330,7 @@ const HELPERS: &[(&str, &[&str], &str)] = &[
     ("script_name", &[], "// A script's name for `scripts.load`, from its path in the Psych mod.\nfn script_name(path) {\n    let mut p = \"\" + path;\n    if p.starts_with(\"scripts/\") { p = p.slice(8, p.len()); }\n    if p.ends_with(\".lua\") { p = p.slice(0, p.len() - 4); }\n    p\n}"),
     ("difficulty_name", &[], "// The difficulty's name with a capital, as Psych writes it.\nfn difficulty_name() {\n    let d = \"\" + song.difficulty;\n    if d.len() == 0 { return \"Normal\"; }\n    d.slice(0, 1).to_upper() + d.slice(1, d.len())\n}"),
     ("chart_name", &[], "// A chart's file name in Psych: the song, and the difficulty when it isn't Normal.\nfn chart_name(name) {\n    let d = (\"\" + song.difficulty).to_lower();\n    if d == \"normal\" { name } else { name + \"-\" + d }\n}"),
+    ("chart_of", &[], "// Another chart of this song, laid out as Psych's: rows of time (ms), column, length (ms), kind.\nfn chart_of(name, difficulty) {\n    let rows = [];\n    let notes = song.notes_of(difficulty);\n    if notes != none {\n        for n in notes { rows.push([n.time * 1000.0, n.column, n.length * 1000.0, if n.kind == none { \"\" } else { n.kind }]); }\n    }\n    #{ song: name, notes: [#{ mustHitSection: true, sectionNotes: rows }] }\n}"),
     ("difficulty_in", &[], "// The difficulty in a Psych chart's file name.\nfn difficulty_in(file, name) {\n    let rest = if file.starts_with(name) { file.slice(name.len(), file.len()) } else { \"\" };\n    if rest.starts_with(\"-\") { rest.slice(1, rest.len()).to_lower() } else { \"normal\" }\n}"),
     ("value_at", &[], "// A value by the parts of its name, all but the last.\nfn value_at(parts) {\n    let mut o = find(parts[0]);\n    for i in 1..(parts.len() - 1) {\n        if o == none { return none; }\n        o = get(o, parts[i]);\n    }\n    o\n}"),
 ];
@@ -351,6 +370,10 @@ struct Hx<'a> {
     /// Objects added now go in before the HUD exists.
     before_hud: bool,
     uses_dt: bool,
+    /// The arrow it made last goes with the lanes' own keys (its lane was counted, not one number).
+    lane_like: bool,
+    /// It puts coming notes in the song itself (`game.notes.insert`).
+    brings_notes: bool,
     /// Values from the Lua script around this Haxe (`__l0__`, ...), as code.
     holes: &'a [String],
     /// Haxe inside a Lua script, not a file of its own.
@@ -377,12 +400,16 @@ pub(crate) enum Inline {
 /// whole of it out: an error saying what.
 pub(crate) fn inline(src: &str, holes: &[String], file: &str, shared: &Shared, before_hud: bool) -> Result<(Inline, BTreeSet<&'static str>), String> {
     let tree = hx2tape::parser::parse_expr(&format!("{{\n{src}\n}}"), &hx2tape::defines()).map_err(|e| format!("line {}: {}", e.line.saturating_sub(1), e.msg))?;
-    let items = match tree.kind {
-        K::Block(v) => v,
-        K::Object(f) if f.is_empty() => vec![],
-        _ => vec![tree],
-    };
-    let mut h = Hx { shared, types: declared_types(src), globals: BTreeMap::new(), funcs: BTreeMap::new(), scopes: vec![Loc::new()], helpers: BTreeSet::new(), unsupported: BTreeSet::new(), before_hud, uses_dt: false, holes, inline: true, lua: Emitter::new(file) };
+    // (The parser puts what it read in a block; the braces above are another.)
+    let mut items = vec![tree];
+    while let [Expr { kind: K::Block(_), .. }] = items.as_slice() {
+        let Some(Expr { kind: K::Block(v), .. }) = items.pop() else { break };
+        items = v;
+    }
+    items.retain(|i| !matches!(&i.kind, K::Object(f) if f.is_empty()));
+    let items = videos(items);
+    let mut h = Hx { shared, types: declared_types(src), globals: BTreeMap::new(), funcs: BTreeMap::new(), scopes: vec![Loc::new()], helpers: BTreeSet::new(), unsupported: BTreeSet::new(), before_hud, uses_dt: false, lane_like: false,
+        brings_notes: false, holes, inline: true, lua: Emitter::new(file) };
     let one = if let [Expr { kind: K::Return(Some(v)), .. }] = items.as_slice() { Some(h.e(v)) } else { None };
     let done: Vec<Expr> = if one.is_some() { vec![] } else { items.iter().map(|s| h.stmt(s)).filter(|s| !is_null(s)).collect() };
     if !h.unsupported.is_empty() {
@@ -393,6 +420,99 @@ pub(crate) fn inline(src: &str, holes: &[String], file: &str, shared: &Shared, b
         None => Inline::Lines { code: Printer::default().statements(&done)?, returns: items.iter().any(returns) },
     };
     Ok((out, h.helpers))
+}
+
+/// `e` with whatever `f` answers for put in its place.
+fn swapped(e: &Expr, f: &mut impl FnMut(&Expr) -> Option<Expr>) -> Expr {
+    if let Some(x) = f(e) {
+        return x;
+    }
+    let kind = match &e.kind {
+        K::Block(v) => K::Block(v.iter().map(|x| swapped(x, f)).collect()),
+        K::Call(g, a) => K::Call(Box::new(swapped(g, f)), a.iter().map(|x| swapped(x, f)).collect()),
+        K::Var(v) => K::Var(v.iter().map(|(n, x)| (n.clone(), x.as_ref().map(|x| swapped(x, f)))).collect()),
+        K::Assign(o, t, v) => K::Assign(*o, Box::new(swapped(t, f)), Box::new(swapped(v, f))),
+        K::Field(o, n, q) => K::Field(Box::new(swapped(o, f)), n.clone(), *q),
+        K::If(c, a, b) => K::If(Box::new(swapped(c, f)), Box::new(swapped(a, f)), b.as_ref().map(|b| Box::new(swapped(b, f)))),
+        k => k.clone(),
+    };
+    Expr { kind, line: e.line }
+}
+
+/// hxCodec's player (`new MP4Handler()`), set up over several lines: made the
+/// one call it comes to. Its frames shown on a sprite once it's ready are a
+/// video sprite; otherwise it plays over the whole screen.
+fn videos(items: Vec<Expr>) -> Vec<Expr> {
+    let is = |e: &Expr, n: &str| matches!(&e.kind, K::Ident(x) if **x == *n);
+    let made = items.iter().find_map(|i| match &i.kind {
+        K::Var(v) => v.iter().find_map(|(n, x)| matches!(&x.as_ref()?.kind, K::New(c, _) if matches!(c.rsplit('.').next(), Some("MP4Handler" | "VideoHandler" | "FlxVideo"))).then(|| n.clone())),
+        _ => None,
+    });
+    let Some(name) = made else { return items };
+    let whole = items.clone();
+    let (mut path, mut volume, mut done, mut ready, mut out) = (None, None, None, vec![], vec![]);
+    let body = |f: &Expr| match &f.kind {
+        K::Function(d) => match &d.body.kind {
+            K::Block(v) => v.clone(),
+            _ => vec![d.body.clone()],
+        },
+        _ => vec![],
+    };
+    for i in items {
+        match &i.kind {
+            K::Var(v) if v.len() == 1 && v[0].0 == name => {}
+            K::Call(f, a) if matches!(&f.kind, K::Field(o, m, _) if is(o, &name) && matches!(&**m, "playVideo" | "play" | "playMP4")) => path = a.first().cloned(),
+            K::Assign(None, t, v) if matches!(&t.kind, K::Field(o, ..) if is(o, &name)) => {
+                let K::Field(_, f, _) = &t.kind else { continue };
+                match &**f {
+                    "finishCallback" => done = Some((**v).clone()),
+                    "readyCallback" => ready = body(v),
+                    "volume" => volume = Some((**v).clone()),
+                    // How the player's own picture looks; the sprite has its own.
+                    _ => {}
+                }
+            }
+            _ => out.push(i),
+        }
+    }
+    // Nothing to play: left as it was, so it's reported.
+    let Some(path) = path else { return whole };
+    // Its volume may be set once it's ready.
+    ready.retain(|i| match &i.kind {
+        K::Assign(None, t, v) if matches!(&t.kind, K::Field(o, f, _) if is(o, &name) && &**f == "volume") => {
+            volume = Some((**v).clone());
+            false
+        }
+        _ => true,
+    });
+    let mut at = None;
+    let ready: Vec<Expr> = ready
+        .iter()
+        .map(|i| {
+            swapped(i, &mut |e| {
+                let K::Call(f, a) = &e.kind else { return None };
+                let K::Field(o, m, _) = &f.kind else { return None };
+                let K::New(c, xy) = &o.kind else { return None };
+                let shows = &**c == "FlxSprite" && &**m == "loadGraphic" && matches!(&a.first()?.kind, K::Field(v, b, _) if is(v, &name) && &**b == "bitmapData");
+                shows.then(|| {
+                    at = Some(xy.clone());
+                    ex(K::Ident(name.clone()))
+                })
+            })
+        })
+        .collect();
+    let some = |e: Option<Expr>| e.unwrap_or_else(nil);
+    let call_of = |f: &str, a: Vec<Expr>| ex(K::Call(Box::new(ex(K::Ident(f.into()))), a));
+    match at {
+        Some(xy) => {
+            // (What shares the player by a name shares the sprite.)
+            let first = out.iter().position(|i| matches!(&i.kind, K::Call(_, a) if a.iter().any(|x| is(x, &name)))).unwrap_or(out.len());
+            out.insert(first, ex(K::Var(vec![(name, Some(call_of("videoSprite", vec![path, some(xy.first().cloned()), some(xy.get(1).cloned()), some(volume), some(done)])))])));
+        }
+        None => out.push(call_of("videoCutscene", vec![path, some(done)])),
+    }
+    out.extend(ready);
+    out
 }
 
 /// Whether running this can `return` (its functions' own don't count).
@@ -480,20 +600,23 @@ impl Hx<'_> {
         let own = match p {
             "game" | "PlayState.instance" => Some(("true", T::Any)),
             "songName" => Some(("song.id", T::Str)),
-            "notes" | "notes.members" | "unspawnNotes" => Some(("strum.notes()", T::Notes)),
+            "notes" | "notes.members" => Some(("strum.notes()", T::Notes)),
+            "unspawnNotes" => Some(("strum.coming()", T::Notes)),
             // (A Lua script's Haxe means all the vocals: Psych had one track for long.)
             "vocals" if self.inline => Some(("song.voices", T::Voices)),
             "vocals" => Some(("song.player_track", T::Voice)),
             "startingSong" => Some(("(song.time < 0.0)", T::Any)),
-            "CustomSubstate.instance.camera" => Some(("cam.top", T::Cam)),
+            "CustomSubstate.instance.camera" => Some(("screen.camera", T::Cam)),
             "opponentVocals" => Some(("song.opponent_track", T::Voice)),
             "FlxG.camera" | "camGame" => Some(("cam.world", T::Cam)),
             "FlxG.sound.music" => Some(("sound.music_track", T::Sound)),
             "FlxAngle.TO_RAD" => Some(("0.017453292519943295", T::Any)),
             "FlxAngle.TO_DEG" => Some(("57.29577951308232", T::Any)),
             "Math.PI" => Some(("3.141592653589793", T::Any)),
+            // (How long before its time a note comes in, in ms.)
+            "spawnTime" => Some(("2000.0", T::Any)),
             "PlayState.chartingMode" => Some(("false", T::Any)),
-            "PlayState.SONG.notes[0].mustHitSection" => Some(("(cam.target == \"player\")", T::Any)),
+            "PlayState.SONG.notes[0].mustHitSection" => Some(("(cam.turn == \"player\")", T::Any)),
             "PlayState.SONG.player1" => Some(("player.id", T::Str)),
             "PlayState.SONG.player2" => Some(("opponent.id", T::Str)),
             "PlayState.SONG.gfVersion" => Some(("spectator.id", T::Str)),
@@ -627,6 +750,8 @@ impl Hx<'_> {
             }
             if t == T::Note {
                 let f = match p.as_str() {
+                    "prevNote" => return ("prev".into(), T::Note, n),
+                    "prevNote.isSustainNote" => return ("prev.is_trail".into(), T::Any, n),
                     "animSuffix" => Some("anim_suffix"),
                     "blockHit" => Some("blocked"),
                     "ignoreNote" => Some("ignore"),
@@ -686,12 +811,21 @@ impl Hx<'_> {
             let names: Vec<&str> = segs[i..].iter().map(|s| &*s.0).collect();
             let safe = segs[i].1;
             if names[0] == "length" {
-                o = method(o, "len", vec![]);
+                // Flixel's sounds count milliseconds.
+                o = match t {
+                    T::Sound | T::Voice | T::Voices => bin(BinOp::Mul, dot(o, "length"), ex(K::Const(Const::Float(1000.0)))),
+                    _ => method(o, "len", vec![]),
+                };
                 (t, i) = (T::Any, i + 1);
                 continue;
             }
             if names[0] == "members" {
                 i += 1;
+                continue;
+            }
+            // (Notes come in by themselves.)
+            if t == T::Note && names[0] == "spawned" {
+                (o, t, i) = (flag(true), T::Any, i + 1);
                 continue;
             }
             // A button is pressed with the mouse over it.
@@ -722,7 +856,7 @@ impl Hx<'_> {
                 o = ex(K::Field(Box::new(o), part.into(), safe && k == 0));
             }
             // Flixel's sounds count milliseconds.
-            if matches!(was, T::Sound | T::Voice) && f == "time" {
+            if matches!(was, T::Sound | T::Voice | T::Voices) && f == "time" {
                 o = bin(BinOp::Mul, o, ex(K::Const(Const::Float(1000.0))));
             }
             (t, i) = (nt, i + n);
@@ -788,8 +922,12 @@ impl Hx<'_> {
                 if let Some(v) = self.path(x).and_then(|p| self.known(&p)) {
                     return v;
                 }
+                let coming = self.path(o).is_some_and(|p| Self::short(&p).starts_with("unspawnNotes"));
                 let (o, t) = self.expr(o);
                 let i = self.e(i);
+                if self.inline && t == T::Notes && coming {
+                    return (fun("strum.coming", vec![i]), T::Note);
+                }
                 if self.inline && t == T::Notes {
                     return (self.hcall("note_at", vec![i]), T::Note);
                 }
@@ -1027,6 +1165,22 @@ impl Hx<'_> {
                     }
                 }
             }
+            ("strumLineNotes.camera" | "strumLineNotes.cameras", None) => {
+                let v = match &value.kind {
+                    K::Array(c) if c.len() == 1 => self.e(&c[0]),
+                    _ => self.e(value),
+                };
+                return (self.hcall("lanes_camera", vec![v]), T::Any);
+            }
+            // Another chart, to read: not one to play next (`PlayState.SONG = ...`).
+            _ if op.is_none() && matches!((&target.kind, &value.kind), (K::Ident(_), K::Call(f, a)) if !a.is_empty() && self.path(f).as_deref() == Some("Song.loadFromJson")) => {
+                let K::Call(_, a) = &value.kind else { return (nil(), T::Any) };
+                let (file, name) = (self.e(&a[0]), self.e(a.get(1).unwrap_or(&a[0])));
+                let d = self.hcall("difficulty_in", vec![file, name.clone()]);
+                let v = self.hcall("chart_of", vec![name, d]);
+                let t = self.e(target);
+                return (set(t, v), T::Any);
+            }
             ("Note.swagWidth", None) => return (fun("shared.set", vec![text("swagWidth"), self.e(value)]), T::Any),
             ("PlayState.daPixelZoom", None) => return (fun("shared.set", vec![text("daPixelZoom"), self.e(value)]), T::Any),
             ("startCallback", None) => return (set(raw("song.on_start"), self.e(value)), T::Any),
@@ -1043,6 +1197,12 @@ impl Hx<'_> {
                 ("offsetX" | "offsetY", _) if self.expr(o).1 == T::Checkbox => {
                     let (at, by, v) = (self.e(o), if &**f == "offsetX" { -130 } else { 30 }, self.e(value));
                     return (set(dot(at, if &**f == "offsetX" { "follow_x" } else { "follow_y" }), bin(BinOp::Add, raw(&by.to_string()), v)), T::Any);
+                }
+                ("downScroll", _) if self.expr(o).1 == T::Sprite => return (nil(), T::Any),
+                ("parent" | "spawned", _) if self.expr(o).1 == T::Note => return (nil(), T::Any),
+                ("clipRect", _) => {
+                    let (o, v) = (self.e(o), self.e(value));
+                    return (set(dot(o, "clip"), v), T::Any);
                 }
                 ("frames", K::Call(c, a)) if self.path(c).is_some_and(|c| c.starts_with("Paths.") && c.ends_with("Atlas")) => {
                     let o = self.e(o);
@@ -1200,6 +1360,29 @@ impl Hx<'_> {
                 return v;
             }
         }
+        if let (K::Field(o, m, _), [cb]) = (&f.kind, a) {
+            // `notes.forEachAlive(function(note) ...)`: a loop.
+            if let (true, K::Function(d)) = (matches!(&**m, "forEach" | "forEachAlive" | "forEachExists"), &cb.kind) {
+                if let (T::Notes, [p], false) = (self.expr(o).1, d.args.as_slice(), returns(&d.body)) {
+                    let (it, _) = self.expr(o);
+                    let mut s = Loc::new();
+                    s.insert(p.name.to_string(), T::Note);
+                    self.scopes.push(s);
+                    let b = self.scoped(&d.body);
+                    self.scopes.pop();
+                    return (ex(K::For(None, own(&p.name).into(), Box::new(it), Box::new(b))), T::Any);
+                }
+            }
+        }
+        // Where a note is on the list: callbacks here get the note itself.
+        if let (Some(p), [n]) = (self.path(f), a) {
+            if Self::short(&p) == "notes.members.indexOf" {
+                let (v, t) = self.expr(n);
+                if t == T::Note {
+                    return (v, T::Note);
+                }
+            }
+        }
         if let K::Field(o, m, safe) = &f.kind {
             return self.method_call(o, m, *safe, a);
         }
@@ -1319,12 +1502,31 @@ impl Hx<'_> {
             // Taken off the list and put back: on top of the others.
             "FlxG.cameras.add" => any(fun("cam.move", vec![a!(0)])),
             "reloadHealthBarColors" => any(fun("hud.reset_health_colors", vec![])),
+            "playerStrums.add" | "opponentStrums.add" => {
+                let line = if p.starts_with("player") { "strum.player.add_lane" } else { "strum.opponent.add_lane" };
+                let key = if self.lane_like { Some("notes".to_owned()) } else { self.shared.lane_key.clone() };
+                let key = key.filter(|_| p.starts_with("player")).map(|k| text(&k));
+                let o = a!(0);
+                any(fun(line, vec![o, opts(vec![("key", key)])]))
+            }
+            // (Its strumline shows it.)
+            "strumLineNotes.add" | "strumLineNotes.insert" => any(nil()),
+            "unspawnNotes.push" if n == 1 => any(fun("strum.add", vec![a!(0)])),
+            // (Always in time order, and in the song by themselves when it's time.)
+            "unspawnNotes.sort" => any(nil()),
+            "notes.insert" => {
+                self.brings_notes = true;
+                any(nil())
+            }
+            "unspawnNotes.splice" if self.brings_notes => any(nil()),
+            "healthBar.createGradientBar" if n > 1 => any(fun("hud.health_colors", vec![a!(0), a!(1)])),
+            "healthBar.updateBar" => any(nil()),
             "CustomSubstate.instance.add" => any(fun("screen.add", vec![a!(0)])),
             "CustomSubstate.instance.remove" => any(fun("stage.remove", vec![a!(0)])),
             "KillNotes" => any(fun("strum.clear", vec![])),
             "setSongTime" => any(set(raw("song.time"), bin(BinOp::Div, a!(0), raw("1000.0")))),
             "addTextToDebug" => any(fun("print", vec![a!(0)])),
-            "Paths.modFolders" | "Image.fromFile" => Some((a!(0), T::Str)),
+            "Paths.modFolders" | "Paths.video" | "Image.fromFile" => Some((a!(0), T::Str)),
             "Application.current.window.setIcon" => any(set(raw("screen.icon"), a!(0))),
             "FileSystem.exists" => any(fun("file.exists", vec![a!(0)])),
             "FileSystem.readDirectory" => Some((fun("file.list", vec![a!(0)]), T::List)),
@@ -1374,6 +1576,15 @@ impl Hx<'_> {
             "startCountdown" => any(fun("song.start", vec![])),
             "endSong" => any(fun("song.finish", vec![])),
             // The script says itself what comes after it.
+            "videoCutscene" => {
+                let mut v = vec![("then", Some(flag(false)))];
+                v.push(("done", opt!(1)));
+                any(fun("video.play", vec![a!(0), opts(v)]))
+            }
+            "videoSprite" => {
+                let v = vec![("x", opt!(1)), ("y", opt!(2)), ("volume", opt!(3)), ("done", opt!(4))];
+                Some((fun("video.sprite", vec![a!(0), opts(v)]), T::Sprite))
+            }
             "startVideo" => any(fun("video.play", vec![a!(0), raw("#{ then: false }")])),
             "videoCutscene.videoSprite.bitmap.onFormatSetup.add" => any(fun("video.on_start", vec![a!(0)])),
             "videoCutscene.videoSprite.bitmap.onEndReached.add" => any(fun("video.on_end", vec![a!(0)])),
@@ -1595,6 +1806,10 @@ impl Hx<'_> {
 
     fn method_call(&mut self, o: &Expr, m: &str, safe: bool, a: &[Expr]) -> V {
         let n = a.len();
+        // (Psych puts the fallen player where it was on the screen, over a camera at 0, 0.)
+        if m == "screenCenter" && self.path(o).as_deref() == Some("GameOverSubstate.instance.boyfriend") && a.first().is_none_or(|e| self.path(e).is_some_and(|p| p.ends_with("XY"))) {
+            return (fun("game_over.center_player", vec![]), T::Any);
+        }
         // `game.modchartSaves.get(name).erase()`
         if let (K::Call(f, k), "erase") = (&o.kind, m) {
             if let (Some("modchartSaves.get"), [k]) = (self.path(f).as_deref().map(Self::short), k.as_slice()) {
@@ -1604,6 +1819,10 @@ impl Hx<'_> {
         }
         // `sprite.animation.play(...)`: about the sprite.
         if let K::Field(s, f, _) = &o.kind {
+            // (A trail is one with its note, and notes don't move with the camera.)
+            if matches!((&**f, m), ("tail", "push") | ("scrollFactor", "set")) && self.expr(s).1 == T::Note {
+                return (nil(), T::Any);
+            }
             if matches!(&**f, "animation" | "anim") {
                 let (s, t) = self.expr(s);
                 if t == T::Speaker || matches!(&s.kind, K::Field(_, f, _) if &**f == "eyes") {
@@ -1856,6 +2075,7 @@ impl Hx<'_> {
             };
         }
         // A class named by the Lua: only characters are made that way.
+        let named = hole(c).and_then(|i| self.holes.get(i)).cloned();
         let c = if hole(c).is_some() { "Character" } else { c };
         match c {
             "ShaderFilter" => (opt!(0).unwrap_or_else(nil), T::Shader),
@@ -1864,6 +2084,8 @@ impl Hx<'_> {
                 let mut o = vec![("x", x), ("y", y)];
                 if c == "Boyfriend" || a.get(3).and_then(lit_bool) == Some(true) {
                     o.push(("player", Some(flag(true))));
+                } else if let Some(n) = named {
+                    o.push(("player", Some(raw(&format!("({n} == \"Boyfriend\")")))));
                 }
                 (self.hcall("character_at", vec![id, opts(o)]), T::Actor)
             }
@@ -1878,6 +2100,20 @@ impl Hx<'_> {
                     v.push(opts(vec![("x", x), ("y", y)]));
                 }
                 (fun("sprite.load", v), T::Sprite)
+            }
+            // A piece of a trail: the note's own trail, which is all of them.
+            "Note" if a.get(3).is_some_and(|e| lit_bool(e) != Some(false)) => {
+                let last = self.e(&a[2]);
+                (dot(last, "trail"), T::Note)
+            }
+            "Note" if a.len() > 1 => {
+                let at = bin(BinOp::Div, self.e(&a[0]), ex(K::Const(Const::Float(1000.0))));
+                (fun("strum.new_note", vec![at, self.e(&a[1])]), T::Note)
+            }
+            "StrumNote" => {
+                self.lane_like = a.get(2).is_some_and(|l| lit_int(l).is_none());
+                let (x, y) = (opt!(0).unwrap_or_else(|| raw("0")), opt!(1).unwrap_or_else(|| raw("0")));
+                (self.hcall("strum_sprite", vec![x, y]), T::Sprite)
             }
             "FlxBackdrop" => {
                 let axes = match a.get(1).and_then(lit_int) {
@@ -1921,6 +2157,14 @@ impl Hx<'_> {
                 (fun("text.new", vec![opt!(3).unwrap_or_else(|| text("")), opts(vec![("x", x), ("y", y), ("width", w), ("size", size)])]), T::Text)
             }
             "FlxCamera" => (fun("cam.add", vec![]), T::Cam),
+            "HealthIcon" => {
+                let flip = a.get(1).filter(|e| lit_bool(e) != Some(false)).map(|e| self.e(e));
+                let mut v = vec![opt!(0).unwrap_or_else(|| text("bf"))];
+                if flip.is_some() {
+                    v.push(opts(vec![("flip", flip)]));
+                }
+                (fun("sprite.icon", v), T::Sprite)
+            }
             "FlxSound" => (fun("sound.load", vec![nil()]), T::Sound),
             "FlxRuntimeShader" => {
                 self.bad("a shader written inside the script");
@@ -2041,7 +2285,8 @@ fn translate_here(src: &str, file: &str, scope: &Scope, shared: &Shared) -> Resu
         items = inner.clone();
     }
 
-    let mut h = Hx { shared, types: declared_types(&src), globals: BTreeMap::new(), funcs: BTreeMap::new(), scopes: vec![], helpers: BTreeSet::new(), unsupported: BTreeSet::new(), before_hud: false, uses_dt: false, holes: &[], inline: false, lua: Emitter::new(file) };
+    let mut h = Hx { shared, types: declared_types(&src), globals: BTreeMap::new(), funcs: BTreeMap::new(), scopes: vec![], helpers: BTreeSet::new(), unsupported: BTreeSet::new(), before_hud: false, uses_dt: false, lane_like: false,
+        brings_notes: false, holes: &[], inline: false, lua: Emitter::new(file) };
     let mut names = BTreeSet::new();
     for i in &items {
         if let Some(d) = named_function(i) {
@@ -2115,6 +2360,9 @@ fn translate_here(src: &str, file: &str, scope: &Scope, shared: &Shared) -> Resu
     let mut callbacks = BTreeSet::new();
     let mut ticks = false;
     for &(cb, phase, event, args, cond) in BLOCKS {
+        if event == "hold_miss" {
+            continue;
+        }
         let Some(&arity) = h.funcs.get(cb) else { continue };
         callbacks.insert(cb.to_owned());
         let args = match cb {
@@ -2172,7 +2420,7 @@ fn translate_here(src: &str, file: &str, scope: &Scope, shared: &Shared) -> Resu
         }
     }
     crate::compiles(file, &out)?;
-    Ok(Translation { tape: out, api: BTreeSet::new(), callbacks, unsupported: h.unsupported })
+    Ok(Translation { tape: out, api: BTreeSet::new(), callbacks, unsupported: h.unsupported, mod_bugs: BTreeSet::new() })
 }
 
 #[cfg(test)]

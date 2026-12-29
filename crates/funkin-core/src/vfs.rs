@@ -37,6 +37,15 @@ pub fn mods() -> Vec<PathBuf> {
     MODS.read().unwrap().as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
 }
 
+/// The mod that goes over all the others for now: the one the song being
+/// played is from, so two mods' own files of the same name don't mix.
+static FIRST: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Put `m` (one of the mods in use) over the other mods, or none.
+pub fn set_first(m: Option<PathBuf>) {
+    *FIRST.write().unwrap() = m;
+}
+
 /// (asset root, folders): files the engine keeps for the player (their own
 /// note skin, Psych Engine's note skins fetched later), layered under every mod.
 static USER_LAYER: RwLock<Option<(PathBuf, Vec<PathBuf>)>> = RwLock::new(None);
@@ -62,6 +71,10 @@ fn mod_rel(path: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
         (None, None) => return None,
     };
     let rel = path.strip_prefix(&root).ok()?.to_owned();
+    let mut mods = mods;
+    if let Some(i) = FIRST.read().unwrap().as_ref().and_then(|f| mods.iter().position(|m| m == f)) {
+        mods[i..].rotate_left(1);
+    }
     Some((rel, mods))
 }
 
@@ -345,6 +358,25 @@ fn read_dir_base(path: &Path) -> io::Result<Vec<DirEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_songs_own_mod_goes_first() {
+        let root = std::env::temp_dir().join(format!("rm_vfs_first_{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        for (m, text) in [(&a, "a"), (&b, "b")] {
+            std::fs::create_dir_all(m).unwrap();
+            std::fs::write(m.join("x.txt"), text).unwrap();
+        }
+        let x = root.join("game").join("x.txt");
+        set_mods(&root.join("game"), vec![a.clone(), b]);
+        assert_eq!(read_to_string(&x).unwrap(), "b");
+        set_first(Some(a));
+        assert_eq!(read_to_string(&x).unwrap(), "a");
+        set_first(None);
+        assert_eq!(read_to_string(&x).unwrap(), "b");
+        set_mods(&root, vec![]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn patch_groups_and_tests() {

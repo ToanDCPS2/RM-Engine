@@ -1,0 +1,832 @@
+{
+  "format": "rm-stage-3d",
+  "version": "1.0",
+  "name": "Abandoned Factory",
+  "songs": [
+    "bopeebo/nightmare"
+  ],
+  "world": {
+    "sky_top": "#0b1016",
+    "sky_middle": "#121a20",
+    "sky_bottom": "#0b0d10",
+    "ambient": 0.42,
+    "ambient_top": "#9fb6c4",
+    "ambient_bottom": "#4a4038",
+    "fog": true,
+    "fog_color": "#121a1c",
+    "fog_start": 14,
+    "fog_end": 46,
+    "toon": 0.35,
+    "brightness": 1.15,
+    "shadow_range": 12
+  },
+  "spots": {
+    "player": {
+      "pos": [
+        2.7,
+        0,
+        0
+      ],
+      "turn": -30,
+      "lit": 0.45,
+      "model": "boyfriend"
+    },
+    "opponent": {
+      "pos": [
+        -2.7,
+        0,
+        0
+      ],
+      "turn": 30,
+      "lit": 0.45,
+      "model": "daddy-dearest"
+    },
+    "spectator": {
+      "pos": [
+        0,
+        0,
+        -1.8
+      ],
+      "lit": 0.45
+    }
+  },
+  "cameras": [
+    {
+      "name": "player",
+      "pos": [
+        1.0,
+        2.2,
+        8.4
+      ],
+      "look": [
+        1.7,
+        1.75,
+        0
+      ],
+      "fov": 38
+    },
+    {
+      "name": "opponent",
+      "pos": [
+        -1.0,
+        2.3,
+        8.4
+      ],
+      "look": [
+        -1.7,
+        1.95,
+        0
+      ],
+      "fov": 38
+    },
+    {
+      "name": "spectator",
+      "pos": [
+        0,
+        2.4,
+        9.6
+      ],
+      "look": [
+        0,
+        1.9,
+        0
+      ],
+      "fov": 40
+    },
+    {
+      "name": "overhead",
+      "pos": [
+        7.6,
+        5.8,
+        8.6
+      ],
+      "look": [
+        -0.4,
+        1.0,
+        -1.5
+      ],
+      "fov": 48
+    },
+    {
+      "name": "gallery",
+      "pos": [
+        -6.5,
+        4.6,
+        -9.6
+      ],
+      "look": [
+        1.0,
+        0.6,
+        2.0
+      ],
+      "fov": 55
+    }
+  ],
+  "objects": [
+    {
+      "id": 1,
+      "name": "Building",
+      "what": "folder"
+    },
+    {
+      "id": 2,
+      "name": "Factory hall",
+      "what": "model",
+      "file": "models/bigroof01.glb",
+      "pos": [
+        0,
+        3.6,
+        14
+      ],
+      "parent": 1
+    },
+    {
+      "id": 3,
+      "name": "Lights",
+      "what": "folder"
+    },
+    {
+      "id": 4,
+      "name": "Skylight",
+      "what": "light",
+      "pos": [
+        -3,
+        7,
+        6
+      ],
+      "color": "#dfeaf0",
+      "light": {
+        "kind": "sun",
+        "power": 0.75,
+        "range": 10,
+        "angle": 60
+      },
+      "parent": 3,
+      "rot": [
+        -58,
+        -24,
+        0
+      ]
+    },
+    {
+      "id": 5,
+      "name": "Work light left",
+      "what": "light",
+      "pos": [
+        -7.1,
+        5.4,
+        1.6
+      ],
+      "color": "#ffe2ad",
+      "light": {
+        "kind": "spot",
+        "power": 3.0,
+        "range": 13,
+        "angle": 80
+      },
+      "parent": 3,
+      "rot": [
+        -55,
+        -48,
+        0
+      ]
+    },
+    {
+      "id": 6,
+      "name": "Work light right",
+      "what": "light",
+      "pos": [
+        6.2,
+        5.4,
+        1.6
+      ],
+      "color": "#ffe2ad",
+      "light": {
+        "kind": "spot",
+        "power": 3.0,
+        "range": 13,
+        "angle": 80
+      },
+      "parent": 3,
+      "rot": [
+        -55,
+        42,
+        0
+      ]
+    },
+    {
+      "id": 7,
+      "name": "Reactor glow",
+      "what": "light",
+      "pos": [
+        0.2,
+        1.8,
+        -9.0
+      ],
+      "color": "#46ff9a",
+      "light": {
+        "kind": "point",
+        "power": 2.0,
+        "range": 8,
+        "angle": 60,
+        "beat": 1.2,
+        "shadows": false
+      },
+      "parent": 3
+    },
+    {
+      "id": 8,
+      "name": "Alarm",
+      "what": "light",
+      "pos": [
+        8.2,
+        3.8,
+        -6.0
+      ],
+      "color": "#ff3b2e",
+      "light": {
+        "kind": "point",
+        "power": 1.6,
+        "range": 8,
+        "angle": 60,
+        "beat": 2.5
+      },
+      "parent": 3
+    },
+    {
+      "id": 9,
+      "name": "Toxic glow",
+      "what": "light",
+      "pos": [
+        -6.4,
+        0.9,
+        -2.2
+      ],
+      "color": "#7dff4a",
+      "light": {
+        "kind": "point",
+        "power": 1.1,
+        "range": 3.5,
+        "angle": 60,
+        "shadows": false
+      },
+      "parent": 3
+    },
+    {
+      "id": 10,
+      "name": "Screens",
+      "what": "light",
+      "pos": [
+        -6.4,
+        1.6,
+        -8.6
+      ],
+      "color": "#6fc3ff",
+      "light": {
+        "kind": "point",
+        "power": 1.3,
+        "range": 6,
+        "angle": 60,
+        "shadows": false
+      },
+      "parent": 3
+    },
+    {
+      "id": 11,
+      "name": "Back row",
+      "what": "folder"
+    },
+    {
+      "id": 12,
+      "name": "Reactor core",
+      "what": "model",
+      "file": "models/mach_07_rbmk12_reactorcore.glb",
+      "pos": [
+        0.204,
+        0.0,
+        -9.6
+      ],
+      "parent": 11,
+      "scale": [
+        1.5,
+        1.5,
+        1.5
+      ]
+    },
+    {
+      "id": 13,
+      "name": "Mainframe",
+      "what": "model",
+      "file": "models/mach_01_kosmos7_mainframe.glb",
+      "pos": [
+        -3.526,
+        0.0,
+        -10.101
+      ],
+      "parent": 11,
+      "scale": [
+        1.25,
+        1.25,
+        1.25
+      ]
+    },
+    {
+      "id": 14,
+      "name": "server",
+      "what": "model",
+      "file": "models/server.glb",
+      "pos": [
+        -7.199,
+        0.0,
+        -10.6
+      ],
+      "parent": 11,
+      "scale": [
+        1.15,
+        1.15,
+        1.15
+      ]
+    },
+    {
+      "id": 15,
+      "name": "Arc coil",
+      "what": "model",
+      "file": "models/mach_14_iskra9_arccoil.glb",
+      "pos": [
+        3.585,
+        0.0,
+        -9.696
+      ],
+      "parent": 11,
+      "rot": [
+        0,
+        -8,
+        0
+      ],
+      "scale": [
+        1.35,
+        1.35,
+        1.35
+      ]
+    },
+    {
+      "id": 16,
+      "name": "Transformer",
+      "what": "model",
+      "file": "models/mach_12_tm400_powertransformer.glb",
+      "pos": [
+        6.513,
+        0.0,
+        -10.176
+      ],
+      "parent": 11,
+      "rot": [
+        0,
+        -10,
+        0
+      ],
+      "scale": [
+        1.3,
+        1.3,
+        1.3
+      ]
+    },
+    {
+      "id": 17,
+      "name": "Left side",
+      "what": "folder"
+    },
+    {
+      "id": 18,
+      "name": "Missile launcher",
+      "what": "model",
+      "file": "models/mach_02_perun_missilelauncher.glb",
+      "pos": [
+        -6.52,
+        0.0,
+        -5.45
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        28,
+        0
+      ],
+      "scale": [
+        1.35,
+        1.35,
+        1.35
+      ]
+    },
+    {
+      "id": 19,
+      "name": "barrel01",
+      "what": "model",
+      "file": "models/barrel01.glb",
+      "pos": [
+        -6.9,
+        -0.0,
+        -2.6
+      ],
+      "parent": 17,
+      "scale": [
+        1.15,
+        1.15,
+        1.15
+      ]
+    },
+    {
+      "id": 20,
+      "name": "barrel02",
+      "what": "model",
+      "file": "models/barrel02.glb",
+      "pos": [
+        -6.1,
+        -0.0,
+        -2.2
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        40,
+        0
+      ],
+      "scale": [
+        1.15,
+        1.15,
+        1.15
+      ]
+    },
+    {
+      "id": 21,
+      "name": "barrel01",
+      "what": "model",
+      "file": "models/barrel01.glb",
+      "pos": [
+        -7.6,
+        -0.0,
+        -1.8
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        75,
+        0
+      ],
+      "scale": [
+        1.15,
+        1.15,
+        1.15
+      ]
+    },
+    {
+      "id": 22,
+      "name": "Terminal",
+      "what": "model",
+      "file": "models/mach_15_terminalt3_retrocomputer.glb",
+      "pos": [
+        -8.237,
+        0.0,
+        0.62
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        62,
+        0
+      ],
+      "scale": [
+        1.1,
+        1.1,
+        1.1
+      ]
+    },
+    {
+      "id": 23,
+      "name": "woodbox01",
+      "what": "model",
+      "file": "models/woodbox01.glb",
+      "pos": [
+        -8.6,
+        0.003,
+        3.2
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        12,
+        0
+      ],
+      "scale": [
+        1.1,
+        1.1,
+        1.1
+      ]
+    },
+    {
+      "id": 24,
+      "name": "fusebox01",
+      "what": "model",
+      "file": "models/fusebox01.glb",
+      "pos": [
+        -9.289,
+        1.397,
+        -4.001
+      ],
+      "parent": 17,
+      "rot": [
+        0,
+        90,
+        0
+      ]
+    },
+    {
+      "id": 25,
+      "name": "Right side",
+      "what": "folder"
+    },
+    {
+      "id": 26,
+      "name": "Robotic arm",
+      "what": "model",
+      "file": "models/mach_13_mr6_roboticarm.glb",
+      "pos": [
+        6.332,
+        0.0,
+        -4.445
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        -150,
+        0
+      ],
+      "scale": [
+        1.35,
+        1.35,
+        1.35
+      ]
+    },
+    {
+      "id": 27,
+      "name": "Diesel generator",
+      "what": "model",
+      "file": "models/mach_11_dg7_dieselgenerator.glb",
+      "pos": [
+        7.53,
+        0.0,
+        -0.81
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        -70,
+        0
+      ],
+      "scale": [
+        1.15,
+        1.15,
+        1.15
+      ]
+    },
+    {
+      "id": 28,
+      "name": "woodbox01",
+      "what": "model",
+      "file": "models/woodbox01.glb",
+      "pos": [
+        5.4,
+        0.003,
+        -6.9
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        10,
+        0
+      ],
+      "scale": [
+        1.1,
+        1.1,
+        1.1
+      ]
+    },
+    {
+      "id": 29,
+      "name": "woodbox02",
+      "what": "model",
+      "file": "models/woodbox02.glb",
+      "pos": [
+        6.6,
+        0.003,
+        -7.2
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        -14,
+        0
+      ],
+      "scale": [
+        1.1,
+        1.1,
+        1.1
+      ]
+    },
+    {
+      "id": 30,
+      "name": "woodbox03",
+      "what": "model",
+      "file": "models/woodbox03.glb",
+      "pos": [
+        5.9,
+        1.073,
+        -7.0
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        30,
+        0
+      ]
+    },
+    {
+      "id": 31,
+      "name": "wheel",
+      "what": "model",
+      "file": "models/wheel.glb",
+      "pos": [
+        8.0,
+        -0.004,
+        2.4
+      ],
+      "parent": 25
+    },
+    {
+      "id": 32,
+      "name": "wheel",
+      "what": "model",
+      "file": "models/wheel.glb",
+      "pos": [
+        8.1,
+        0.396,
+        2.3
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        30,
+        0
+      ]
+    },
+    {
+      "id": 33,
+      "name": "oilcan02",
+      "what": "model",
+      "file": "models/oilcan02.glb",
+      "pos": [
+        6.4,
+        0.12,
+        1.6
+      ],
+      "parent": 25,
+      "rot": [
+        0,
+        20,
+        0
+      ],
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ]
+    },
+    {
+      "id": 34,
+      "name": "trash",
+      "what": "model",
+      "file": "models/trash.glb",
+      "pos": [
+        8.8,
+        -0.001,
+        -3.2
+      ],
+      "parent": 25,
+      "scale": [
+        1.2,
+        1.2,
+        1.2
+      ]
+    },
+    {
+      "id": 35,
+      "name": "On the gallery",
+      "what": "folder"
+    },
+    {
+      "id": 36,
+      "name": "Radar",
+      "what": "model",
+      "file": "models/mach_05_rls40_radarstation.glb",
+      "pos": [
+        -5.975,
+        2.62,
+        -11.132
+      ],
+      "parent": 35,
+      "rot": [
+        0,
+        20,
+        0
+      ],
+      "scale": [
+        0.95,
+        0.95,
+        0.95
+      ]
+    },
+    {
+      "id": 37,
+      "name": "Hazard suit",
+      "what": "model",
+      "file": "models/suit-yellow.glb",
+      "pos": [
+        5.178,
+        2.624,
+        -10.411
+      ],
+      "parent": 35,
+      "rot": [
+        0,
+        -10,
+        0
+      ]
+    },
+    {
+      "id": 38,
+      "name": "barrel02",
+      "what": "model",
+      "file": "models/barrel02.glb",
+      "pos": [
+        7.2,
+        2.62,
+        -10.8
+      ],
+      "parent": 35
+    },
+    {
+      "id": 39,
+      "name": "Air",
+      "what": "folder"
+    },
+    {
+      "id": 40,
+      "name": "Steam",
+      "what": "smoke",
+      "pos": [
+        3.6,
+        0.6,
+        -10.6
+      ],
+      "scale": [
+        1.6,
+        4.5,
+        1.6
+      ],
+      "color": "#8a9a94",
+      "alpha": 0.35,
+      "parent": 39
+    }
+  ],
+  "credits": [
+    {
+      "title": "Abandoned Factory - Free Asset Pack (117 assets)",
+      "author": "AlefranDev (@alefrandev)",
+      "license": "CC0 1.0 Universal (public domain), https://creativecommons.org/publicdomain/zero/1.0/",
+      "link": "https://alefrandev.itch.io/117-abandoned-factory-free-assets-pack",
+      "files": [
+        "models/barrel01.glb",
+        "models/barrel02.glb",
+        "models/bigroof01.glb",
+        "models/fusebox01.glb",
+        "models/mach_01_kosmos7_mainframe.glb",
+        "models/mach_02_perun_missilelauncher.glb",
+        "models/mach_05_rls40_radarstation.glb",
+        "models/mach_07_rbmk12_reactorcore.glb",
+        "models/mach_11_dg7_dieselgenerator.glb",
+        "models/mach_12_tm400_powertransformer.glb",
+        "models/mach_13_mr6_roboticarm.glb",
+        "models/mach_14_iskra9_arccoil.glb",
+        "models/mach_15_terminalt3_retrocomputer.glb",
+        "models/oilcan02.glb",
+        "models/server.glb",
+        "models/suit-yellow.glb",
+        "models/trash.glb",
+        "models/wheel.glb",
+        "models/woodbox01.glb",
+        "models/woodbox02.glb",
+        "models/woodbox03.glb"
+      ]
+    }
+  ]
+}

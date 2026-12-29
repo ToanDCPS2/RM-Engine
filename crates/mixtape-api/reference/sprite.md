@@ -23,12 +23,13 @@ Images and animated sheets you make and place. A sprite shows once you add it: s
 | `sprite.flip_y: bool` | Upside down. |
 | `sprite.parallax: [x, y]` | How much it moves with the camera: 1 moves with the world, 0 stays put. |
 | `sprite.smooth: bool` | False for crisp pixel art. |
+| `sprite.clip: [x, y, width, height]` | Show only this part of the picture, in its own pixels; none for all of it. |
 | `sprite.depth: int` | Draw order: higher draws on top. |
 | `sprite.anim: string (read only)` | The animation playing now. |
 | `sprite.anim_done: bool (read only)` | True once the animation has played to its end. |
 | `sprite.add_anim(name, prefix, opts?)` | Add an animation from the sheet: frames whose names start with prefix (frames: only those indices). The first one added starts playing. play: false keeps the first one from starting. |
 | `sprite.play(name, opts?)` | Play an animation. |
-| `sprite.offset(anim, x, y)` | Shift one animation so its frames line up. |
+| `sprite.offset(anim, x, y, opts?)` | Shift one animation so its frames line up. The shift grows with the sprite's scale; with `exact` it doesn't, and it takes the place of the sprite's own offset once the animation plays. |
 | `sprite.size(width, height?)` | Scale it to this size (leave height out to keep the shape). |
 | `sprite.center(opts?)` | Put it in the middle of the screen (axis "x", "y" or "both"). |
 | `sprite.remove()` | Stop drawing it. |
@@ -49,8 +50,10 @@ Images and animated sheets you make and place. A sprite shows once you add it: s
 | `sprite.camera: camera` | The camera it's drawn on: cam.world, cam.hud, cam.top or one from cam.add. |
 | `sprite.blend: string` | How it mixes with what's behind: normal, add, multiply, screen, subtract. |
 | `sprite.shader: shader` | A shader drawn over it (shader.load). |
+| `sprite.frame_count: int (read only)` | How many frames the animation playing now has. |
 | `sprite.frame: int` | The frame of the animation showing now. |
-| `sprite.order: int` | Its place in the draw order: higher draws on top. |
+| `sprite.order: int` | Its depth: higher draws on top. For a place in the list of what's shown, see place(n). |
+| `sprite.place(n)` | Draw it as number n of everything on the stage, counted from the back: 0 is behind it all, and a number past the end is in front of it all. |
 | `sprite.above(other)` | Draw it just in front of another sprite or a character. |
 | `sprite.below(other)` | Draw it just behind another sprite or a character. |
 | `sprite.set_image(path, opts?)` | Swap its picture (and sheet). With frame_width and frame_height, the picture is a grid of frames that size: add_anim with frames picks them by number. |
@@ -76,6 +79,7 @@ Images and animated sheets you make and place. A sprite shows once you add it: s
 | `sprite.frame_info: #{ uv, angle } (read only)` | The picture showing now: uv is its box on the sheet (x, y, width, height from 0 to 1), angle how far it is turned there. |
 | `sprite.spin: float` | Degrees it turns each second by itself. |
 | `sprite.health: float` | A number of your own to keep on it. |
+| `sprite.icon(character, opts?)` | A health icon as a sprite of its own, by its name. Its frame field picks the face: 0 the usual one, 1 the losing one. flip turns it round, for the player's side. |
 | `sprite.checkbox(opts?)` | The options menu's checkbox. Set its checked field to tick it; with follow it stays beside another sprite, follow_x and follow_y from it. |
 | `sprite.checked: bool` | Whether a sprite.checkbox is ticked. |
 | `group.flicker(opts?)` | Blink every sprite in it together, as a sprite's flicker. |
@@ -91,6 +95,8 @@ Images and animated sheets you make and place. A sprite shows once you add it: s
 let crowd = sprite.load("stage/crowd", #{ x: 100.0, y: 300.0 });
 let black = sprite.solid(1280.0, 720.0, "#000000");
 crowd.add_anim("cheer", "crowd cheer", #{ fps: 24, loop: true });
+s.place(0);
 let g = sprite.group(); g.add(a); g.add(b); g.alpha = 0.5;
 let sky = sprite.tiled("sky", #{ x: true, y: false, speed_x: -40.0 });
+let i = sprite.icon("bf", #{ flip: true });
 ```

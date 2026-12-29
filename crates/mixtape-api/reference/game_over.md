@@ -15,5 +15,6 @@ The game over screen.
 | `game_over.start_music(opts?)` | Start the game over music. |
 | `game_over.play_quote()` | Play one of the opponent's lines. |
 | `game_over.play_sound()` | Play the death sound. |
+| `game_over.center_player()` | Put the fallen player in the middle of what the camera shows right now (the camera still goes on to its focus). |
 | `game_over.reset_zoom()` | Put the camera's zoom back to the stage's. |
 | `game_over.add(sprite)` | Show a sprite on the game over screen. |

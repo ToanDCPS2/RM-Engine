@@ -168,6 +168,33 @@ pub struct SongPlayData {
     pub preview_start: f64,
     #[serde(default = "preview_end")]
     pub preview_end: f64,
+    /// Difficulties with their own cast, stage or note skin (RM songs only).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sets: std::collections::BTreeMap<String, DifficultySet>,
+}
+
+/// What a difficulty has of its own; the rest is the variation's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DifficultySet {
+    pub player: Option<String>,
+    pub girlfriend: Option<String>,
+    pub opponent: Option<String>,
+    pub stage: Option<String>,
+    pub note_style: Option<String>,
+}
+
+impl SongPlayData {
+    /// Put a difficulty's own cast, stage and note skin in place of the variation's.
+    pub fn use_difficulty(&mut self, difficulty: &str) {
+        let Some(s) = self.sets.get(difficulty).cloned() else { return };
+        let c = &mut self.characters;
+        for (to, from) in [(&mut c.player, s.player), (&mut c.girlfriend, s.girlfriend), (&mut c.opponent, s.opponent), (&mut self.stage, s.stage), (&mut self.note_style, s.note_style)] {
+            if let Some(v) = from {
+                *to = v;
+            }
+        }
+    }
 }
 
 /// Port of `SongCharacterData`.

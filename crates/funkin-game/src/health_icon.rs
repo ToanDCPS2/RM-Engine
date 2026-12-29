@@ -33,6 +33,8 @@ const LOOPS: [&str; 3] = ["idle", "winning", "losing"];
 const TRANSITIONS: [&str; 4] = ["toWinning", "toLosing", "fromWinning", "fromLosing"];
 
 pub struct HealthIcon {
+    /// Its name (`icon-<id>`).
+    pub id: String,
     tex: TexId,
     /// Frame size in the legacy grid (150, or 32 for pixel icons).
     frame: f32,
@@ -136,6 +138,12 @@ fn icon_data(assets: &Assets, character: &str) -> IconData {
     d
 }
 
+/// A character's health bar colour: its file's, or its icon's most common one.
+pub fn bar_color(assets: &Assets, character: &str) -> [f32; 3] {
+    let d = icon_data(assets, character);
+    d.color.unwrap_or_else(|| dominant_color(&assets.icon_path(&d.id), 150))
+}
+
 impl IconData {
     /// A character file's `healthIcon` (the character editor's preview).
     pub fn new(id: &str, scale: f32, flip_x: bool, is_pixel: bool, offsets: [f32; 2]) -> Self {
@@ -163,6 +171,13 @@ impl IconData {
     }
 }
 
+/// How many faces a strip of Psych's holds. Up to 0.7 it was always two; since
+/// 1.0, as many as it's times wider than tall. Two narrow ones are still two.
+pub fn faces(w: f32, h: f32) -> f32 {
+    let r = w / h.max(1.0);
+    if r < 1.25 { 1.0 } else { r.round().max(2.0) }
+}
+
 impl HealthIcon {
     /// `new HealthIcon(...)` + `BaseCharacter.initHealthIcon`.
     pub fn load(gfx: &mut Gfx, assets: &Assets, character: &str, player: bool) -> Option<Self> {
@@ -184,6 +199,9 @@ impl HealthIcon {
         let mut p = path(&d.id);
         let mut is_pixel = d.is_pixel;
         if !funkin_core::vfs::is_file(&p) {
+            p = assets.image_path(&format!("icons/{}", d.id));
+        }
+        if !funkin_core::vfs::is_file(&p) {
             log::warn!("no health icon for {}; using face", d.id);
             p = path("face");
             is_pixel = false;
@@ -198,6 +216,7 @@ impl HealthIcon {
                         let flip = if player { !d.flip_x } else { d.flip_x };
                         let frames = if anims.contains_key("winning") { 3 } else { 2 };
                         return Some(Self {
+                            id: d.id.clone(),
                             tex: atlas.texture,
                             frame: fw,
                             frame_h: fh,
@@ -229,7 +248,7 @@ impl HealthIcon {
         let mut tex = gfx.load_texture_filtered(&p, !is_pixel).map_err(|e| log::warn!("health icon: {e}")).ok()?;
         // Psych cuts a strip into frames about as wide as it is tall, whatever its size.
         let (tw, th) = gfx.texture_size(tex);
-        let natural = !is_pixel && th % ICON_SIZE != 0.0 && th % PIXEL_ICON_SIZE != 0.0 && (tw / th).round() >= 1.0;
+        let natural = !is_pixel && (th % ICON_SIZE != 0.0 || th == ICON_SIZE && tw % ICON_SIZE != 0.0) && (th % PIXEL_ICON_SIZE != 0.0 || th > PIXEL_ICON_SIZE * 2.0) && (tw / th).round() >= 1.0;
         // A legacy sheet too small for 150 px frames can only be a 32 px pixel icon.
         if !is_pixel && !natural && th < ICON_SIZE {
             is_pixel = true;
@@ -237,7 +256,7 @@ impl HealthIcon {
         }
         let (tw, th) = gfx.texture_size(tex);
         let (frame, frame_h) = match (natural, is_pixel) {
-            (true, _) => ((tw / (tw / th).round()).floor(), th),
+            (true, _) => ((tw / faces(tw, th)).floor(), th),
             (_, true) => (PIXEL_ICON_SIZE, PIXEL_ICON_SIZE),
             _ => (ICON_SIZE, ICON_SIZE),
         };
@@ -247,6 +266,7 @@ impl HealthIcon {
         // BF looks the other way.
         let flip = if player { !d.flip_x } else { d.flip_x };
         Some(Self {
+            id: d.id,
             tex,
             frame,
             frame_h,
@@ -289,6 +309,7 @@ impl HealthIcon {
         let (fw, fh) = (first.frame_w, first.frame_h);
         let frames = if map.contains_key("winning") { 3 } else { 2 };
         Some(Self {
+            id: self.id.clone(),
             tex: atlas.texture,
             frame: fw,
             frame_h: fh,
@@ -345,6 +366,12 @@ impl HealthIcon {
 
     /// `update` / `updateHealthIcon`: tween the bop and pick the face.
     /// `auto_update` off (a script's `autoUpdate = false`): the face stays as set.
+    /// A script's `scale`: it eases back to its own size from there.
+    pub fn rescale(&mut self, s: f32) {
+        self.width = self.base_width() * s;
+        self.bop = Some((self.width, 0.0, 0.0));
+    }
+
     pub fn update(&mut self, dt: f32, health: f64, auto_update: bool, winning: bool) {
         // MathUtil.smoothLerpPrecision(angle, 0, elapsed, HEALTH_ICON_ANGLE_HALF_LIFE).
         if self.bop_every != 0 && self.angle != 0.0 && dt > 0.0 {
@@ -443,6 +470,15 @@ impl HealthIcon {
         let x = if self.player { bar_x + along - POSITION_OFFSET } else { bar_x + along - (w - POSITION_OFFSET) - off };
         let y = bar_y - up - h / 2.0;
         [x - self.offset[0], y - self.offset[1], w, h]
+    }
+
+    /// Where Psych has the icon, as its scripts read it: x, y and scale. It's a
+    /// 150 px sprite whose spot stays put while it bops around its middle.
+    pub fn psych_spot(&self, bar_x: f32, bar_y: f32, bar_w: f32, value: f64) -> [f32; 3] {
+        let s = self.width / self.base_width().max(1.0);
+        let along = bar_x + bar_w * ((1.0 - value / 2.0) as f32);
+        let x = if self.player { along + (ICON_SIZE * s - ICON_SIZE) / 2.0 - POSITION_OFFSET } else { along - ICON_SIZE * s / 2.0 - POSITION_OFFSET * 2.0 };
+        [x, bar_y - 4.0 - ICON_SIZE / 2.0, s]
     }
 
     /// `animation.play(name)` from a script.

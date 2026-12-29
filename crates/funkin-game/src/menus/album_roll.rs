@@ -115,7 +115,16 @@ impl AlbumRoll {
 
     fn load_album(gfx: &mut Gfx, assets: &Assets, id: &str) -> Option<Album> {
         let path = assets.data_dir().join("ui").join("freeplay").join("albums").join(format!("{id}.json"));
-        let text = funkin_core::vfs::read_to_string(&path).ok()?;
+        let Ok(text) = funkin_core::vfs::read_to_string(&path) else {
+            // The engine's own, for converted mods that don't come with one.
+            let cover: &[u8] = match id {
+                "psych-mod" => include_bytes!("albums/psych_mod.png"),
+                "fnf-mod" => include_bytes!("albums/fnf_mod.png"),
+                _ => return None,
+            };
+            let i = image::load_from_memory(cover).ok()?.to_rgba8();
+            return Some(Album { art: gfx.upload_rgba(i.width(), i.height(), &i), title: None, offsets: [0.0; 2], ost_name: None, base: false });
+        };
         let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
         let art_key = v.get("albumArtAsset")?.as_str()?;
         let art = gfx.load_texture(&assets.image_path(&format!("default:{art_key}"))).ok()?;

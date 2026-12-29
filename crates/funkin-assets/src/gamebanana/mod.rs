@@ -339,9 +339,17 @@ pub struct GbFile {
     pub offsite: Option<offsite::Link>,
     /// Why an off-site file can't be downloaded; empty when it can.
     pub problem: String,
+    /// A shared folder with a mod in it as loose files: the folder it's
+    /// kept in ("" when the mod's own folders are right there).
+    pub loose: Option<String>,
 }
 
 impl GbFile {
+    /// Is it something off GameBanana that can be installed, as far as is known?
+    pub fn offsite_installable(&self) -> bool {
+        self.problem.is_empty() && self.offsite.as_ref().is_some_and(|l| self.loose.is_some() || (!l.folder && offsite::is_archive(&self.name)))
+    }
+
     fn read(v: &Value) -> GbFile {
         GbFile {
             id: n(v, "_idRow"),
@@ -359,6 +367,7 @@ impl GbFile {
             has_contents: b(v, "_bHasContents"),
             archived: b(v, "_bIsArchived"),
             offsite: None,
+            loose: None,
             problem: String::new(),
         }
     }
@@ -417,10 +426,17 @@ impl ModProfile {
         mod_page(self.id)
     }
 
-    /// The file Install picks first: a current, non-mobile file.
+    /// The file Install picks first: the newest current, non-mobile file (a much
+    /// smaller one is a patch or an extra, not the mod).
     pub fn default_file(&self) -> Option<usize> {
         let ok = |f: &GbFile| !f.archived && !f.flagged();
-        self.files.iter().position(|f| ok(f) && !f.mobile()).or_else(|| self.files.iter().position(ok)).or(if self.files.is_empty() { None } else { Some(0) })
+        let newest = |ok: &dyn Fn(&GbFile) -> bool| {
+            let biggest = self.files.iter().filter(|f| ok(f)).map(|f| f.size).max()?;
+            let mods = self.files.iter().enumerate().filter(|(_, f)| ok(f) && f.size >= biggest / 2);
+            // (The first of those as new as each other.)
+            mods.max_by_key(|(i, f)| (f.added, std::cmp::Reverse(*i))).map(|(i, _)| i)
+        };
+        newest(&|f| ok(f) && !f.mobile()).or_else(|| newest(&ok)).or(if self.files.is_empty() { None } else { Some(0) })
     }
 }
 
@@ -579,5 +595,18 @@ mod tests {
         assert!(parse_mod_link("https://gamebanana.com/wips/123").unwrap_err().contains("wip page"));
         assert!(parse_mod_link("https://gamebanana.com/mods/cats").is_err());
         assert!(parse_mod_link("https://gamebanana.com").is_err());
+    }
+
+    #[test]
+    fn install_picks_the_newest_file() {
+        let f = |name: &str, added, size| GbFile { name: name.into(), added, size, ..GbFile::default() };
+        let pick = |files: Vec<GbFile>| ModProfile { files, ..ModProfile::default() }.default_file();
+        assert_eq!(pick(vec![f("v6.0.rar", 10, 600), f("v6.5.rar", 20, 610)]), Some(1));
+        assert_eq!(pick(vec![f("new.zip", 20, 600), f("old.zip", 10, 610)]), Some(0));
+        // A small later file is a patch; an old version isn't picked.
+        assert_eq!(pick(vec![f("mod.zip", 10, 600), f("patch.zip", 20, 5)]), Some(0));
+        assert_eq!(pick(vec![GbFile { archived: true, ..f("mod.zip", 30, 600) }, f("mod2.zip", 20, 600)]), Some(1));
+        assert_eq!(pick(vec![f("a.zip", 0, 0), f("b.zip", 0, 0)]), Some(0));
+        assert_eq!(pick(vec![]), None);
     }
 }

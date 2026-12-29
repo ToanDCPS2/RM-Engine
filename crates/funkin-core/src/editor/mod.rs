@@ -147,6 +147,7 @@ pub fn new_metadata(variation: &str) -> SongMetadata {
             freeplay_player: None,
             preview_start: DEFAULT_PREVIEW_START_TIME,
             preview_end: DEFAULT_PREVIEW_END_TIME,
+            sets: Default::default(),
         },
         generated_by: default_generated_by(),
         time_format: SongTimeFormat::Milliseconds,

@@ -705,10 +705,12 @@ impl StoryMenu {
             lines.extend(level.names.get(&self.diff).into_iter().flatten().flat_map(|n| n.lines().map(str::to_owned).collect::<Vec<_>>()));
             let widths: Vec<f32> = lines.iter().map(|s| f.width(gfx, s, 32.0)).collect();
             let w = widths.iter().cloned().fold(0.0, f32::max) + 4.0;
-            let x = (VIEW_W - w) / 2.0 - VIEW_W * 0.33;
+            // Its middle; a line too long for the screen's edge gets smaller.
+            let mid = VIEW_W * 0.17;
             let lh = f.line_height(32.0);
             for (i, s) in lines.iter().enumerate() {
-                f.draw(gfx, s, x + (w - 4.0 - widths[i]) / 2.0, BG_H + 100.0 + lh * i as f32, 32.0, TRACKS_COLOR);
+                let k = ((mid - 12.0) * 2.0 / (w - 4.0)).min(1.0);
+                f.draw(gfx, s, mid - 2.0 - widths[i] * k / 2.0, BG_H + 100.0 + lh * i as f32, 32.0 * k, TRACKS_COLOR);
             }
         }
 

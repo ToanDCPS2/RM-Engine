@@ -5,3 +5,7 @@
 *.png
 *.pak
 *.pak.tmp
+# The easter egg in the settings.
+!/crates/funkin-game/src/menus/gman.png
+# The default album covers (made for the engine).
+!/crates/funkin-game/src/menus/albums/*.png

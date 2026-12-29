@@ -10,8 +10,10 @@
     {"name": "fps_visible", "kind": "field", "type": "bool", "read_only": true, "status": "planned", "doc": "Show the frame counter.", "from": {}},
     {"name": "open", "kind": "fn", "args": [{"name": "name", "type": "string"}, {"name": "opts", "type": "#{ pause? }", "optional": true}], "status": "native", "doc": "Open a pop-up screen over the song. With `pause: true` the song and the stage stand still until it closes. Scripts get on screen_open / screen_update / screen_close.", "from": {"psych": ["openCustomSubstate(name)"], "codename": ["openSubState(new ModSubState(name))"]}},
     {"name": "stage_moves", "kind": "field", "type": "bool", "status": "native", "doc": "Under a screen that paused the song: true lets the stage and characters keep moving (the music stays paused).", "from": {"psych": ["persistentUpdate"]}},
+    {"name": "camera", "kind": "field", "type": "camera", "status": "native", "doc": "The camera the open pop-up screen is drawn on: what `screen.add` adds goes there. cam.top unless a script gives it one of its own; every screen starts with cam.top.", "example": "screen.camera = cam.add(#{ x: 0, y: 0, width: 640, height: 720 });", "from": {"psych": ["CustomSubstate.instance.camera"]}},
     {"name": "close", "kind": "fn", "args": [], "status": "native", "doc": "Close the pop-up screen.", "from": {"psych": ["closeCustomSubstate()"]}},
     {"name": "add", "kind": "fn", "args": [{"name": "s", "type": "sprite | text"}], "status": "native", "doc": "Show a sprite or text on the pop-up screen.", "from": {"psych": ["insertToCustomSubstate(tag)"]}},
-    {"name": "dt", "kind": "field", "type": "number", "read_only": true, "status": "native", "doc": "This frame's seconds.", "from": {"vslice": ["FlxG.elapsed"]}}
+    {"name": "dt", "kind": "field", "type": "number", "read_only": true, "status": "native", "doc": "This frame's seconds.", "from": {"vslice": ["FlxG.elapsed"]}},
+    {"name": "time", "kind": "field", "type": "number", "read_only": true, "status": "native", "doc": "Seconds since the game opened. It never stops, so it suits things that wave or blink.", "from": {"psych": ["getPropertyFromClass('flixel.FlxG', 'game.ticks') / 1000"]}}
   ]
 }

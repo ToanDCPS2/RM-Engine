@@ -20,7 +20,7 @@ use crate::gfx::atlas::{Anim, Atlas};
 use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, TexId, VIEW_H, VIEW_W, WHITE};
 use crate::play::NoteSkin;
-use crate::settings::{Control, Controls, DebugDisplay, Settings, VSync};
+use crate::settings::{Lighting3d, Control, Controls, DebugDisplay, Settings, VSync};
 use funkin_script::Value;
 
 use super::{flicker_visible, follow_lerp, Fonts, MenuAction, Music};
@@ -59,6 +59,7 @@ pub(crate) enum Cat {
     Hud,
     Notes,
     Display,
+    Display3d,
     Audio,
     System,
 }
@@ -80,6 +81,7 @@ pub(crate) fn category(name: &str) -> Cat {
         "Time Bar" | "Time Bar Length" | "Colored Health Bar" | "Show Score" | "Show Misses" | "Show Accuracy" | "Show Rating" | "Show FC Status" | "Show Combo" | "Show Notes per Second" | "Judgement Counter" => Cat::Hud,
         "Note Highway" | "Angled Highway Notes" | "Quant Notes" | "Note Splashes" | "Note Splash Opacity" | "Strumline Background" => Cat::Notes,
         "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA" | "Performance Mode" | "Flashing Lights" | "Launch in Fullscreen" | "VSync" | "Unlocked Framerate" | "FPS" | "Debug Display" | "Debug Display BG" => Cat::Display,
+        "Match 2D Anti-Aliasing" | "3D MSAA" | "3D Supersampling" | "3D FXAA" | "3D Lighting" | "Ray Tracing Quality" => Cat::Display3d,
         "Volume" | "Mute" => Cat::Audio,
         "Pause on Unfocus" | "Hide Mouse" | "Fancy Preview" | "Preview on Save" | "Show Launcher" => Cat::System,
         _ => Cat::Gameplay,
@@ -151,8 +153,11 @@ pub(crate) fn pref_blocked(name: &str, s: &Settings) -> bool {
         "Note Highway" => s.drum_mode,
         "Angled Highway Notes" => !s.note_highway || s.drum_mode,
         "Drum Mode" => s.note_highway,
+        "Quant Notes" => s.drum_mode,
         "Note Splash Opacity" => !s.note_splashes,
         "Time Bar Length" => s.time_bar == 0,
+        "3D MSAA" | "3D Supersampling" | "3D FXAA" => s.aa3d_match,
+        "Ray Tracing Quality" => s.lighting_3d != Lighting3d::Rays,
         _ => false,
     }
 }
@@ -202,6 +207,13 @@ const PREF_ORDER: &[&str] = &[
     "FPS",
     "Debug Display",
     "Debug Display BG",
+    // 3D Graphics
+    "Match 2D Anti-Aliasing",
+    "3D MSAA",
+    "3D Supersampling",
+    "3D FXAA",
+    "3D Lighting",
+    "Ray Tracing Quality",
     // Audio
     "Volume",
     "Mute",
@@ -271,7 +283,7 @@ fn all_prefs() -> Vec<Pref> {
         },
         Pref {
             name: "Quant Notes",
-            desc: "Notes are coloured by their beat: 4ths, 8ths, 12ths, 16ths and so on each get their own colour.",
+            desc: "Colours the notes and the strumline by beat. Turns off your own note colours (NOTE SKIN).",
             kind: Check(|s| s.quant_notes, |s, v| s.quant_notes = v),
         },
         Pref {
@@ -316,8 +328,38 @@ fn all_prefs() -> Vec<Pref> {
             kind: Enum { names: &["Off", "2x"], get: |s| s.supersampling as usize, set: |s, i| s.supersampling = i == 1 },
         },
         Pref { name: "FXAA", desc: "A light smoothing filter over the finished picture. Cheap, but can soften text and line art.", kind: Check(|s| s.fxaa, |s, v| s.fxaa = v) },
+        Pref {
+            name: "Match 2D Anti-Aliasing",
+            desc: "3D stages use the anti-aliasing picked under Display. Turn off to pick it here instead.",
+            kind: Check(|s| s.aa3d_match, |s, v| s.aa3d_match = v),
+        },
+        Pref {
+            name: "3D MSAA",
+            desc: "Smooths the edges of models in 3D stages. Higher is smoother but slower.",
+            kind: Enum { names: &["Off", "2x", "4x", "8x"], get: |s| [0, 2, 4, 8].iter().position(|n| *n == s.three().msaa).unwrap_or(0), set: |s, i| s.msaa_3d = [0, 2, 4, 8][i] },
+        },
+        Pref {
+            name: "3D Supersampling",
+            desc: "Draws 3D stages at twice the resolution and shrinks them. The smoothest picture, but the slowest.",
+            kind: Enum { names: &["Off", "2x"], get: |s| s.three().supersample as usize, set: |s, i| s.supersampling_3d = i == 1 },
+        },
+        Pref { name: "3D FXAA", desc: "A light smoothing filter over 3D stages only. Cheap, and leaves the notes and HUD sharp.", kind: Check(|s| s.three().fxaa, |s, v| s.fxaa_3d = v) },
+        Pref {
+            name: "3D Lighting",
+            desc: "How shadows and light are worked out in 3D stages. Ray Traced looks best, but needs a strong graphics card.",
+            kind: Enum { names: &["Shadow Maps", "Screen Space", "Ray Traced"], get: |s| s.lighting_3d as usize, set: |s, i| s.lighting_3d = [Lighting3d::Maps, Lighting3d::Screen, Lighting3d::Rays][i] },
+        },
+        Pref {
+            name: "Ray Tracing Quality",
+            desc: "How finely light is traced. High is much slower. Needs 3D Lighting on Ray Traced.",
+            kind: Enum {
+                names: &["Low", "Medium", "High"],
+                get: |s| s.rays_3d.min(2) as usize,
+                set: |s, i| s.rays_3d = i as u32,
+            },
+        },
         Pref { name: "Strumline Background", desc: "Show a semi-transparent background behind the strumline.", kind: Num { get: |s| s.strumline_background, set: |s, v| s.strumline_background = v, min: 0, max: 100, step: 10, pct: true } },
-        Pref { name: "Flashing Lights", desc: "When disabled, flashing effects are dampened. Useful for people with photosensitive epilepsy.", kind: Check(|s| s.flashing_lights, |s, v| s.flashing_lights = v) },
+        Pref { name: "Flashing Lights", desc: "Off: no flashes in menus, or in songs that check this. For photosensitive epilepsy.", kind: Check(|s| s.flashing_lights, |s, v| s.flashing_lights = v) },
         Pref { name: "Camera Zooms", desc: "When enabled, the camera bounces during songs.", kind: Check(|s| s.zoom_camera, |s, v| s.zoom_camera = v) },
         Pref { name: "Subtitles", desc: "When enabled, subtitles appear during some songs and cutscenes.", kind: Check(|s| s.subtitles, |s, v| s.subtitles = v) },
         Pref { name: "Video Cutscenes", desc: "When disabled, songs skip their video cutscenes and go straight on.", kind: Check(|s| s.video_cutscenes, |s, v| s.video_cutscenes = v) },
@@ -630,6 +672,10 @@ pub struct Options {
     off_start: Option<usize>,
     off_ran: bool,
     preview: super::options_preview::LivePreview,
+    /// Quant Notes (and Drum Mode with it) as it was last frame.
+    quant_seen: Option<(bool, bool)>,
+    gman: super::gman::Gman,
+    digits: super::big_digits::BigDigits,
     flicker: Option<(f32, usize, Pending)>,
     /// The category the preferences page shows.
     cat: Cat,
@@ -743,6 +789,8 @@ impl Options {
         let pref_list: Vec<Pref> = prefs().into_iter().filter(|p| category(p.name) == Cat::Gameplay).collect();
         let checked_at = vec![-100.0; pref_list.len() + 1];
         let preview = super::options_preview::LivePreview::new(gfx, assets);
+        let gman = super::gman::Gman::new(gfx);
+        let digits = super::big_digits::BigDigits::new(gfx);
         // The controls page's rows as `ControlsMenu` places them (no device bar).
         let mut rows_y = Vec::new();
         let mut y = if pad { 120.0 } else { 30.0 };
@@ -773,6 +821,7 @@ impl Options {
             off_start: None,
             off_ran: false,
             preview,
+            quant_seen: None,
             flicker: None,
             cat: Cat::Gameplay,
             pref_list,
@@ -797,6 +846,8 @@ impl Options {
             strum: super::strum_pos::StrumPos::new(settings),
             skin_page: super::note_skin::NoteSkinPage::new(settings),
             to_offsets_at: None,
+            gman,
+            digits,
             first_time: false,
             drums: None,
             checkbox,
@@ -810,9 +861,67 @@ impl Options {
         })
     }
 
-    /// The texture scope of the preview's art (the app frees it with the menu).
-    pub fn tex_scope(&self) -> usize {
-        self.preview.scope
+    /// Free the preview's art (the menu is closing).
+    pub fn release(&mut self, gfx: &mut Gfx) {
+        self.preview.release(gfx);
+    }
+
+    /// Run the preview's song, playing what the selected option is about.
+    pub fn preview_frame(&mut self, dt: f32, gfx: &mut Gfx, assets: &Assets, registry: &funkin_core::song::SongRegistry, skin: &NoteSkin, settings: &Settings) {
+        if self.page == Page::Offsets {
+            return; // calibrating or testing: no preview on screen
+        }
+        // Quant Notes switches the player's own note colours off and on.
+        let quant = (settings.quant_notes, settings.quant_notes && settings.drum_mode);
+        if self.quant_seen.replace(quant).is_some_and(|q| q != quant) {
+            crate::note_skins::prepare_or_warn(assets, settings);
+        }
+        let demo = self.demo(settings).unwrap_or_default();
+        self.preview.frame(dt, gfx, assets, registry, skin, settings, demo);
+    }
+
+    /// What the preview plays for the selected row; none: a card with its value.
+    fn demo(&self, settings: &Settings) -> Option<super::options_preview::Demo> {
+        use super::options_preview::Demo;
+        Some(match self.page {
+            Page::Prefs => {
+                let rows = self.ui_rows(settings);
+                match rows.get(self.sel_row())?.name.as_str() {
+                    "Antialiasing" | "Mipmaps" | "Supersampling" | "FXAA" => Demo::Lens,
+                    "MSAA" => Demo::Edge,
+                    "Match 2D Anti-Aliasing" | "3D MSAA" | "3D Supersampling" | "3D FXAA" => Demo::Lens3d,
+                    "3D Lighting" | "Ray Tracing Quality" => Demo::Room,
+                    "Subtitles" => Demo::Subtitle,
+                    "Flashing Lights" => Demo::Flash,
+                    "Ghost Tapping" => Demo::GhostTap,
+                    "Disable Reset Key" => Demo::Reset,
+                    "Naughtyness" => Demo::Naughty,
+                    "Video Cutscenes" => Demo::Video,
+                    "Launch in Fullscreen" => Demo::Fullscreen,
+                    "Pause on Unfocus" => Demo::Unfocus,
+                    "Show Launcher" => Demo::Launcher,
+                    "Hide Mouse" | "Fancy Preview" | "Preview on Save" => Demo::Screenshot,
+                    "Volume" | "Mute" => Demo::Volume,
+                    "VSync" | "Unlocked Framerate" | "FPS" => Demo::Fps,
+                    "Debug Display" | "Debug Display BG" => Demo::Debug,
+                    "Note Splashes" | "Note Splash Opacity" | "Quant Notes" => Demo::Hits,
+                    "Show Score" | "Show Misses" | "Show Accuracy" | "Show Rating" | "Show FC Status" | "Show Combo" | "Show Notes per Second" => Demo::Stats,
+                    "Judgement Counter" => Demo::Judgements,
+                    "Clear Save Data" => return None,
+                    _ => Demo::Song,
+                }
+            }
+            Page::Controls => match self.ctl_sel / 2 {
+                l @ 0..=3 => Demo::Lanes([true, false], Some(l)),
+                _ => return None,
+            },
+            Page::StrumPos => {
+                let (sides, lane) = self.strum.highlight();
+                Demo::Lanes(sides, lane)
+            }
+            Page::OffTab if self.off.sel <= 1 => Demo::Offset,
+            _ => return None,
+        })
     }
 
     /// The categories on the bar, left to right.
@@ -822,6 +931,7 @@ impl Options {
             ("HUD", Tab::Prefs(Cat::Hud)),
             ("NOTES", Tab::Prefs(Cat::Notes)),
             ("DISPLAY", Tab::Prefs(Cat::Display)),
+            ("3D GRAPHICS", Tab::Prefs(Cat::Display3d)),
             ("AUDIO", Tab::Prefs(Cat::Audio)),
             ("CONTROLS", Tab::Controls),
             ("OFFSETS", Tab::Offsets),
@@ -833,6 +943,42 @@ impl Options {
         }
         v.push(("SYSTEM", Tab::Prefs(Cat::System)));
         v
+    }
+
+    /// `opt=TAB/ROW` (testing): go to a row by name (or number), and with
+    /// `+N` / `-N` after another `/`, change it that many steps.
+    pub fn dev_select(&mut self, at: &str, settings: &mut Settings, audio: &Audio, assets: &Assets) {
+        let mut p = at.split('/');
+        let (tab, row, steps) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().and_then(|n| n.parse::<i32>().ok()).unwrap_or(0));
+        let Some(t) = self.tabs().iter().position(|(n, _)| *n == tab) else {
+            log::warn!("opt: no tab {tab}");
+            return;
+        };
+        if t != self.tab {
+            self.leave_tab(settings, assets);
+            self.tab = t;
+            self.enter_tab(settings);
+        }
+        let rows = self.ui_rows(settings);
+        match rows.iter().position(|r| r.name == row).or_else(|| row.parse().ok()) {
+            Some(i) if i < rows.len() => self.set_sel_row(i),
+            _ => log::warn!("opt: no row {row}"),
+        }
+        let check = rows.get(self.sel_row()).is_some_and(|r| matches!(r.val, RowVal::Check(_)));
+        for _ in 0..steps.abs() {
+            match self.page {
+                Page::Prefs if check => {
+                    if let Some(Pref { kind: PrefKind::Check(get, set), .. }) = self.pref_list.get(self.pref_sel) {
+                        let v = !get(settings);
+                        set(settings, v);
+                        self.dirty = true;
+                    }
+                }
+                Page::Prefs => self.step_pref(settings, audio, steps.signum(), true),
+                Page::OffTab => self.step_offset(settings, steps.signum()),
+                _ => {}
+            }
+        }
     }
 
     /// Move along the bar (no wrap).
@@ -1363,8 +1509,10 @@ impl Options {
             }
             (p.callback.clone(), *b)
         };
+        let reg = reg.clone();
         scripts.call_value(audio, &cb.0, vec![Value::Bool(cb.1)]);
         scripts.carry_module_fields();
+        crate::mod_options::refresh(&reg);
     }
 
     fn sfx(&self, audio: &Audio, s: &Option<Arc<Pcm>>, v: f32) {
@@ -1451,6 +1599,10 @@ impl Options {
             if used || self.skin_page.typing() {
                 return MenuAction::None;
             }
+        }
+        // The HUD page's easter egg.
+        if !repeat && !self.busy() && self.prompt.is_none() && matches!(self.tabs().get(self.tab), Some((_, Tab::Prefs(Cat::Hud)))) && self.gman.key(raw, self.time, audio, 0.8) {
+            return MenuAction::None;
         }
         // Q / E move along the bar too.
         if matches!(raw, KeyCode::KeyQ | KeyCode::KeyE) && !repeat && !self.editing && !self.busy() && self.prompt.is_none() && self.page != Page::Offsets {
@@ -1801,7 +1953,6 @@ impl Options {
             self.off_ran = false;
             self.leave_offsets(audio, music, assets);
         }
-        self.preview.update(dt, settings);
         // First boot: calibrated, and its closing animation done: on to the main menu.
         if self.first_time && settings.offset_calibrated && self.page == Page::Offsets && self.off.should == 0 && !self.exiting {
             self.first_time = false;
@@ -2039,7 +2190,7 @@ impl Options {
         false
     }
 
-    pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings) {
+    pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, debug: &crate::overlay::DebugOverlay) {
         gfx.begin([0.0, 0.0, 0.0, 1.0]);
         // menuBG: 1.1x the screen width, centred, no scroll.
         let s = VIEW_W * 1.1 / self.bg_size.0;
@@ -2062,12 +2213,13 @@ impl Options {
             self.draw_bar(gfx, fonts);
             let rows = self.ui_rows(settings);
             self.draw_list(gfx, fonts, &rows);
-            self.draw_preview(gfx, fonts, skin, settings, &rows);
+            self.draw_preview(gfx, fonts, skin, settings, &rows, debug);
             self.draw_desc(gfx, fonts, &rows);
             if self.page == Page::Controls {
                 self.draw_controls_overlay(gfx, fonts);
             }
         }
+        self.gman.draw(gfx, self.time);
         if let Some(sel) = self.prompt {
             // Prompt: a dimmed screen, the yellow box, the text and two buttons.
             gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 128.0 / 255.0]);
@@ -2119,7 +2271,7 @@ impl Options {
                 gfx.rect(bx - 12.0, band_y + band_h - 6.0, w + 24.0, 4.0, WHITE);
             }
             let y = band_y + (band_h - bold.max_height * sc) / 2.0 - 2.0;
-            bold.draw(gfx, name, bx, y, sc, [1.0, 1.0, 1.0, if on { 1.0 } else { 0.55 }]);
+            self.digits.draw(gfx, fonts, name, bx, y, sc, [1.0, 1.0, 1.0, if on { 1.0 } else { 0.55 }]);
         }
         // Fades under the arrows, then the arrows (white; dim at the ends).
         for k in 0..9 {
@@ -2205,7 +2357,7 @@ impl Options {
                 sc *= room / nw;
             }
             let ny = row_y + (ROW_H - bold.max_height * sc) / 2.0;
-            bold.draw(gfx, &r.name, tx, ny, sc, [1.0, 1.0, 1.0, a]);
+            self.digits.draw(gfx, fonts, &r.name, tx, ny, sc, [1.0, 1.0, 1.0, a]);
             match &r.val {
                 RowVal::Text(v) => {
                     // Values in VCR (white; the bold font has no digits).
@@ -2306,54 +2458,14 @@ impl Options {
     }
 
     /// The preview on the right: the live song with the settings as they are,
-    /// or a card for options it can't show.
-    fn draw_preview(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, rows: &[Row]) {
-        use super::options_preview::{fit, Highlight};
+    /// or a card for rows with nothing to show.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_preview(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, rows: &[Row], debug: &crate::overlay::DebugOverlay) {
         use crate::gfx::Affine;
-        // What the preview shows: the song (with a highlight), a card, or the note skin's own picture.
-        enum Show {
-            Song,
-            Card(String),
-            Skin,
-        }
         let [x, y, w, h] = PREVIEW;
         let row = rows.get(self.sel_row());
         let name = row.map_or("", |r| r.name.as_str());
-        let mut hl = Highlight::default();
-        let show = match self.page {
-            Page::Prefs => match name {
-                "Downscroll" | "Middlescroll" | "Hide Opponent Notes" | "Note Highway" | "Note Splashes" | "Note Splash Opacity" | "Strumline Background" | "Camera Zooms" | "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA" | "Performance Mode" => Show::Song,
-                "Subtitles" => {
-                    hl.subtitle = true;
-                    Show::Song
-                }
-                "Flashing Lights" => {
-                    hl.flash = true;
-                    Show::Song
-                }
-                n if category(n) == Cat::Hud => Show::Song,
-                "Quant Notes" | "Angled Highway Notes" | "Drum Mode" | "Ghost Tapping" => Show::Card("You'll see this in songs.".into()),
-                _ => Show::Card(String::new()),
-            },
-            Page::Controls => match self.ctl_sel / 2 {
-                l @ 0..=3 => {
-                    hl.sides = [true, false];
-                    hl.lane = Some(l);
-                    Show::Song
-                }
-                _ => Show::Card(String::new()),
-            },
-            Page::StrumPos => {
-                let (sides, lane) = self.strum.highlight();
-                hl.sides = sides;
-                hl.lane = lane;
-                Show::Song
-            }
-            Page::NoteSkin => Show::Skin,
-            Page::OffTab => Show::Card(String::new()),
-            _ => Show::Card(String::new()),
-        };
-        if let Show::Skin = show {
+        if self.page == Page::NoteSkin {
             // NOTE SKIN draws its own preview on the right half of the screen; fit it in.
             let src = Self::SKIN_SRC;
             let big = Self::skin_box();
@@ -2371,50 +2483,40 @@ impl Options {
             f.draw(gfx, &t, x + w - tw, y - 26.0, 16.0, [1.0, 0.9, 0.5, 1.0]);
         }
         gfx.rect(x + 8.0, y + 10.0, w, h, [0.0, 0.0, 0.0, 0.5]);
-        let rect = [x, y, w, h];
-        self.preview.draw(gfx, fonts, skin, settings, rect, fit(rect), hl);
-        match show {
-            Show::Song => {
-                // The smoothing options: a close-up of a receptor's edge.
-                if matches!(name, "Antialiasing" | "Mipmaps" | "MSAA" | "Supersampling" | "FXAA") {
-                    let z = 150.0;
-                    let lens = [x + w - z - 12.0, y + h - z - 12.0, z, z];
-                    let [rx, ry] = super::strum_pos::StrumPos::base_pos(0, 1, settings);
-                    let k = w / VIEW_W * 4.0;
-                    let view = Affine::translate(lens[0] + z / 2.0, lens[1] + z / 2.0).then(&Affine::scale(k, k)).then(&Affine::translate(-rx, -ry));
-                    gfx.rect(lens[0] - 3.0, lens[1] - 3.0, z + 6.0, z + 6.0, WHITE);
-                    self.preview.draw(gfx, fonts, skin, settings, lens, view, Highlight::default());
-                    if let Some(f) = &fonts.vcr {
-                        f.draw(gfx, "ZOOM x4", lens[0], lens[1] + z + 6.0, 13.0, WHITE);
+        let note = self.preview.draw(gfx, fonts, skin, settings, [x, y, w, h], debug);
+        if self.demo(settings).is_none() {
+            gfx.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.62]);
+            let bold = &fonts.bold;
+            let sc = 0.5f32.min((w - 60.0) / bold.width(name, 1.0).max(1.0));
+            bold.draw_centered(gfx, name, x + w / 2.0, y + 60.0, sc, WHITE);
+            if let (Some(f), Some(r)) = (&fonts.vcr, row) {
+                if let RowVal::Keys(k) = &r.val {
+                    // Its two keys, as caps.
+                    let ws: Vec<f32> = k.iter().map(|k| (f.width(gfx, k, 30.0) + 44.0).max(84.0)).collect();
+                    let mut cx = x + (w - ws[0] - ws[1] - 30.0) / 2.0;
+                    let cy = y + h / 2.0 - 16.0;
+                    for (k, kw) in k.iter().zip(ws) {
+                        gfx.rect(cx, cy + 8.0, kw, 84.0, [0.3, 0.33, 0.4, 1.0]);
+                        gfx.rect(cx, cy, kw, 84.0, [0.92, 0.94, 0.97, 1.0]);
+                        let tw = f.width(gfx, k, 30.0);
+                        f.draw(gfx, k, cx + (kw - tw) / 2.0, cy + 26.0, 30.0, [0.12, 0.14, 0.2, 1.0]);
+                        cx += kw + 30.0;
                     }
-                }
-            }
-            Show::Card(note) => {
-                gfx.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.62]);
-                let bold = &fonts.bold;
-                let sc = 0.5f32.min((w - 60.0) / bold.width(name, 1.0).max(1.0));
-                bold.draw_centered(gfx, name, x + w / 2.0, y + 60.0, sc, WHITE);
-                if let (Some(f), Some(r)) = (&fonts.vcr, row) {
-                    let value = match &r.val {
-                        RowVal::Check(on) => (if *on { "ON" } else { "OFF" }).to_owned(),
-                        RowVal::Text(v) => v.clone(),
-                        RowVal::Keys(k) => format!("{}   {}", k[0], k[1]),
-                        RowVal::Action => String::new(),
-                    };
-                    let col = match &r.val {
-                        RowVal::Check(true) => [0.5, 1.0, 0.5, 1.0],
-                        RowVal::Check(false) => [1.0, 0.45, 0.45, 1.0],
-                        _ => WHITE,
+                } else {
+                    let (value, col) = match &r.val {
+                        RowVal::Check(true) => ("ON".to_owned(), [0.5, 1.0, 0.5, 1.0]),
+                        RowVal::Check(false) => ("OFF".to_owned(), [1.0, 0.45, 0.45, 1.0]),
+                        RowVal::Text(v) => (v.clone(), WHITE),
+                        _ => (String::new(), WHITE),
                     };
                     let vw = f.width(gfx, &value, 30.0);
                     f.draw(gfx, &value, x + (w - vw) / 2.0, y + h / 2.0 + 10.0, 30.0, col);
-                    if !note.is_empty() {
-                        let nw = f.width(gfx, &note, 17.0);
-                        f.draw(gfx, &note, x + (w - nw) / 2.0, y + h - 48.0, 17.0, [1.0, 1.0, 1.0, 0.75]);
-                    }
                 }
             }
-            Show::Skin => {}
+        } else if let (Some(f), false) = (&fonts.vcr, note.is_empty()) {
+            let nw = f.width(gfx, &note, 16.0);
+            gfx.rect(x + (w - nw) / 2.0 - 10.0, y + h + 12.0, nw + 20.0, 26.0, [0.0, 0.0, 0.0, 0.6]);
+            f.draw(gfx, &note, x + (w - nw) / 2.0, y + h + 16.0, 16.0, WHITE);
         }
         // The frame.
         for r in [[x - 4.0, y - 4.0, w + 8.0, 4.0], [x - 4.0, y + h, w + 8.0, 4.0], [x - 4.0, y, 4.0, h], [x + w, y, 4.0, h]] {

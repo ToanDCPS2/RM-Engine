@@ -2,6 +2,7 @@
 //! freeplay (`FreeplayState`), plus small helpers they share (tweens,
 //! menu music with fades, flashes).
 
+mod big_digits;
 mod album_roll;
 mod backing_card;
 pub mod char_select;
@@ -10,6 +11,7 @@ pub mod mod_credits;
 pub mod debug_menu;
 pub mod mods;
 pub mod freeplay;
+mod gman;
 pub mod main_menu;
 pub mod options;
 pub mod options_preview;
@@ -58,6 +60,9 @@ pub enum MenuAction {
     None,
     ToMainMenu,
     ToTitle,
+    /// Leave the game for the launcher (back on the main menu).
+    ToLauncher,
+    ToLauncherNow,
     /// After the fade-out.
     ToTitleNow,
     OpenFreeplay,

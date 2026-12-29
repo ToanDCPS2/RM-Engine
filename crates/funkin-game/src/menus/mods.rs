@@ -236,6 +236,8 @@ pub enum ModKind {
     Psych,
     /// A Codename Engine mod (XML characters and stages, HScript).
     Codename,
+    /// Files to copy over the game's own `assets` (from before mod folders).
+    CopyOver,
     Unknown,
 }
 
@@ -247,6 +249,7 @@ impl ModKind {
             ModKind::VSlice => "V-Slice",
             ModKind::Psych => "Psych Engine",
             ModKind::Codename => "Codename Engine",
+            ModKind::CopyOver => "Copy-over",
             ModKind::Unknown => "Unknown format",
         }
     }
@@ -262,7 +265,7 @@ impl ModKind {
 
     /// Can it be converted into an RM Engine mod?
     pub fn convertible(self) -> bool {
-        matches!(self, ModKind::OldRm | ModKind::VSlice | ModKind::Psych | ModKind::Codename)
+        matches!(self, ModKind::OldRm | ModKind::VSlice | ModKind::Psych | ModKind::Codename | ModKind::CopyOver)
     }
 }
 
@@ -270,7 +273,7 @@ impl ModKind {
 pub fn convert(kind: ModKind, src: &Path, assets_root: &Path, progress: &Progress) -> Result<Outcome, String> {
     match kind {
         ModKind::VSlice | ModKind::OldRm => crate::rm_mod::convert_vslice(src, progress),
-        ModKind::Psych => crate::psych::convert_mod(src, assets_root, progress),
+        ModKind::Psych | ModKind::CopyOver => crate::psych::convert_mod(src, assets_root, progress),
         ModKind::Codename => crate::codename::convert_mod(src, assets_root, progress),
         _ => Err("this folder isn't a mod RM Engine can convert".into()),
     }
@@ -399,6 +402,8 @@ pub fn read_mod(dir: &Path) -> ModInfo {
         // Psych mods without a pack.json.
         m.kind = ModKind::Psych;
         m.icon_path = Some(dir.join("pack.png")).filter(|p| p.is_file());
+    } else if crate::psych::loose::find(dir).is_some() {
+        m.kind = ModKind::CopyOver;
     }
     m
 }
@@ -1005,6 +1010,7 @@ impl ModMenu {
             if m.kind.convertible() || m.kind == ModKind::OldConverted {
                 let label = match m.kind {
                     ModKind::Psych => "PSYCH",
+                    ModKind::CopyOver => "COPY-OVER",
                     ModKind::Codename => "CODENAME",
                     ModKind::OldRm | ModKind::OldConverted => "OLD",
                     _ => "V-SLICE",
@@ -1188,7 +1194,7 @@ impl ModMenu {
             (ModKind::Rm, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
             (ModKind::OldRm, _) => ("Update to this version's mod format  (C)", [0.42, 0.28, 0.78, a]),
             (ModKind::OldConverted, _) => ("Converted by an old version: convert the original mod again", [0.55, 0.36, 0.1, a]),
-            (ModKind::VSlice | ModKind::Psych | ModKind::Codename, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
+            (ModKind::VSlice | ModKind::Psych | ModKind::Codename | ModKind::CopyOver, _) => ("Convert to an RM Engine mod  (C)", [0.42, 0.28, 0.78, a]),
             _ => ("Can't be loaded (not a mod RM Engine knows)", [0.4, 0.18, 0.2, a]),
         };
         gfx.rect(sx, sy, sw, sh, c);

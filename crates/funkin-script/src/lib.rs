@@ -10,7 +10,7 @@
 
 mod builtins;
 pub mod interp;
-mod tape;
+pub mod tape;
 pub mod value;
 
 use std::rc::Rc;

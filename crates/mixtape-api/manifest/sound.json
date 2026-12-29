@@ -8,6 +8,7 @@
     {"name": "master_volume", "kind": "field", "type": "float", "read_only": true, "status": "native", "doc": "The game's master volume, 0 to 1.", "from": {}},
     {"name": "volume", "kind": "field", "on": "sound", "type": "float", "status": "native", "doc": "0 silent to 1 full.", "from": {"psych": ["setSoundVolume(tag, v)"]}},
     {"name": "time", "kind": "field", "on": "sound", "type": "float", "status": "native", "doc": "Where it's playing, in seconds.", "from": {"psych": ["getSoundTime(tag)"]}},
+    {"name": "length", "kind": "field", "on": "sound", "type": "float", "read_only": true, "status": "native", "doc": "How long it is, in seconds.", "from": {"psych": ["sound.length"]}},
     {"name": "pitch", "kind": "field", "on": "sound", "type": "float", "status": "planned", "doc": "Speed and pitch: 1 is normal.", "from": {"psych": ["setSoundPitch(tag, v)"]}},
     {"name": "stop", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Stop it.", "from": {"psych": ["stopSound(tag)"]}},
     {"name": "pause", "kind": "fn", "on": "sound", "args": [], "status": "native", "doc": "Pause it.", "from": {}},

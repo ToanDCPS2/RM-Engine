@@ -63,7 +63,7 @@ pub enum Verdict {
 
 impl Verdict {
     pub fn installable(&self) -> bool {
-        matches!(self, Verdict::Mods(_) | Verdict::Nested(_))
+        matches!(self, Verdict::Mods(_) | Verdict::Nested(_) | Verdict::ReplacesAssets)
     }
 
     /// One line for the pop-up.
@@ -83,7 +83,7 @@ impl Verdict {
             }
             Verdict::Elsewhere => "This upload doesn't contain the mod: only a note or a link to another site".into(),
             Verdict::EngineOnly => "A whole game build with the mod built into it: there's no mod folder to install".into(),
-            Verdict::ReplacesAssets => "Files that replace a game's own assets folder: not a mod folder RM Engine can install".into(),
+            Verdict::ReplacesAssets => "An older mod that replaces the game's own files: its characters and songs are added as new ones".into(),
             Verdict::Mobile => "A phone build (Android / iOS): nothing to install on a computer".into(),
             Verdict::Scripts => "Loose scripts or charts, not a mod folder: nothing to install on its own".into(),
             Verdict::Nested(n) => format!("An archive inside an archive ({n}), unpacked when installed"),
@@ -228,7 +228,7 @@ pub fn classify<S: AsRef<str>>(paths: &[S]) -> Verdict {
     if exts.iter().any(|e| e == "exe") || lower.iter().any(|l| l.ends_with("lime.ndll") || l.starts_with("manifest/") || l.contains("/manifest/")) {
         return Verdict::EngineOnly;
     }
-    if lower.iter().any(|l| l.starts_with("assets/shared/") || l.contains("/assets/shared/") || l.starts_with("assets/preload/") || l.contains("/assets/preload/")) {
+    if lower.iter().any(|l| ["shared", "preload", "data", "images", "songs", "music"].iter().any(|d| l.starts_with(&format!("assets/{d}/")) || l.contains(&format!("/assets/{d}/")))) {
         return Verdict::ReplacesAssets;
     }
     if exts.iter().any(|e| e == "apk" || e == "ipa" || e == "obb") {
@@ -317,6 +317,13 @@ mod tests {
         // A Psych build whose mods/ folder is the mod; the template's readme-only folders don't count.
         let v = classify(&["PsychEngine.exe", "assets/characters/bf-car.json", "assets/shared/data/x.json", "mods/characters/bf-popped.json", "mods/characters/readme.txt", "mods/custom_events/readme.txt", "mods/data/happy/script.lua", "mods/songs/happy/Inst.ogg"]);
         assert_eq!(mods(v), vec![("mods".into(), Engine::Psych)]);
+    }
+
+    /// Loose files, with no folder around them: the installer names one after the mod.
+    #[test]
+    fn loose_files_are_one_mod() {
+        let Verdict::Mods(m) = classify(&["characters/whit.json", "data/lo-fight/lo-fight.json", "songs/lo-fight/Inst.ogg", "stages/alley.lua", "weeks/week1.json"]) else { panic!("not a mod") };
+        assert_eq!((m.len(), m[0].dir.as_str(), m[0].name()), (1, "", None));
     }
 
     #[test]

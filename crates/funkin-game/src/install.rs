@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use funkin_assets::gamebanana::archive::{self, ArchiveError, Limits};
-use funkin_assets::gamebanana::classify::{self, Engine, Verdict};
+use funkin_assets::gamebanana::classify::{self, Engine, ModRoot, Verdict};
 use funkin_assets::gamebanana::fetch::{self, FetchError};
+use funkin_assets::gamebanana::offsite::{self, Link};
 use funkin_assets::gamebanana::{GbFile, ModProfile};
 
 use crate::menus::mods::{self, ModKind};
@@ -70,6 +71,8 @@ impl Install {
             }
         };
         match self.step() {
+            // (A shared folder: by its files, their sizes aren't known.)
+            0 if self.bytes_total.load(Ordering::Relaxed) == 0 => ratio(&self.entries, &self.entries_total),
             0 => ratio(&self.bytes, &self.bytes_total),
             1 => ratio(&self.entries, &self.entries_total),
             3 => self.convert.fraction(),
@@ -141,19 +144,22 @@ struct Record {
     summary: Option<serde_json::Value>,
 }
 
-/// Mods installed from GameBanana, by GameBanana mod id.
-pub fn installed() -> HashMap<u64, Installed> {
-    let mut out = HashMap::new();
+/// Mods installed from GameBanana, by GameBanana mod id. One page can have
+/// more than one mod (a part 1 and a part 2): the newest install is first.
+pub fn installed() -> HashMap<u64, Vec<Installed>> {
+    let mut out: HashMap<u64, Vec<Installed>> = HashMap::new();
     let Ok(rd) = fs::read_dir(mods::mods_dir()) else { return out };
     for e in rd.flatten() {
         let Ok(text) = fs::read_to_string(e.path().join(RECORD)) else { continue };
         let Ok(r) = serde_json::from_str::<Record>(&text) else { continue };
         if r.mod_id != 0 {
-            out.insert(
-                r.mod_id,
+            out.entry(r.mod_id).or_default().push(
                 Installed { folder: e.file_name().to_string_lossy().into_owned(), file: r.file, file_added: r.file_added, name: r.name, version: r.version, installed: r.installed, summary: r.summary },
             );
         }
+    }
+    for all in out.values_mut() {
+        all.sort_by(|a, b| b.installed.cmp(&a.installed).then_with(|| a.folder.cmp(&b.folder)));
     }
     out
 }
@@ -262,6 +268,45 @@ pub fn staging_root() -> PathBuf {
     crate::settings::data_dir().join("downloads")
 }
 
+/// Steps 1 and 2 for a mod kept as loose files in a shared folder: every
+/// file in it, put in `folder` (a mod right at the top gets a folder of its
+/// own later, named after the mod). `None` when cancelled.
+fn fetch_folder(link: &Link, folder: &str, dir: &Path, files_dir: &Path, st: &Install) -> Result<Option<archive::Extracted>, String> {
+    let ended = |e: FetchError| match e {
+        FetchError::Cancelled => Ok(None),
+        e => Err(e.to_string()),
+    };
+    st.set_step(0, folder);
+    st.bytes_total.store(0, Ordering::Relaxed);
+    let mut files = match offsite::walk(link, &st.entries, &st.abort) {
+        Ok(f) => f,
+        Err(e) => return ended(e),
+    };
+    if !folder.is_empty() {
+        files.iter_mut().for_each(|(p, _)| *p = format!("{}/{p}", folder.replace(['/', '\\'], "_")));
+    }
+    st.entries.store(0, Ordering::Relaxed);
+    st.entries_total.store(files.len() as u64, Ordering::Relaxed);
+    let parts = dir.join("parts");
+    let _ = fs::remove_dir_all(&parts);
+    let (got, programs) = match fetch::download_all(files, &parts, &st.entries, &st.bytes, &st.abort) {
+        Ok(x) => x,
+        Err(e) => return ended(e),
+    };
+    st.set_step(1, "");
+    st.entries.store(0, Ordering::Relaxed);
+    let x = archive::collect(&got, files_dir, Limits::for_archive(st.bytes.load(Ordering::Relaxed)), &st.abort, &st.entries);
+    let _ = fs::remove_dir_all(&parts);
+    match x {
+        Ok(mut x) => {
+            x.skipped.extend(programs);
+            Ok(Some(x))
+        }
+        Err(ArchiveError::Cancelled) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Install `file` of mod `profile`. `assets_root` is the game's files (the
 /// Psych converter reads the base game's characters from it).
 pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install) -> Result<Outcome, String> {
@@ -272,35 +317,45 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
     let _ = fs::remove_dir_all(dir.join("mods"));
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
-    // 1. Download.
-    st.set_step(0, &file.name);
-    st.bytes_total.store(file.size, Ordering::Relaxed);
-    let archive_path = dir.join("download.bin");
-    let mut tries = 0;
-    loop {
-        match fetch::download(file, &archive_path, &st.bytes, &st.abort) {
-            Ok(()) => break,
-            Err(FetchError::Cancelled) => return Ok(Outcome::Cancelled),
-            Err(FetchError::Damaged) if tries == 0 => {
-                tries += 1;
-                log::warn!("install: {} arrived damaged, downloading again", file.name);
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-
-    // 2. Unpack.
-    st.set_step(1, "");
-    let size = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(file.size);
-    st.entries_total.store(archive::count_entries(&archive_path).unwrap_or(0) as u64, Ordering::Relaxed);
     let files_dir = dir.join("files");
-    let unpack = |from: &Path, name: &str, to: &Path| match archive::extract(from, name, to, Limits::for_archive(size), &st.abort, &st.entries) {
-        Ok(x) => Ok(Some(x)),
-        Err(ArchiveError::Cancelled) => Ok(None),
-        Err(e) => Err(e.to_string()),
+    let unpack = |from: &Path, name: &str, to: &Path| {
+        // (What was downloaded, for an archive inside it too.)
+        let size = st.bytes.load(Ordering::Relaxed);
+        match archive::extract(from, name, to, Limits::for_archive(size), &st.abort, &st.entries) {
+            Ok(x) => Ok(Some(x)),
+            Err(ArchiveError::Cancelled) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     };
-    let Some(mut extracted) = unpack(&archive_path, &file.name, &files_dir)? else { return Ok(Outcome::Cancelled) };
-    let _ = fs::remove_file(&archive_path);
+    let got = match (&file.offsite, &file.loose) {
+        (Some(link), Some(folder)) => fetch_folder(link, folder, dir, &files_dir, st)?,
+        _ => {
+            // 1. Download.
+            st.set_step(0, &file.name);
+            st.bytes_total.store(file.size, Ordering::Relaxed);
+            let archive_path = dir.join("download.bin");
+            let mut tries = 0;
+            loop {
+                match fetch::download(file, &archive_path, &st.bytes, &st.abort) {
+                    Ok(()) => break,
+                    Err(FetchError::Cancelled) => return Ok(Outcome::Cancelled),
+                    Err(FetchError::Damaged) if tries == 0 => {
+                        tries += 1;
+                        log::warn!("install: {} arrived damaged, downloading again", file.name);
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+
+            // 2. Unpack.
+            st.set_step(1, "");
+            st.entries_total.store(archive::count_entries(&archive_path).unwrap_or(0) as u64, Ordering::Relaxed);
+            let got = unpack(&archive_path, &file.name, &files_dir)?;
+            let _ = fs::remove_file(&archive_path);
+            got
+        }
+    };
+    let Some(mut extracted) = got else { return Ok(Outcome::Cancelled) };
 
     // 3. Look at what's in it.
     st.set_step(2, "");
@@ -331,6 +386,8 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
     }
     let roots = match verdict {
         Verdict::Mods(roots) => roots,
+        // Files to copy over the game's own: the whole download is one mod.
+        Verdict::ReplacesAssets if crate::psych::loose::find(&base).is_some() => vec![ModRoot { dir: String::new(), engine: Engine::Psych }],
         verdict => {
             let mut links = links_in(&base);
             for (url, _) in &profile.mirrors {
@@ -372,9 +429,17 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
             (ModKind::Rm, _) => staged.clone(),
             (ModKind::OldConverted, _) => return Err(format!("{name} was converted by an older RM Engine: install the original mod instead")),
             (ModKind::VSlice | ModKind::OldRm, _) => crate::rm_mod::convert_vslice(&staged, &st.convert).map_err(|e| format!("converting {name}: {e}"))?.dir,
+            (ModKind::CopyOver, _) => {
+                let o = crate::psych::convert_mod(&staged, assets_root, &st.convert).map_err(|e| format!("converting {name}: {e}"))?;
+                notes.push(format!("{name} was made to replace the game's own files: its characters and songs were added as new ones instead (see conversion-report.txt in the mod)."));
+                o.dir
+            }
             (ModKind::Psych, _) | (ModKind::Unknown, Engine::Psych) => {
                 let o = crate::psych::convert_mod(&staged, assets_root, &st.convert).map_err(|e| format!("converting {name}: {e}"))?;
                 notes.push(format!("{name} was converted from Psych Engine: conversion-report.txt in the mod lists what was translated and what was left out."));
+                if let bugs @ 1.. = o.mod_bugs {
+                    notes.push(format!("{name} has {} of its own that need an update from its developer: they're listed in conversion-report.txt.", if bugs == 1 { "an issue".to_owned() } else { format!("{bugs} issues") }));
+                }
                 o.dir
             }
             (ModKind::Codename, _) => {
@@ -417,7 +482,7 @@ pub fn run(profile: &ModProfile, file: &GbFile, assets_root: &Path, st: &Install
     let mut folders = Vec::new();
     for (out, name) in ready {
         let mut target = mods_dir.join(&name);
-        let same_mod = previous.get(&profile.id).is_some_and(|p| p.folder.eq_ignore_ascii_case(&name));
+        let same_mod = previous.get(&profile.id).is_some_and(|all| all.iter().any(|p| p.folder.eq_ignore_ascii_case(&name)));
         if target.exists() && same_mod {
             let old = mods_dir.join(format!(".{name}.old"));
             let _ = fs::remove_dir_all(&old);

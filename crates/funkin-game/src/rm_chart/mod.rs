@@ -77,13 +77,14 @@ pub(crate) struct Tracks {
 }
 
 /// Song kinds the palette offers, with their icon and label.
-pub(crate) const KINDS: [(&str, crate::glass::Icon, &str); 6] = [
+pub(crate) const KINDS: [(&str, crate::glass::Icon, &str); 7] = [
     ("", crate::glass::Icon::Circle, "Normal"),
     ("alt", crate::glass::Icon::Star, "Alt anim"),
     ("hurt", crate::glass::Icon::Hurt, "Hurt"),
     ("spectator", crate::glass::Icon::Heart, "GF sings"),
     ("no_anim", crate::glass::Icon::NoAnim, "No anim"),
     ("bomb", crate::glass::Icon::Bomb, "Bomb"),
+    (crate::world::HEY_NOTE, crate::glass::Icon::Hand, "Hey!"),
 ];
 
 pub(crate) const SNAPS: [u32; 9] = [4, 8, 12, 16, 24, 32, 48, 64, 0];
@@ -138,6 +139,11 @@ pub struct RmChartEditor {
     /// The playable characters: id and name.
     pub(crate) players: Vec<(String, String)>,
     pub(crate) stages: Vec<String>,
+    pub(crate) characters: Vec<String>,
+    /// Setup > Song sets only the open difficulty's cast, stage and skin.
+    pub(crate) set_scope: bool,
+    /// The song's 3D stage's own cameras, if it plays on one.
+    pub(crate) cameras3d: Vec<String>,
     pub(crate) audio_files: Vec<String>,
     /// The event kind the Events column places.
     pub(crate) event_kind: String,
@@ -216,7 +222,8 @@ impl RmChartEditor {
         }
         let mut song_list = registry.list_song_ids();
         song_list.sort_by_key(|s| s.to_lowercase());
-        let stages = list_stages(registry);
+        let mut stages = list_stages(registry);
+        stages.extend(crate::stage3d::scene::list(registry.root()).into_iter().map(|s| format!("{}{s}", crate::stage3d::format::PREFIX)));
         let mut ed = Self {
             g: Glass::new(gfx),
             bg: backdrop(gfx, assets),
@@ -262,6 +269,9 @@ impl RmChartEditor {
             art: assets.texture(gfx, "menuBG").ok(),
             players: crate::menus::players::list_players(assets).into_iter().map(|p| (p.id, p.name)).collect(),
             stages,
+            characters: crate::rm_char::list_chars(registry.root()),
+            set_scope: false,
+            cameras3d: vec![],
             audio_files: vec![],
             event_kind: "cam.focus".into(),
             tex_mark,
@@ -734,7 +744,7 @@ impl RmChartEditor {
         let mut idx = 0;
         self.edit(|s, v, _| {
             if let Some(var) = s.variations.get_mut(v) {
-                var.events.push(Event { beat, kind, params });
+                var.events.push(Event { beat, kind, params, only: vec![] });
                 idx = var.events.len() - 1;
             }
         });
@@ -758,7 +768,7 @@ impl RmChartEditor {
         let n2 = name.clone();
         self.edit(|s, v, _| {
             if let Some(var) = s.variations.get_mut(v) {
-                var.difficulties.insert(n2, funkin_core::rmformat::song::Difficulty { speed, rating: None, notes: Default::default(), player_options: Default::default() });
+                var.difficulties.insert(n2, funkin_core::rmformat::song::Difficulty { speed, ..Default::default() });
             }
         });
         self.set_diff(&name);
@@ -885,6 +895,7 @@ impl RmChartEditor {
             inst,
             player_voices: pv,
             opponent_voices: ov,
+            preview: false,
             minimal: false,
             song_scripts: true,
             volumes: None,
@@ -911,6 +922,8 @@ impl RmChartEditor {
         if let Some((id, d, v)) = self.pending_load.take() {
             self.load(gfx, assets, registry, audio, &id, &d, &v);
         }
+        let stage = self.song.variations.get(&self.var).map(|v| v.difficulties.get(&self.diff).and_then(|d| d.stage.clone()).unwrap_or_else(|| v.stage.clone())).unwrap_or_default();
+        self.cameras3d = crate::stage3d::scene::cameras_for(registry.root(), registry, &self.song_id, &self.diff, &stage);
         self.g.begin(gfx, dt);
         self.update_playback(audio);
         if let Some(s) = &mut self.status {
@@ -1041,6 +1054,7 @@ pub(crate) fn default_params(kind: &str) -> serde_json::Value {
         "actor.play" => json!({ "actor": "player", "anim": "hey", "force": true }),
         "scroll.speed" => json!({ "scroll": 1.0, "beats": 0.0 }),
         "actor.change" => json!({ "actor": "opponent", "id": "dad" }),
+        "stage.lights" => json!({ "color": "random", "seconds": 1.0 }),
         _ => json!({}),
     }
 }
@@ -1072,11 +1086,11 @@ fn list_stages(registry: &SongRegistry) -> Vec<String> {
     out
 }
 
-/// The song's audio files (`Inst*.ogg`, `Voices*.ogg`).
+/// The song's audio files (`Inst*`, `Voices*`: `.ogg` or `.mp3`).
 fn list_audio(registry: &SongRegistry, id: &str) -> Vec<String> {
     let dir = registry.root().join("songs").join(id.to_lowercase());
     let mut out: Vec<String> = funkin_core::vfs::read_dir(&dir)
-        .map(|l| l.into_iter().filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().into_owned())).filter(|n| n.to_lowercase().ends_with(".ogg")).collect())
+        .map(|l| l.into_iter().filter_map(|e| e.path.file_name().map(|n| n.to_string_lossy().into_owned())).filter(|n| [".ogg", ".mp3"].iter().any(|e| n.to_lowercase().ends_with(e))).collect())
         .unwrap_or_default();
     out.sort();
     out

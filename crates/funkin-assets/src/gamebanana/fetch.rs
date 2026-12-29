@@ -109,6 +109,125 @@ pub fn download(file: &GbFile, dest: &Path, done: &AtomicU64, abort: &AtomicBool
     fs::rename(&part, dest).map_err(io_err(dest))
 }
 
+/// Files of a shared folder fetched at once.
+const FOLDER_CONNECTIONS: usize = 6;
+
+/// Run `f` on every item, a few at a time; the results in order, or the
+/// first failure.
+pub(super) fn spread<T: Sync, R: Send>(items: &[T], abort: &AtomicBool, f: impl Fn(&T) -> Result<R, FetchError> + Sync) -> Result<Vec<R>, FetchError> {
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<FetchError>> = Mutex::new(None);
+    let out: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..FOLDER_CONNECTIONS.min(items.len()) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() || abort.load(Ordering::Relaxed) || failed.lock().unwrap().is_some() {
+                    return;
+                }
+                match f(&items[i]) {
+                    Ok(r) => *out[i].lock().unwrap() = Some(r),
+                    Err(e) => {
+                        failed.lock().unwrap().get_or_insert(e);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if abort.load(Ordering::Relaxed) {
+        return Err(FetchError::Cancelled);
+    }
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(out.into_iter().filter_map(|m| m.into_inner().unwrap()).collect())
+}
+
+/// Ask again, after a longer and longer wait, when the site is busy or the
+/// connection drops.
+pub(super) fn patiently<R>(abort: &AtomicBool, mut ask: impl FnMut() -> Result<R, GbError>) -> Result<R, FetchError> {
+    let mut wait = 1u64;
+    loop {
+        match ask() {
+            Ok(r) => return Ok(r),
+            Err(e) if wait > 8 => return Err(FetchError::Net(e)),
+            Err(_) => {}
+        }
+        for _ in 0..wait * 10 {
+            if abort.load(Ordering::Relaxed) {
+                return Err(FetchError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        wait *= 2;
+    }
+}
+
+/// Download a shared folder's files into `dir` (numbered; the paths come
+/// back beside them). Programs aren't fetched: they're returned as skipped.
+/// `count` counts the files done, `done` their bytes.
+#[allow(clippy::type_complexity)]
+pub fn download_all(files: Vec<(String, GbFile)>, dir: &Path, count: &AtomicU64, done: &AtomicU64, abort: &AtomicBool) -> Result<(Vec<(String, std::path::PathBuf)>, Vec<String>), FetchError> {
+    fs::create_dir_all(dir).map_err(io_err(dir))?;
+    let (programs, files): (Vec<_>, Vec<_>) = files.into_iter().filter(|(p, _)| !super::archive::is_junk(p)).partition(|(p, _)| super::archive::is_executable_name(p));
+    let numbered: Vec<(usize, &(String, GbFile))> = files.iter().enumerate().collect();
+    let got = spread(&numbered, abort, |(i, (path, file))| {
+        let to = dir.join(i.to_string());
+        let mut attempt = || {
+            let (url, size) = super::offsite::address(file)?;
+            save(&url, size, &to, done, abort)
+        };
+        patiently(abort, &mut attempt).map_err(|e| match e {
+            FetchError::Net(e) => FetchError::Net(GbError::Host(format!("{path}: {e}"))),
+            e => e,
+        })?;
+        if done.load(Ordering::Relaxed) > MAX_DOWNLOAD {
+            return Err(FetchError::TooBig(done.load(Ordering::Relaxed)));
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok((path.clone(), to))
+    })?;
+    Ok((got, programs.into_iter().map(|(p, _)| format!("{p} (program)")).collect()))
+}
+
+/// One small file, over one connection. Its bytes are taken off `done`
+/// again if it fails.
+fn save(url: &str, size: u64, to: &Path, done: &AtomicU64, abort: &AtomicBool) -> Result<(), GbError> {
+    let mut resp = agent().get(url).call().map_err(net_error)?;
+    let header = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    if header("content-disposition").is_empty() && header("content-type").starts_with("text/html") {
+        return Err(GbError::Host("the site gave a page instead of the file: it's private, or over its daily download limit".into()));
+    }
+    let size = if size > 0 { size } else { header("content-length").parse().unwrap_or(0) };
+    let mut mine = 0u64;
+    let mut copy = || -> Result<(), GbError> {
+        let disk = |e: io::Error| GbError::Host(format!("couldn't save it ({e})"));
+        let mut f = fs::File::create(to).map_err(disk)?;
+        let mut body = resp.body_mut().as_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        while !abort.load(Ordering::Relaxed) && done.load(Ordering::Relaxed) <= MAX_DOWNLOAD {
+            match body.read(&mut buf) {
+                Ok(0) if size > 0 && mine != size => return Err(GbError::Offline("the connection closed early".into())),
+                Ok(0) => break,
+                Ok(n) => {
+                    f.write_all(&buf[..n]).map_err(disk)?;
+                    mine += n as u64;
+                    done.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(GbError::Offline(e.to_string())),
+            }
+        }
+        Ok(())
+    };
+    let r = copy();
+    if r.is_err() {
+        done.fetch_sub(mine, Ordering::Relaxed);
+    }
+    r
+}
+
 /// How a file of `total` bytes is cut into chunks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Plan {

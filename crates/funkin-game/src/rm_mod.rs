@@ -173,6 +173,7 @@ fn convert_into(src: &Path, out: &Path, progress: &Progress) -> Result<Outcome, 
     fs::write(out.join("conversion-report.txt"), report).map_err(|e| e.to_string())?;
     progress.tick();
     Ok(Outcome {
+        mod_bugs: 0,
         dir: PathBuf::new(),
         songs: r.songs,
         characters: r.characters,

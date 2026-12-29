@@ -7,7 +7,7 @@ Health, score, misses and combo.
 | `stats.health: float` | 0 to 2; 0 is game over. |
 | `stats.score: int` | The score. |
 | `stats.misses: int (read only)` | Misses so far. |
-| `stats.combo: int (read only)` | The current combo. |
+| `stats.combo: int` | The current combo. Set it when a script judges its own notes. |
 | `stats.botplay: bool (read only)` | Botplay is on. |
 | `stats.practice: bool (read only)` | Practice mode is on. |
 | `stats.accuracy: float (read only)` | Hit accuracy, 0 to 1. |

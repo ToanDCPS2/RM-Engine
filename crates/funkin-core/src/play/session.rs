@@ -149,6 +149,8 @@ pub struct PlaySession {
     pub tallies: Tallies,
     pub is_dead: bool,
     inputs: Vec<Input>,
+    /// The player's lanes, and how many more a script added that go with the same keys.
+    pub more_lanes: (usize, usize),
     last_position: Option<f64>,
     /// Drum Mode: hits so far on each drumroll / balloon (by note index).
     pub rolls: std::collections::HashMap<usize, u32>,
@@ -203,6 +205,7 @@ impl PlaySession {
             },
             is_dead: false,
             inputs: Vec::new(),
+            more_lanes: (4, 0),
             last_position: None,
             rolls: std::collections::HashMap::new(),
             bot_roll_at: f64::MIN,
@@ -381,6 +384,12 @@ impl PlaySession {
                     continue;
                 }
             }
+            // A note on a lane more that this key plays too: its script hits it.
+            let (keys, more) = self.more_lanes;
+            if candidates.is_empty() && (0..more).any(|l| l % keys.max(1) == dir.index() && by_dir.get(keys + l).is_some_and(|c| !c.is_empty())) {
+                continue;
+            }
+            let candidates = &mut by_dir[key(dir.index())];
             if candidates.is_empty() {
                 // A drum doesn't punish a stray hit.
                 let penalize = !drum && self.punishes_stray(pos);

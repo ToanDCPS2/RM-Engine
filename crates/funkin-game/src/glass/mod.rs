@@ -1477,3 +1477,4 @@ macro_rules! editor_input {
 editor_input!(crate::rm_chart::RmChartEditor);
 editor_input!(crate::rm_stage::RmStageEditor);
 editor_input!(crate::rm_char::RmCharEditor);
+editor_input!(crate::stage3d::Editor3d);

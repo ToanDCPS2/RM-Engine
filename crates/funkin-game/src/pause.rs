@@ -46,6 +46,8 @@ pub enum PauseKind {
     Charting,
     /// A character editor test: as `Charting`, back to the character editor.
     CharacterTest,
+    /// The same for the stage editors.
+    StageTest,
 }
 
 #[derive(PartialEq)]
@@ -68,8 +70,8 @@ struct Slot {
 
 pub struct PauseMenu {
     mode: Mode,
-    /// Leaving goes back to the character editor (not the chart editor).
-    char_test: bool,
+    /// Which editor leaving goes back to.
+    tested: &'static str,
     entries: Vec<String>,
     sel: usize,
     time: f32,
@@ -143,9 +145,13 @@ impl PauseMenu {
                 PauseKind::Standard => Mode::Standard,
                 PauseKind::Cutscene => Mode::Cutscene,
                 PauseKind::Conversation => Mode::Conversation,
-                PauseKind::Charting | PauseKind::CharacterTest => Mode::Charting,
+                PauseKind::Charting | PauseKind::CharacterTest | PauseKind::StageTest => Mode::Charting,
             },
-            char_test: kind == PauseKind::CharacterTest,
+            tested: match kind {
+                PauseKind::CharacterTest => "Character",
+                PauseKind::StageTest => "Stage",
+                _ => "Chart",
+            },
             entries: Vec::new(),
             sel: 0,
             time: 0.0,
@@ -184,7 +190,7 @@ impl PauseMenu {
             Mode::Cutscene => vec!["Resume".to_owned(), "Skip Cutscene".to_owned(), "Restart Cutscene".to_owned(), "Exit to Menu".to_owned()],
             Mode::Conversation => vec!["Resume".to_owned(), "Skip Dialogue".to_owned(), "Restart Dialogue".to_owned(), "Exit to Menu".to_owned()],
             // `PAUSE_MENU_ENTRIES_CHARTING`.
-            Mode::Charting => vec!["Resume".to_owned(), "Restart Song".to_owned(), if self.char_test { "Return to Character Editor" } else { "Return to Chart Editor" }.to_owned()],
+            Mode::Charting => vec!["Resume".to_owned(), "Restart Song".to_owned(), format!("Return to {} Editor", self.tested)],
             Mode::Difficulty => {
                 let mut e: Vec<String> = self.difficulties.iter().map(|d| title_case(d)).collect();
                 e.push("Back".to_owned());

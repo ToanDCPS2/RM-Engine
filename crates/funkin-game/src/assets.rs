@@ -131,7 +131,26 @@ impl Assets {
                 return c;
             }
         }
-        at("")
+        let own = at("");
+        if ext == "png" && !funkin_core::vfs::exists(&own) {
+            if let Some(p) = self.play_picture(key) {
+                return p;
+            }
+        }
+        own
+    }
+
+    /// The base game's ratings, combo numbers and countdown, by the plain
+    /// names older engines gave them (`sick`, `num0`, `ready`).
+    fn play_picture(&self, key: &str) -> Option<PathBuf> {
+        let kind = match key {
+            "ready" | "set" | "go" => "countdown",
+            "sick" | "good" | "bad" | "shit" => "popup",
+            _ if key.strip_prefix("num").is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit()) => "popup",
+            _ => return None,
+        };
+        let p = self.root.join(format!("skins/funkin/ui/{kind}/funkin/{key}.png"));
+        funkin_core::vfs::exists(&p).then_some(p)
     }
 
     pub fn image_path(&self, spec: &str) -> PathBuf {
@@ -139,7 +158,21 @@ impl Assets {
     }
 
     pub fn sound_path(&self, spec: &str) -> PathBuf {
-        self.resolve(spec, "sounds", "ogg")
+        let path = self.resolve(spec, "sounds", "ogg");
+        if funkin_core::vfs::exists(&path) {
+            return path;
+        }
+        // The base game's own, by the plain name older engines gave it.
+        let key = spec.split_once(':').map_or(spec, |(_, k)| k);
+        let own = match key {
+            "intro3" => "gameplay/countdown/funkin/introTHREE".to_owned(),
+            "intro2" => "gameplay/countdown/funkin/introTWO".to_owned(),
+            "intro1" => "gameplay/countdown/funkin/introONE".to_owned(),
+            "introGo" => "gameplay/countdown/funkin/introGO".to_owned(),
+            _ => format!("gameplay/gameover/{key}"),
+        };
+        let own = self.lib_dir("shared").join("sounds").join(format!("{own}.ogg"));
+        if funkin_core::vfs::exists(&own) { own } else { path }
     }
 
     pub fn texture(&self, gfx: &mut Gfx, spec: &str) -> Result<TexId, String> {

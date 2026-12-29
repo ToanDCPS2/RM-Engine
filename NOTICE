@@ -17,5 +17,18 @@ The conversion of Psych Engine mods, and the look and motion of the songs made
 from them, follow Psych Engine (https://github.com/ShadowMario/FNF-PsychEngine)
 by Shadow Mario and contributors, licensed under the Apache License, Version 2.0.
 
+The 3D stage in the RM Engine Showcase mod (stages3d/abandoned-factory) is built
+from models of the Abandoned Factory asset pack by AlefranDev (@alefrandev),
+https://alefrandev.itch.io/117-abandoned-factory-free-assets-pack, dedicated to
+the public domain under CC0 1.0. Changes: split into one file per object,
+textures made smaller, normal maps left out.
+
 "Friday Night Funkin'" and its logo are trademarks of The Funkin' Crew Inc.
 No game assets (art, music, sound effects, charts) are included in this project.
+
+MP3 songs and the sound of some videos are read with Symphonia
+(https://github.com/pdeljanov/Symphonia) by Philip Deljanov and contributors,
+licensed under the Mozilla Public License 2.0.
+
+The old game's character offsets used for copy-over mods
+(crates/funkin-game/src/psych/old_characters.json) are those of Psych Engine 0.6.3.

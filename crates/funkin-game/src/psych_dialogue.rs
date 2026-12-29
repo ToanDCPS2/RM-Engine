@@ -437,6 +437,10 @@ impl PsychDialogue {
                 spaces += 1;
                 continue;
             }
+            // Psych leaves out a character it has no letter for (a curly quote, "…").
+            if !c.is_ascii() && self.font.as_ref().is_some_and(|f| !f.has(c)) {
+                continue;
+            }
             if spaces > 0 {
                 x += SPACE_W * spaces as f32 * TEXT_SCALE;
                 if x >= VIEW_W * 0.65 {

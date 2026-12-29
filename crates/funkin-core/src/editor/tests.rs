@@ -7,7 +7,7 @@ fn note(time: f64, data: i32, length: f64) -> SongNoteData {
 }
 
 fn event(time: f64, kind: &str, value: Value) -> SongEventData {
-    SongEventData { time, event_kind: kind.into(), value }
+    SongEventData { time, event_kind: kind.into(), value, only: vec![] }
 }
 
 fn editor_with(notes: Vec<SongNoteData>) -> EditorState {

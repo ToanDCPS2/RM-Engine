@@ -266,6 +266,17 @@ impl GameCamera {
         }
     }
 
+    /// The point in the middle of the picture once the camera gets where it's going.
+    pub fn aimed_at(&self) -> [f64; 2] {
+        let t = self.target_scroll();
+        [t[0] + self.view_w / 2.0, t[1] + self.view_h / 2.0]
+    }
+
+    /// Not in the middle of a timed move.
+    pub fn settled(&self) -> bool {
+        self.follow_tween.is_none()
+    }
+
     /// `ZoomCamera`: `direct` zooms relative to 1.0, otherwise relative to the stage zoom.
     pub fn zoom_to(&mut self, zoom: f64, direct: bool, duration_sec: f64, ease_name: &str) {
         let target = zoom * if direct { 1.0 } else { self.stage_zoom };

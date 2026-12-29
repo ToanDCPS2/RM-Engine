@@ -100,6 +100,11 @@ impl Font {
             * scale
     }
 
+    /// Whether the font has a glyph for `c`.
+    pub fn has(&self, c: char) -> bool {
+        self.glyph(c).is_some()
+    }
+
     /// A glyph's unscaled width (`SPACE_W` for a space or one the font lacks).
     pub fn glyph_width(&self, c: char) -> f32 {
         match self.glyph(c) {

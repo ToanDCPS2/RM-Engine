@@ -8,8 +8,11 @@
 //!
 //! GameBanana doesn't moderate or scan these files.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use serde_json::Value;
 
+use super::fetch::FetchError;
 use super::{agent, arr, net_error, s, GbError, GbFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,23 +152,117 @@ fn mediafire_row(info: &Value, row: &GbFile) -> GbFile {
     f
 }
 
+/// One thing in a shared folder.
+#[derive(Debug, Clone)]
+struct Entry {
+    name: String,
+    link: Link,
+    row: GbFile,
+}
+
+/// Everything directly in a shared folder.
+fn list(folder: &Link) -> Result<Vec<Entry>, GbError> {
+    let mut out = Vec::new();
+    match folder.host {
+        Host::GoogleDrive => out = drive_folder(&page_text(&format!("https://drive.google.com/embeddedfolderview?id={}", folder.key), 8 << 20).map_err(gone)?),
+        Host::MediaFire => {
+            for kind in ["folders", "files"] {
+                for chunk in 1..=50 {
+                    let v = mediafire(&format!("folder/get_content.php?folder_key={}&content_type={kind}&chunk={chunk}", folder.key))?;
+                    let c = &v["folder_content"];
+                    out.extend(arr(c, kind).iter().map(|f| {
+                        if kind == "files" {
+                            let row = mediafire_row(f, &GbFile::default());
+                            Entry { name: row.name.clone(), link: row.offsite.clone().expect("a row has its link"), row }
+                        } else {
+                            let link = Link { host: Host::MediaFire, key: s(f, "folderkey"), resource_key: String::new(), folder: true };
+                            Entry { name: s(f, "name"), row: link.row(""), link }
+                        }
+                    }));
+                    if s(c, "more_chunks") != "yes" {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|e| key_ok(&e.link.key) && !e.name.trim().is_empty());
+    Ok(out)
+}
+
+/// Is a folder with these things in it a mod's (its `songs`, `data`, ...)?
+fn looks_like_mod(entries: &[Entry]) -> bool {
+    const FOLDERS: &[&str] = &[
+        "songs", "data", "characters", "stages", "weeks", "images", "sounds", "music", "scripts", "fonts", "videos", "shaders", "custom_events", "custom_notetypes", "achievements", "_merge", "_append", "shared",
+    ];
+    let marker = entries.iter().any(|e| !e.link.folder && ["pack.json", "_polymod_meta.json"].contains(&e.name.to_ascii_lowercase().as_str()));
+    marker || entries.iter().filter(|e| e.link.folder && FOLDERS.contains(&e.name.to_ascii_lowercase().as_str())).count() >= 2
+}
+
+/// Folders of a game build or its source, never a mod's own.
+const NOT_MODS: &[&str] = &["assets", "source", "export", "art", "docs", ".git", "manifest", "plugins"];
+
+/// What can be installed from a shared folder: the archives in it (or the
+/// folders in it), or a mod kept there as loose files.
+fn folder_rows(top: &Link, row: &GbFile) -> Result<Vec<GbFile>, GbError> {
+    let mut plain = Vec::new();
+    let mut found = Vec::new();
+    // (folder, its path) level by level, a few folders deep at most.
+    let mut todo = vec![(top.clone(), String::new())];
+    let mut asked = 0;
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for (folder, path) in std::mem::take(&mut todo) {
+            if asked == 24 {
+                break;
+            }
+            asked += 1;
+            let entries = match list(&folder) {
+                Ok(e) => e,
+                Err(e) if path.is_empty() => return Err(e),
+                Err(_) => continue,
+            };
+            let desc = |f: GbFile| GbFile { description: row.description.clone(), ..f };
+            if looks_like_mod(&entries) {
+                let name = path.rsplit('/').next().unwrap_or("").to_owned();
+                let shown = if name.is_empty() { format!("{} folder", folder.host.label()) } else { format!("{name} (folder)") };
+                found.push(GbFile { name: shown, loose: Some(name), ..folder.row(&row.description) });
+                continue;
+            }
+            let files = entries.iter().filter(|e| !e.link.folder);
+            found.extend(files.clone().filter(|e| is_archive(&e.name)).map(|e| desc(e.row.clone())));
+            if path.is_empty() {
+                plain.extend(files.filter(|e| !is_archive(&e.name)).map(|e| desc(e.row.clone())));
+            }
+            let into = |e: &&Entry| e.link.folder && !NOT_MODS.contains(&e.name.to_ascii_lowercase().as_str());
+            next.extend(entries.iter().filter(into).map(|e| (e.link.clone(), format!("{path}/{}", e.name))));
+        }
+        // What's nearest the top is what was shared.
+        if !found.is_empty() {
+            break;
+        }
+        todo = next;
+    }
+    found.extend(plain);
+    Ok(found)
+}
+
 /// Find out what a row from [`Link::row`] is: its name and size, or, for a
-/// folder, the files in it. A file that can't be had keeps its row, with
-/// the reason in `problem`.
+/// folder, what can be installed from it. A file that can't be had keeps
+/// its row, with the reason in `problem`.
 pub fn look_up(row: &GbFile) -> Vec<GbFile> {
     let Some(link) = &row.offsite else { return vec![row.clone()] };
     let found = match (link.host, link.folder) {
+        (_, true) => folder_rows(link, row),
         (Host::MediaFire, false) => mediafire(&format!("file/get_info.php?quick_key={}", link.key)).map(|v| vec![mediafire_row(&v["file_info"], row)]),
-        (Host::MediaFire, true) => mediafire(&format!("folder/get_content.php?folder_key={}&content_type=files", link.key)).map(|v| arr(&v["folder_content"], "files").iter().map(|f| mediafire_row(f, row)).collect()),
         (Host::GoogleDrive, false) => drive_head(link).map(|(name, size)| vec![GbFile { name, size, ..row.clone() }]),
-        (Host::GoogleDrive, true) => page_text(&format!("https://drive.google.com/embeddedfolderview?id={}", link.key), 8 << 20).map_err(gone).map(|t| drive_folder(&t, row)),
     };
     match found {
         Ok(mut files) => {
             files.retain(|f| f.offsite.as_ref().is_some_and(|l| key_ok(&l.key)) && !f.name.is_empty());
             files.truncate(FOLDER_MAX);
             // Drive's folder page doesn't give sizes.
-            for f in files.iter_mut().filter(|f| link.folder && f.size == 0 && is_archive(&f.name)).take(6) {
+            for f in files.iter_mut().filter(|f| link.folder && f.size == 0 && f.loose.is_none() && is_archive(&f.name)).take(6) {
                 match f.offsite.as_ref().map(drive_head) {
                     Some(Ok((_, size))) => f.size = size,
                     Some(Err(e)) => f.problem = e.to_string(),
@@ -173,7 +270,7 @@ pub fn look_up(row: &GbFile) -> Vec<GbFile> {
                 }
             }
             if files.is_empty() {
-                return vec![GbFile { problem: if link.folder { "there are no files directly in this folder".into() } else { "the file isn't there any more".into() }, ..row.clone() }];
+                return vec![GbFile { problem: if link.folder { "there's no mod in this folder".into() } else { "the file isn't there any more".into() }, ..row.clone() }];
             }
             files
         }
@@ -181,17 +278,53 @@ pub fn look_up(row: &GbFile) -> Vec<GbFile> {
     }
 }
 
-/// The files in Drive's simple folder page.
-fn drive_folder(html: &str, row: &GbFile) -> Vec<GbFile> {
+/// The files and folders in Drive's simple folder page.
+fn drive_folder(html: &str) -> Vec<Entry> {
     html.split("class=\"flip-entry\"")
         .skip(1)
         .filter_map(|e| {
             let href = e.split_once("href=\"")?.1.split('"').next()?;
-            let link = parse(&super::html::to_text(href)).into_iter().next().filter(|l| !l.folder)?;
+            let link = parse(&super::html::to_text(href)).into_iter().next()?;
             let title = e.split_once("flip-entry-title\">")?.1.split("</div>").next()?;
-            Some(GbFile { name: super::html::to_text(title).trim().to_owned(), ..link.row(&row.description) })
+            let name = super::html::to_text(title).trim().to_owned();
+            Some(Entry { row: GbFile { name: name.clone(), ..link.row("") }, name, link })
         })
         .collect()
+}
+
+/// Files and folders in one shared folder at most, everything counted.
+const WALK_MAX: usize = 20_000;
+
+/// Every file under a shared folder: its path and its row. `found` counts them.
+pub fn walk(top: &Link, found: &AtomicU64, abort: &AtomicBool) -> Result<Vec<(String, GbFile)>, FetchError> {
+    let mut out: Vec<(String, GbFile)> = Vec::new();
+    let mut level = vec![(String::new(), top.clone())];
+    let mut folders = 0;
+    while !level.is_empty() {
+        folders += level.len();
+        let lists = super::fetch::spread(&level, abort, |(_, link)| {
+            let l = super::fetch::patiently(abort, || list(link))?;
+            found.fetch_add(l.iter().filter(|e| !e.link.folder).count() as u64, Ordering::Relaxed);
+            Ok(l)
+        })?;
+        let mut next = Vec::new();
+        for ((path, _), entries) in level.iter().zip(lists) {
+            for e in entries {
+                // (A slash in a name isn't a folder.)
+                let at = format!("{path}{}", e.name.replace(['/', '\\'], "_"));
+                if e.link.folder {
+                    next.push((format!("{at}/"), e.link));
+                } else {
+                    out.push((at, e.row));
+                }
+            }
+        }
+        if out.len() + folders > WALK_MAX || next.iter().any(|(p, _)| p.matches('/').count() > 24) {
+            return Err(FetchError::Net(GbError::Host("the folder has too much in it".into())));
+        }
+        level = next;
+    }
+    Ok(out)
 }
 
 /// Ask Drive for a file's first byte: its name and size.
@@ -244,6 +377,15 @@ pub fn direct(file: &GbFile) -> Result<(String, u64), GbError> {
             let url = mediafire_button(&html).ok_or_else(|| GbError::Host("MediaFire's page had no download on it".into()))?;
             Ok((url, file.size))
         }
+    }
+}
+
+/// [`direct`] without asking Drive about the file first (a folder's files
+/// are fetched one after the other, and most are tiny).
+pub(super) fn address(file: &GbFile) -> Result<(String, u64), GbError> {
+    match &file.offsite {
+        Some(l) if l.host == Host::GoogleDrive => Ok((drive_url(l), 0)),
+        _ => direct(file),
     }
 }
 
@@ -361,9 +503,44 @@ mod tests {
         assert_eq!(disposition_name("attachment; filename=\"Bite.rar\"").as_deref(), Some("Bite.rar"));
         assert_eq!(disposition_name("attachment; filename=\"x\"; filename*=UTF-8''caf%C3%A9.zip").as_deref(), Some("café.zip"));
         let html = "<div class=\"flip-entry\" id=\"entry-1AVVRoMth0\"><a href=\"https://drive.google.com/file/d/1AVVRoMth0/view?usp=drive_web\"><div class=\"flip-entry-title\">Qsych &amp; co.zip</div></a></div>";
-        let f = drive_folder(html, &GbFile::default());
+        let f = drive_folder(html);
         assert_eq!((f.len(), f[0].name.as_str()), (1, "Qsych & co.zip"));
         assert!(is_archive("A.ZIP") && !is_archive("song.flp"));
+    }
+
+    #[test]
+    fn knows_a_loose_mod() {
+        let html = |names: &[(&str, bool)]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, (n, folder))| {
+                    let at = if *folder { format!("drive/folders/1AVVRoMth{i}") } else { format!("file/d/1AVVRoMth{i}/view") };
+                    format!("<div class=\"flip-entry\"><a href=\"https://drive.google.com/{at}\"><div class=\"flip-entry-title\">{n}</div></a></div>")
+                })
+                .collect::<String>()
+        };
+        let mod_ = drive_folder(&html(&[("Songs", true), ("data", true), ("readme.txt", false)]));
+        assert_eq!((mod_.len(), mod_[0].link.folder, mod_[2].link.folder), (3, true, false));
+        assert!(looks_like_mod(&mod_));
+        assert!(looks_like_mod(&drive_folder(&html(&[("pack.json", false), ("songs", true)]))));
+        assert!(!looks_like_mod(&drive_folder(&html(&[("vswhitty", true)]))));
+        assert!(!looks_like_mod(&drive_folder(&html(&[("songs", true), ("Whitty.zip", false)]))));
+        let row = GbFile { loose: Some("vswhitty".into()), name: "vswhitty (folder)".into(), ..mod_[0].link.row("") };
+        assert!(row.offsite_installable() && !mod_[0].link.row("").offsite_installable());
+    }
+
+    /// What's in the shared folder `$RM_FOLDER` (names only).
+    #[test]
+    #[ignore = "uses the network"]
+    fn live_folder() {
+        for f in look_up(&rows([(std::env::var("RM_FOLDER").unwrap(), String::new())])[0]) {
+            println!("row: {} loose {:?} problem {:?}", f.name, f.loose, f.problem);
+            if f.loose.is_some() {
+                let files = walk(f.offsite.as_ref().unwrap(), &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+                files.iter().for_each(|(p, _)| println!("file: {p}"));
+            }
+        }
     }
 
     /// Asks the real sites (names and sizes only): `cargo test offsite -- --ignored`.

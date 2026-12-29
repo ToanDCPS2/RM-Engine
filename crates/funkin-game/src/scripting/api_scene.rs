@@ -84,7 +84,13 @@ pub(super) fn run(interp: &mut Interp, ctx: &mut Ctx, failed: &mut HashSet<Strin
 impl Ctx<'_> {
     pub(super) fn scene_get(&mut self, obj: HostRef, field: &str) -> Option<Value> {
         if obj.kind == K_RM_VOICE {
-            return (field == "muted").then(|| Value::Bool(self.state.voices_off.is_some_and(|v| v[obj.id as usize & 1])));
+            return Some(match field {
+                "muted" => Value::Bool(self.state.voices_off.is_some_and(|v| v[obj.id as usize & 1])),
+                // The vocals always keep to the song.
+                "time" => Value::Float(self.state.song_pos / 1000.0),
+                "length" => Value::Float(self.state.song_length.unwrap_or(0.0) / 1000.0),
+                _ => return None,
+            });
         }
         let s = self.state.rm_scenes.get(obj.id as usize)?;
         Some(match field {

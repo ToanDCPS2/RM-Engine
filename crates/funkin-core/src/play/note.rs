@@ -53,6 +53,9 @@ pub struct NoteKindFlags {
     pub no_miss_animation: bool,
     /// Psych's `gfNote`, when a script set it: whether Girlfriend sings it.
     pub spectator: Option<bool>,
+    /// Hidden until it's hit, then it flies away from the receptor, the way
+    /// notes usually come.
+    pub flies_out: bool,
 }
 
 impl Default for NoteKindFlags {
@@ -67,6 +70,7 @@ impl Default for NoteKindFlags {
             no_animation: false,
             no_miss_animation: false,
             spectator: None,
+            flies_out: false,
         }
     }
 }

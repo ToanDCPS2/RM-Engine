@@ -28,6 +28,17 @@ pub struct ModPref {
     pub callback: Value,
     /// A number item's text from its `valueFormatter`.
     pub shown: Option<String>,
+    /// A `settings.json` checkbox's value now (another option can switch it).
+    pub now: Option<Rc<dyn Fn() -> bool>>,
+}
+
+/// Every checkbox as its option is now.
+pub fn refresh(reg: &Reg) {
+    for p in reg.borrow_mut().categories.iter_mut().flat_map(|c| c.items.iter_mut()) {
+        if let (ModPrefKind::Check(on), Some(now)) = (&mut p.kind, &p.now) {
+            *on = now();
+        }
+    }
 }
 
 /// One mod's options.
@@ -120,7 +131,7 @@ pub fn prefs_page(reg: &Reg) -> Value {
     let r = reg.clone();
     let checkbox = Value::native(move |_, _, _, a| {
         // createPrefItemCheckbox(name, desc, onChange, defaultValue)
-        r.borrow_mut().push(ModPref { name: arg(&a, 0).to_string(), desc: arg(&a, 1).to_string(), kind: ModPrefKind::Check(arg(&a, 3).truthy()), callback: arg(&a, 2), shown: None });
+        r.borrow_mut().push(ModPref { name: arg(&a, 0).to_string(), desc: arg(&a, 1).to_string(), kind: ModPrefKind::Check(arg(&a, 3).truthy()), callback: arg(&a, 2), shown: None, now: None });
         Ok(Value::Null)
     });
     let r = reg.clone();
@@ -145,6 +156,7 @@ pub fn prefs_page(reg: &Reg) -> Value {
             kind: ModPrefKind::Num { v: v.clamp(min.min(max), max.max(min)), min, max, step, decimals, pct: false, format: arg(&a, 3) },
             callback: arg(&a, 2),
             shown: None,
+            now: None,
         });
         Ok(Value::Null)
     });
@@ -163,6 +175,7 @@ pub fn prefs_page(reg: &Reg) -> Value {
             kind: ModPrefKind::Num { v: v.clamp(min, max), min, max, step: 10.0, decimals: 0, pct: true, format: Value::Null },
             callback: arg(&a, 2),
             shown: None,
+            now: None,
         });
         Ok(Value::Null)
     });
@@ -183,7 +196,7 @@ pub fn prefs_page(reg: &Reg) -> Value {
         let d = arg(&a, 4);
         let ds = d.to_string();
         let cur = keys.iter().position(|k| *k == ds).or_else(|| values.iter().position(|v| v.equals(&d))).unwrap_or(0);
-        r.borrow_mut().push(ModPref { name: arg(&a, 0).to_string(), desc: arg(&a, 1).to_string(), kind: ModPrefKind::Enum { keys, values, cur }, callback: arg(&a, 3), shown: None });
+        r.borrow_mut().push(ModPref { name: arg(&a, 0).to_string(), desc: arg(&a, 1).to_string(), kind: ModPrefKind::Enum { keys, values, cur }, callback: arg(&a, 3), shown: None, now: None });
         Ok(Value::Null)
     });
     Value::object(vec![
@@ -435,6 +448,11 @@ pub fn num_text(v: f64, decimals: usize, pct: bool) -> String {
 /// `format`: `%v` is the number), `percent` (0 to 1) and `choice` (with
 /// `options`). They're on the options screen, and scripts read them with
 /// `mod.setting(id)`.
+///
+/// `"save": "name"` keeps the choice in the mod's own save, as
+/// `save.get("name")` reads it. `"option": "downscroll"` (any name of
+/// `options.set`) switches that option of the game, in this mod's songs only.
+/// `"turns_off": ["id", ...]`: checking this one unchecks those.
 fn settings_files() -> Vec<(std::path::PathBuf, Vec<serde_json::Value>)> {
     funkin_core::vfs::mods()
         .into_iter()
@@ -462,11 +480,37 @@ fn saved(key: &Value) -> Option<Value> {
     }
 }
 
+/// An option's value now: what the player chose, else its default.
+fn current(dir: &std::path::Path, o: &serde_json::Value) -> Value {
+    use crate::scripting::{api_native, mod_saves};
+    let owner = mod_saves::owner_of(dir);
+    if let Some(on) = o["option"].as_str().and_then(|n| api_native::option_for(&owner, n)) {
+        return Value::Bool(on);
+    }
+    let own = o["save"].as_str().and_then(|n| mod_saves::load(&owner, "", "rm").field(n)).filter(|v| !v.is_null());
+    own.or_else(|| saved(&setting_key(dir, o["id"].as_str()?))).unwrap_or_else(|| crate::scripting::json_to_value(&o["default"]))
+}
+
+/// The player's choice for an option with a `save` or an `option`. False if it has neither.
+fn choose(dir: &std::path::Path, o: &serde_json::Value, v: &Value) -> bool {
+    use crate::scripting::{api_native, mod_saves};
+    let owner = mod_saves::owner_of(dir);
+    if let Some(n) = o["option"].as_str() {
+        api_native::choose_option(&owner, n, v.truthy());
+    }
+    if let Some(n) = o["save"].as_str() {
+        let data = mod_saves::load(&owner, "", "rm");
+        data.set_field(n, v.clone());
+        mod_saves::flush(&owner, "", "rm", &data);
+    }
+    !o["option"].is_null() || !o["save"].is_null()
+}
+
 /// `mod.setting(id)`: what the player chose, else the option's default.
 pub fn setting(id: &str) -> Option<Value> {
     settings_files().into_iter().find_map(|(dir, list)| {
         let o = list.into_iter().find(|o| o["id"] == id)?;
-        Some(saved(&setting_key(&dir, id)).unwrap_or_else(|| crate::scripting::json_to_value(&o["default"])))
+        Some(current(&dir, &o))
     })
 }
 
@@ -474,10 +518,11 @@ pub fn setting(id: &str) -> Option<Value> {
 pub fn add_settings(reg: &Reg) {
     for (dir, list) in settings_files() {
         reg.borrow_mut().current = crate::scripting::mod_title(&dir).unwrap_or_default();
-        for o in list {
+        let all = Rc::new(list);
+        for o in all.iter().cloned() {
             let Some(id) = o["id"].as_str() else { continue };
             let key = setting_key(&dir, id);
-            let now = saved(&key).unwrap_or_else(|| crate::scripting::json_to_value(&o["default"]));
+            let now = current(&dir, &o);
             let num = |k: &str, d: f64| o[k].as_f64().unwrap_or(d);
             let ty = o["type"].as_str().unwrap_or("bool").to_owned();
             let (kind, format) = match ty.as_str() {
@@ -508,6 +553,7 @@ pub fn add_settings(reg: &Reg) {
                 }
                 (k, _) => k,
             };
+            let (list, folder, own) = (all.clone(), dir.clone(), o.clone());
             let change = Value::native(move |interp, host, _, a| {
                 let v = match (ty.as_str(), a.last()) {
                     (_, None) => return Ok(Value::Null),
@@ -516,15 +562,29 @@ pub fn add_settings(reg: &Reg) {
                     (_, Some(v)) => v.clone(),
                 };
                 let save = crate::scripting::save_instance();
-                if let Some(Value::Map(m)) = save.field("modOptions") {
-                    m.borrow_mut().set(key.clone(), v);
+                let keep = |o: &serde_json::Value, key: Value, v: Value| {
+                    if !choose(&folder, o, &v) {
+                        if let Some(Value::Map(m)) = save.field("modOptions") {
+                            m.borrow_mut().set(key, v);
+                        }
+                    }
+                };
+                if v.truthy() {
+                    for id in own["turns_off"].as_array().into_iter().flatten().filter_map(|i| i.as_str()) {
+                        if let Some(other) = list.iter().find(|o| o["id"] == id) {
+                            keep(other, setting_key(&folder, id), Value::Bool(false));
+                        }
+                    }
                 }
+                keep(&own, key.clone(), v);
                 if let Some(flush) = save.field("flush") {
                     interp.call(host, &flush, vec![])?;
                 }
                 Ok(Value::Null)
             });
-            reg.borrow_mut().push(ModPref { name: o["name"].as_str().unwrap_or(id).to_owned(), desc: o["description"].as_str().unwrap_or_default().to_owned(), kind, callback: change, shown: None });
+            let (folder, own) = (dir.clone(), o.clone());
+            let now: Rc<dyn Fn() -> bool> = Rc::new(move || current(&folder, &own).truthy());
+            reg.borrow_mut().push(ModPref { name: o["name"].as_str().unwrap_or(id).to_owned(), desc: o["description"].as_str().unwrap_or_default().to_owned(), kind, callback: change, shown: None, now: Some(now) });
         }
     }
     reg.borrow_mut().current.clear();

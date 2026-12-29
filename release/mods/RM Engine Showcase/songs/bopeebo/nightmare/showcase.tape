@@ -69,6 +69,7 @@ on beat(e) {
     let b = e.beat;
 
     // Say what's coming.
+    if b == 12 { scripts.call("caption", "3D STAGE\nstages3d/abandoned-factory\nmodels by @alefrandev\n3D Boyfriend by samuel.lopes\n3D Dad by Guto.brazil.gameplays"); }
     if b == 28 { scripts.call("caption", "HUD BOP\non beat sets cam.hud.zoom and tweens its angle"); }
     if b == 60 { scripts.call("caption", "SINE WAVE\non update moves every arrow with math::sin"); }
     if b == 92 { scripts.call("caption", "LANE SWAP\nyour arrows and Dad's trade sides; the notes go with them"); }
@@ -98,6 +99,10 @@ on beat(e) {
         tween.to(a, #{ angle: 360.0 }, beats(0.9), #{ ease: "cube_out" });
     }
     // Bounce, with a flash on the drop.
+    // A 3D stage's own cameras are aimed with cam.focus, by name. (Locked, so
+    // the chart's camera events leave them be.)
+    if b == 160 { cam.lock(true); cam.focus("gallery", #{ time: 0 }); }
+    if b == 176 { cam.focus("overhead", #{ beats: 2, ease: "quad_in_out" }); }
     if b == 160 || b == 176 {
         cam.flash(#{ color: "white", time: 0.6 });
         cam.shake(0.008, 0.3);
@@ -113,7 +118,7 @@ on beat(e) {
         }
         cam.hud.zoom = 1.04;
     }
-    if b == 192 { mode = "orbit"; }
+    if b == 192 { mode = "orbit"; cam.lock(false); cam.focus("player", #{ beats: 2, ease: "quad_in_out" }); }
     if b == 224 {
         mode = "";
         settle(beats(2));

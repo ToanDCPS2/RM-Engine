@@ -43,6 +43,8 @@ struct AnimDef {
     fps: f32,
     looped: bool,
     offsets: [f32; 2],
+    /// Its offsets take the place of the sprite's own (`Actor::offset`), as they are.
+    exact: bool,
     flip_x: bool,
 }
 
@@ -146,6 +148,8 @@ pub struct Actor {
     pub locked: bool,
     /// `hold_anim`: no dancing until this animation ends, or another plays.
     pub held: bool,
+    /// Seconds left of a held pose (`pose_time`).
+    pub pose_time: f64,
     /// `no_dance`: no dancing at all until a script allows it again.
     pub no_dance: bool,
 
@@ -332,6 +336,7 @@ impl Actor {
             time: 0.0,
             locked: false,
             held: false,
+            pose_time: 0.0,
             no_dance: false,
             pixelated: false,
             x: 0.0,
@@ -525,7 +530,7 @@ impl Actor {
                 seq,
                 fps: d.frame_rate as f32,
                 looped: d.looped,
-                offsets: [d.offsets[0] as f32, d.offsets[1] as f32],
+                offsets: [d.offsets[0] as f32, d.offsets[1] as f32], exact: false,
                 flip_x: d.flip_x,
             });
         }
@@ -554,8 +559,26 @@ impl Actor {
             return true;
         }
         self.by_name.insert(name.to_owned(), self.anims.len());
-        self.anims.push(AnimDef { name: name.to_owned(), seq: Seq::Sparrow { atlas, frames }, fps, looped, offsets: [0.0; 2], flip_x });
+        self.anims.push(AnimDef { name: name.to_owned(), seq: Seq::Sparrow { atlas, frames }, fps, looped, offsets: [0.0; 2], exact: false, flip_x });
         true
+    }
+
+    /// Put at (x, y) as a new sprite is: its own size, upright, fully shown.
+    pub fn place_anew(&mut self, x: f32, y: f32) {
+        let new = Self::empty("", self.body.clone());
+        (self.x, self.y) = (x, y);
+        self.scale = new.scale;
+        self.angle = new.angle;
+        self.origin = new.origin;
+        self.offset = new.offset;
+        self.scroll = new.scroll;
+        self.alpha = new.alpha;
+        self.color = new.color;
+        self.visible = new.visible;
+        self.skew = new.skew;
+        self.blend = new.blend;
+        self.velocity = new.velocity;
+        self.acceleration = new.acceleration;
     }
 
     /// `loadGraphic`, `frames = ...`, `makeSolidColor`: take `o`'s graphics
@@ -655,10 +678,32 @@ impl Actor {
     pub fn set_anim_offsets(&mut self, name: &str, x: f32, y: f32) {
         if let Some(&i) = self.by_name.get(name) {
             self.anims[i].offsets = [x, y];
+            self.anims[i].exact = false;
+        }
+    }
+
+    /// The same, but unscaled and instead of the sprite's own offset from when
+    /// it plays (Psych's `addOffset`: `offset.set(x, y)`).
+    pub fn set_exact_offsets(&mut self, name: &str, x: f32, y: f32) {
+        self.set_anim_offsets(name, x, y);
+        if let Some(&i) = self.by_name.get(name) {
+            self.anims[i].exact = true;
+        }
+    }
+
+    /// `updateHitbox`: the box of the frame showing now.
+    pub fn frame_hitbox(&mut self) {
+        if self.cur.is_some_and(|i| matches!(self.anims[i].seq, Seq::Sparrow { .. })) {
+            self.hitbox = self.frame_size();
         }
     }
 
     /// The hitbox before scaling.
+    /// Nothing was loaded into it (`FlxSprite` before any `loadGraphic`).
+    pub fn no_picture(&self) -> bool {
+        self.anims.is_empty() && self.sparrows.is_empty()
+    }
+
     pub fn unscaled_size(&self) -> [f32; 2] {
         self.hitbox
     }
@@ -743,7 +788,7 @@ impl Actor {
         }
         let range = found.unwrap_or_else(|| atlas.whole());
         let bounds = if matches!(range.tl, crate::gfx::animate::TimelineRef::Main) { *whole } else { atlas.bounds(range.tl) };
-        let def = AnimDef { name: name.to_owned(), seq: Seq::Animate { atlas: 0, range, indices: vec![], bounds }, fps, looped, offsets: [0.0; 2], flip_x: false };
+        let def = AnimDef { name: name.to_owned(), seq: Seq::Animate { atlas: 0, range, indices: vec![], bounds }, fps, looped, offsets: [0.0; 2], exact: false, flip_x: false };
         match self.by_name.get(name) {
             Some(&i) => self.anims[i] = def,
             None => {
@@ -779,7 +824,7 @@ impl Actor {
                 seq: Seq::Animate { atlas: 0, range, indices, bounds },
                 fps: d.frame_rate as f32,
                 looped: d.looped,
-                offsets: [0.0; 2],
+                offsets: [0.0; 2], exact: false,
                 flip_x: d.flip_x,
             });
         }
@@ -800,7 +845,7 @@ impl Actor {
         let Some((atlas, whole)) = self.animates.first() else { return String::new() };
         let name = if atlas.main_name.is_empty() { "__main".to_owned() } else { atlas.main_name.clone() };
         if !self.by_name.contains_key(&name) {
-            let def = AnimDef { name: name.clone(), seq: Seq::Animate { atlas: 0, range: atlas.whole(), indices: vec![], bounds: *whole }, fps: atlas.fps, looped: false, offsets: [0.0; 2], flip_x: false };
+            let def = AnimDef { name: name.clone(), seq: Seq::Animate { atlas: 0, range: atlas.whole(), indices: vec![], bounds: *whole }, fps: atlas.fps, looped: false, offsets: [0.0; 2], exact: false, flip_x: false };
             self.by_name.insert(name.clone(), self.anims.len());
             self.anims.push(def);
         }
@@ -876,6 +921,11 @@ impl Actor {
         }
     }
 
+    /// One still picture, with no sheet.
+    pub fn is_picture(&self) -> bool {
+        matches!(self.body, Body::Image(_))
+    }
+
     /// Loaded from an Animate texture atlas.
     pub fn is_animate(&self) -> bool {
         !self.animates.is_empty()
@@ -923,6 +973,11 @@ impl Actor {
         Some(self.anims[i].name.clone())
     }
 
+    /// Seconds into the current animation.
+    pub fn clock(&self) -> f32 {
+        self.time
+    }
+
     pub fn finished(&self) -> bool {
         match self.cur {
             // The main timeline: done once its last frame has had its time.
@@ -957,7 +1012,7 @@ impl Actor {
         let bounds = if matches!(range.tl, crate::gfx::animate::TimelineRef::Main) { *whole } else { atlas.bounds(range.tl) };
         let fps = atlas.fps;
         self.by_name.insert(name.to_owned(), self.anims.len());
-        self.anims.push(AnimDef { name: name.to_owned(), seq: Seq::Animate { atlas: 0, range, indices: vec![], bounds }, fps, looped: false, offsets: [0.0; 2], flip_x: false });
+        self.anims.push(AnimDef { name: name.to_owned(), seq: Seq::Animate { atlas: 0, range, indices: vec![], bounds }, fps, looped: false, offsets: [0.0; 2], exact: false, flip_x: false });
     }
 
     /// `canPlayOtherAnims = true`: drop an `ignoreOther` animation's hold.
@@ -993,7 +1048,12 @@ impl Actor {
         self.reversed = false;
         self.locked = ignore_other;
         self.held = false;
-        self.anim_offsets = self.anims[i].offsets;
+        if self.anims[i].exact {
+            self.offset = Some(self.anims[i].offsets);
+            self.anim_offsets = [0.0; 2];
+        } else {
+            self.anim_offsets = self.anims[i].offsets;
+        }
     }
 
     /// `Bopper.dance`.
@@ -1127,6 +1187,16 @@ impl Actor {
             Body::Image(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// Before a script scales it: as in Flixel, a sprite keeps its box and offset
+    /// (so it grows about its middle, and centring goes by its old size) until
+    /// `updateHitbox`.
+    pub fn keep_box(&mut self) {
+        if self.size_override.is_none() {
+            self.size_override = Some(self.size());
+        }
+        self.offset = Some(self.flx_offset());
     }
 
     pub fn size(&self) -> [f32; 2] {

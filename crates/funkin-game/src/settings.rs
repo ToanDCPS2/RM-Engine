@@ -166,6 +166,16 @@ pub struct Settings {
     pub supersampling: bool,
     /// New: FXAA, a smoothing filter over the finished picture.
     pub fxaa: bool,
+    /// New: 3D stages are smoothed the way everything else is.
+    pub aa3d_match: bool,
+    /// New: the same three for 3D stages alone.
+    pub msaa_3d: u32,
+    pub supersampling_3d: bool,
+    pub fxaa_3d: bool,
+    /// New: how light in 3D stages is worked out.
+    pub lighting_3d: Lighting3d,
+    /// New: how finely it's traced: 0 low, 1 medium, 2 high.
+    pub rays_3d: u32,
     pub flashing_lights: bool,
     pub zoom_camera: bool,
     pub subtitles: bool,
@@ -243,6 +253,12 @@ impl Default for Settings {
             msaa: 0,
             supersampling: false,
             fxaa: false,
+            aa3d_match: false,
+            msaa_3d: 4,
+            supersampling_3d: false,
+            fxaa_3d: false,
+            lighting_3d: Lighting3d::Screen,
+            rays_3d: 1,
             flashing_lights: true,
             zoom_camera: true,
             subtitles: true,
@@ -676,6 +692,27 @@ pub fn key_label(code: KeyCode) -> &'static str {
         return l;
     }
     KEYS.iter().find(|(k, _, _)| *k == code).map(|(_, _, l)| *l).unwrap_or("?")
+}
+
+/// How a 3D stage's light is worked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Lighting3d {
+    /// A shadow map for the sun; lamps shine through things.
+    Maps,
+    /// Worked out from what's on screen.
+    #[default]
+    Screen,
+    /// Rays through the whole scene.
+    Rays,
+}
+
+impl Settings {
+    /// Options > 3D Graphics, as the 3D side takes it.
+    pub fn three(&self) -> crate::gfx::rays::Opts {
+        let (msaa, supersample, fxaa) = if self.aa3d_match { (self.msaa, self.supersampling, self.fxaa) } else { (self.msaa_3d, self.supersampling_3d, self.fxaa_3d) };
+        crate::gfx::rays::Opts { msaa, supersample, fxaa, lighting: self.lighting_3d, rays: if self.rays_3d == 0 { 1 } else { 2 }, half: self.rays_3d < 2 }
+    }
 }
 
 #[cfg(test)]

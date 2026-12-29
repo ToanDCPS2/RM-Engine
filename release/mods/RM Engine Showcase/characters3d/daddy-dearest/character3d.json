@@ -1,0 +1,636 @@
+{
+ "format": "rm-character-3d",
+ "version": "1.0",
+ "name": "Daddy Dearest",
+ "file": "daddy-dearest.glb",
+ "for": [
+  "dad"
+ ],
+ "outline": 0.02,
+ "blend": 0.07,
+ "anims": [
+  {
+   "name": "idle",
+   "loop": true,
+   "length": 1.0,
+   "beats": 2,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        14,
+        -66
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        -12
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -14,
+        66
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        55,
+        12
+       ]
+      },
+      "Body": {
+       "turn": [
+        7,
+        0,
+        2
+       ]
+      },
+      "Hips": {
+       "shift": [
+        0,
+        -0.05,
+        0
+       ],
+       "size": [
+        1.01,
+        0.97,
+        1.01
+       ]
+      },
+      "Head": {
+       "turn": [
+        5,
+        0,
+        -3
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.5,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        14,
+        -57
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -55,
+        -12
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -14,
+        57
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        55,
+        12
+       ]
+      },
+      "Body": {
+       "turn": [
+        0,
+        0,
+        -1
+       ]
+      },
+      "Head": {
+       "turn": [
+        -4,
+        0,
+        2
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singLEFT",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        30,
+        -50
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -80,
+        0
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -10,
+        18
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        20,
+        -28
+       ]
+      },
+      "Body": {
+       "turn": [
+        3,
+        -26.4,
+        14.399999999999999
+       ]
+      },
+      "Hips": {
+       "turn": [
+        0,
+        0,
+        3.5999999999999996
+       ]
+      },
+      "Head": {
+       "turn": [
+        0,
+        -26.4,
+        7.199999999999999
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        20,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.13,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        30,
+        -50
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -80,
+        0
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -10,
+        18
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        20,
+        -28
+       ]
+      },
+      "Body": {
+       "turn": [
+        3,
+        -22.0,
+        12.0
+       ]
+      },
+      "Hips": {
+       "turn": [
+        0,
+        0,
+        3.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        0,
+        -22.0,
+        6.0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        13,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singDOWN",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        -40,
+        -45
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -60,
+        -10
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        40,
+        45
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        60,
+        10
+       ]
+      },
+      "Body": {
+       "turn": [
+        26.4,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "size": [
+        1.036,
+        0.916,
+        1.036
+       ]
+      },
+      "Head": {
+       "turn": [
+        -7.199999999999999,
+        0,
+        0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        20,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.13,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        -40,
+        -45
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -60,
+        -10
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        40,
+        45
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        60,
+        10
+       ]
+      },
+      "Body": {
+       "turn": [
+        22.0,
+        0,
+        0
+       ]
+      },
+      "Hips": {
+       "size": [
+        1.03,
+        0.9299999999999999,
+        1.03
+       ]
+      },
+      "Head": {
+       "turn": [
+        -6.0,
+        0,
+        0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        13,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singUP",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        20
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        55
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -20,
+        -20
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        20,
+        -55
+       ]
+      },
+      "Body": {
+       "turn": [
+        -14.399999999999999,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -19.2,
+        0,
+        0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        20,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.13,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        20,
+        20
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        55
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -20,
+        -20
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        20,
+        -55
+       ]
+      },
+      "Body": {
+       "turn": [
+        -12.0,
+        0,
+        0
+       ]
+      },
+      "Head": {
+       "turn": [
+        -16.0,
+        0,
+        0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        13,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "singRIGHT",
+   "length": 0.45,
+   "keys": [
+    {
+     "at": 0,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        28
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -30,
+        50
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        80,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        3,
+        26.4,
+        -14.399999999999999
+       ]
+      },
+      "Hips": {
+       "turn": [
+        0,
+        0,
+        -3.5999999999999996
+       ]
+      },
+      "Head": {
+       "turn": [
+        0,
+        26.4,
+        -7.199999999999999
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        20,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    {
+     "at": 0.13,
+     "bones": {
+      "Left arm": {
+       "turn": [
+        0,
+        10,
+        -18
+       ]
+      },
+      "Left forearm": {
+       "turn": [
+        0,
+        -20,
+        28
+       ]
+      },
+      "Right arm": {
+       "turn": [
+        0,
+        -30,
+        50
+       ]
+      },
+      "Right forearm": {
+       "turn": [
+        0,
+        80,
+        0
+       ]
+      },
+      "Body": {
+       "turn": [
+        3,
+        22.0,
+        -12.0
+       ]
+      },
+      "Hips": {
+       "turn": [
+        0,
+        0,
+        -3.0
+       ]
+      },
+      "Head": {
+       "turn": [
+        0,
+        22.0,
+        -6.0
+       ]
+      },
+      "Jaw": {
+       "turn": [
+        13,
+        0,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "credits": [
+  {
+   "title": "Daddy Dearest Roblox",
+   "author": "Boris anderson & Helluva boss (Guto.brazil.gameplays on Sketchfab)",
+   "license": "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: made smaller, turned round, and given bones and animations for RM Engine.",
+   "link": "https://sketchfab.com/3d-models/daddy-dearest-roblox-ca51acb805bf47578cfb866660608d27",
+   "files": [
+    "daddy-dearest.glb"
+   ]
+  }
+ ]
+}

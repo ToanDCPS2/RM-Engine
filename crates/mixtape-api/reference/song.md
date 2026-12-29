@@ -39,9 +39,10 @@ The song that's playing: where it is, its tempo, difficulty and variation.
 | `song.game_over_sound: string` | The sound played when you die. |
 | `song.game_over_music: string` | The game over screen's music. |
 | `song.game_over_end_sound: string` | The sound played when you retry. |
-| `song.game_over_camera: [x, y]` | Where the game over camera looks, measured from the player's feet. Left alone, the character decides. |
+| `song.game_over_camera: [x, y]` | Where the game over camera looks, measured from the player's feet. Left alone, the character decides. Set it after game_over_character: changing the character resets it. |
 | `song.game_over_camera_speed: float` | How much of the way the game over camera goes in a 60th of a second (0.02 if left alone). |
 | `song.game_over_extras: bool` | Set to false to leave out what the character's own script adds to the game over (Nene's knife for Pico). |
+| `song.can_reset: bool` | Whether the reset key ends the run. Turn it off while the player types. |
 | `song.can_pause: bool` | Whether the player can pause. |
 | `song.skip_countdown: bool` | Start the song with no countdown. |
 | `song.new_cutscene(opts?)` | A timed scene: set its length, on_start, on_end and on_skip, and give it things to do with at(). It starts on the next frame. Holding accept for a second skips it (skip: false stops that). |
@@ -54,7 +55,7 @@ The song that's playing: where it is, its tempo, difficulty and variation.
 | `cutscene.stop()` | End the scene without running on_end. |
 | `song.on_start: fn()` | Run once instead of the countdown; call song.start() when the song should begin. |
 | `song.on_end: fn()` | Run once when the song is over, before it leaves; call song.finish() to go on. |
-| `song.voices: voice (read only)` | All the vocals at once: `volume`, `muted`, `play()`, `pause()`. |
+| `song.voices: voice (read only)` | All the vocals at once: `volume`, `muted`, `time` and `length` (seconds, read only), `play()`, `pause()`. |
 | `song.section_notes(section)` | How many notes the chart has in a section (4 beats), from 0. |
 | `song.playlist: list` | A list of song ids a mod keeps between songs, for its own weeks. Empty until a script sets it; gone after leaving to the menus. |
 | `song.miss_mutes: bool` | A miss turns the player's vocals down until the next hit (true); false keeps them playing. |
@@ -64,7 +65,7 @@ The song that's playing: where it is, its tempo, difficulty and variation.
 | `song.testing: bool (read only)` | Played from the chart editor. |
 | `song.pause_music_suffix: string` | Added to the pause music's file name. |
 | `song.new_clock()` | A clock of its own for a cutscene: set `bpm`, call `run_to(seconds)`; `beat`, `time`, `on_beat`. |
-| `song.notes_of(difficulty, opts?)` | Another difficulty's notes in time order (`time`, `lane`, `player`, `length`, `kind`); none if there isn't one. |
+| `song.notes_of(difficulty, opts?)` | Another difficulty's notes in time order (`time`, `lane`, `player`, `spectator`, `length`, `kind`, and `column`: the chart's own, 0 to 7, or to 11 with three strumlines); none if there isn't one. |
 
 ## Examples
 

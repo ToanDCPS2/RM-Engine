@@ -107,6 +107,7 @@ pub mod api_native;
 #[path = "scripting/api_scene.rs"]
 mod api_scene;
 use fdj_host::{DJ_BASES, K_FDJ, K_FLXSOUND};
+pub use api_bind::first_mod_of;
 pub use fdj_host::FreeplayDjHost;
 /// A `NoteSprite`: `side << 32 | note index`.
 const K_NOTE: u32 = 42;
@@ -184,11 +185,17 @@ pub struct StrumState {
     /// Receptors' own `scale` and `angle` (modcharts).
     pub lane_scale: [Option<[f32; 2]>; funkin_core::constants::MAX_KEY_COUNT],
     pub lane_angle: [f32; funkin_core::constants::MAX_KEY_COUNT],
+    /// A lane a script turned round: its notes come from the top (true) or the bottom.
+    pub lane_down: [Option<bool>; funkin_core::constants::MAX_KEY_COUNT],
     /// A modchart's size for each receptor (times its normal size).
     pub lane_zoom: [f32; funkin_core::constants::MAX_KEY_COUNT],
     // Published by PlayState each frame.
     /// The skin's receptor and note scale.
     pub skin_scale: [f32; 2],
+    /// How far right of a note's left edge its trail starts, unless a script
+    /// says so (Psych: 30 with pixel notes, else what centres it). None before
+    /// the first frame: the usual notes'.
+    pub trail_from: Option<f32>,
     pub downscroll: bool,
     /// Scroll speed (the chart's, with any tween).
     pub speed: f32,
@@ -225,7 +232,20 @@ pub struct StrumState {
     pub hold_visible: HashMap<usize, bool>,
     /// A note's own art (`note.frames = Paths.getSparrowAtlas(..)`, its
     /// `animation.addByPrefix` and `play`): atlas (no extension), (name, prefix), playing.
-    pub note_art: HashMap<usize, (std::path::PathBuf, Vec<(String, String)>, Option<String>)>,
+    pub note_art: HashMap<usize, NoteArt>,
+    /// Notes a script mirrors: across, and top to bottom.
+    pub note_flip: HashMap<usize, [bool; 2]>,
+    /// The same for a hold's trail: an animation whose name ends in `end` is its end.
+    pub trail_art: HashMap<usize, NoteArt>,
+    /// Lanes scripts added after the skin's own (`line.add_lane(sprite)`).
+    pub extra: Vec<ExtraLane>,
+    /// Where a script put a note from its lane's place (`note.offset_x`).
+    pub note_off: HashMap<usize, [f32; 2]>,
+    /// A note's own speed on top of its strumline's (`note.speed`); less than
+    /// nothing comes from the other side.
+    pub note_speed: HashMap<usize, f32>,
+    /// A note's own colour change: hue (turns), saturation and brightness (0: as they are).
+    pub note_shift: HashMap<usize, [f32; 3]>,
     /// `y` moves this frame (the engine places notes again every frame).
     pub dy: HashMap<usize, f32>,
     pub hold_dy: HashMap<usize, f32>,
@@ -252,8 +272,10 @@ impl Default for StrumState {
             bg_x: None,
             lane_scale: [None; funkin_core::constants::MAX_KEY_COUNT],
             lane_angle: [0.0; funkin_core::constants::MAX_KEY_COUNT],
+            lane_down: [None; funkin_core::constants::MAX_KEY_COUNT],
             lane_zoom: [1.0; funkin_core::constants::MAX_KEY_COUNT],
             skin_scale: [0.7, 0.7],
+            trail_from: None,
             downscroll: false,
             speed: 1.0,
             base: [0.0; 2],
@@ -278,13 +300,64 @@ impl Default for StrumState {
             note_visible: HashMap::new(),
             hold_visible: HashMap::new(),
             note_art: HashMap::new(),
+            note_flip: HashMap::new(),
+            trail_art: HashMap::new(),
+            extra: vec![],
+            note_off: HashMap::new(),
+            note_speed: HashMap::new(),
+            note_shift: HashMap::new(),
             dy: HashMap::new(),
             hold_dy: HashMap::new(),
         }
     }
 }
 
+/// A note's own art: atlas (no extension), (name, prefix, frame rate), playing.
+/// Without animations it's a note sheet with Psych's names (`purple0`, `blue0`, ...).
+pub type NoteArt = (std::path::PathBuf, Vec<(String, String, f32)>, Option<String>);
+
+/// A note a script made (`strum.new_note`), until the song has it.
+#[derive(Debug, Clone, Default)]
+pub struct MadeNote {
+    pub time_ms: f64,
+    pub length_ms: f64,
+    pub lane: usize,
+    pub player: bool,
+    pub kind: Option<String>,
+    /// Its other fields, by the engine's names.
+    pub flags: Vec<(String, Value)>,
+    /// `strum.add(note)`.
+    pub added: bool,
+}
+
+/// Made notes are numbered from here (on the opponent's side) until they're in.
+pub const MADE_NOTE: u64 = 1 << 30;
+
+/// A lane a script added: one of its sprites is the receptor.
+#[derive(Debug, Clone)]
+pub struct ExtraLane {
+    pub sprite: u64,
+    /// The key (Flixel's code) that keeps its trails going; a press doesn't hit its notes.
+    pub key: Option<i64>,
+    /// It goes with this lane's keys instead.
+    pub like: Option<usize>,
+    /// Published by PlayState: the sprite's x, y, alpha (0: hidden).
+    pub at: [f32; 3],
+    /// Which light-up it last showed.
+    pub lit: Option<f64>,
+    /// Its sprite has no picture: it's drawn as the note skin's arrow.
+    pub skin: bool,
+}
+
 impl StrumState {
+    /// How far the lane's notes are moved along with its receptor.
+    pub fn follow_off(&self, lane: usize) -> [f32; 2] {
+        match (self.lane_off.get(lane), self.lane_fit.get(lane)) {
+            (Some(o), Some(f)) if self.notes_follow && lane < self.keys => [o[0] + f[0], o[1] + f[1]],
+            _ => [0.0; 2],
+        }
+    }
+
     fn view(&self, idx: usize) -> Option<&NoteView> {
         self.notes.iter().find(|n| n.idx == idx).or_else(|| self.holds.iter().find(|n| n.idx == idx))
     }
@@ -301,7 +374,7 @@ pub const HUD_ICON_P2: usize = 3;
 pub const HUD_SCORE: usize = 4;
 pub const HUD_TIME_BAR: usize = 5;
 pub const HUD_TIME_TEXT: usize = 6;
-/// (The engine writes BOTPLAY in the score text; this part has nothing of its own to draw.)
+/// Psych's BOTPLAY text (its songs only; the others say it in the score text).
 pub const HUD_BOTPLAY: usize = 7;
 /// The countdown's picture showing now.
 pub const HUD_COUNTDOWN: usize = 8;
@@ -409,6 +482,17 @@ pub struct HudElem {
     pub frames: Option<std::path::PathBuf>,
     pub prefixes: Vec<(String, String)>,
     pub frames_dirty: bool,
+    /// An icon's name, and the one a script asked for (until the engine loads it).
+    pub icon: String,
+    pub icon_want: Option<String>,
+    /// An icon rescaled by a script: its bop goes on from there.
+    pub icon_scale: Option<f32>,
+    /// The icon's frame a script picked (0 the usual face, 1 losing, 2
+    /// winning), for as long as it keeps setting it.
+    pub icon_frame: Option<i64>,
+    /// In a song from Psych, where an icon stands by its rules (x, y, scale): the
+    /// spot stays put while the icon bops around its middle.
+    pub icon_at: std::cell::Cell<Option<[f32; 3]>>,
     /// `offset` set by a script, and the face showing (`getCurrentAnimation()`).
     pub offset: Option<[f32; 2]>,
     pub face: String,
@@ -448,6 +532,11 @@ impl Default for HudElem {
             frames: None,
             prefixes: Vec::new(),
             frames_dirty: false,
+            icon: String::new(),
+            icon_want: None,
+            icon_scale: None,
+            icon_frame: None,
+            icon_at: std::cell::Cell::new(None),
             offset: None,
             face: "idle".into(),
             removed: false,
@@ -544,7 +633,7 @@ pub(crate) const K_SPRITE_PUB: u32 = K_SPRITE;
 const DIALOGUE_BASES: [&str; 3] = ["Conversation", "DialogueBox", "Speaker"];
 
 /// Sprite ids: props are `index`, characters `CHAR | slot`.
-const CHAR: u64 = 1 << 32;
+pub(crate) const CHAR: u64 = 1 << 32;
 
 /// Engine classes scripts name (`K_CLASS` ids index this).
 const CLASSES: &[&str] = &[
@@ -570,6 +659,12 @@ const ENGINE_STATES: [&str; 6] = ["TitleState", "MainMenuState", "FreeplayState"
 
 /// `FlxG.elapsed`: this frame's time in seconds (as f64 bits; 1/60 until the first frame).
 static FLX_ELAPSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3F91_1111_1111_1111);
+
+/// Seconds since the game opened.
+pub(crate) fn open_secs() -> f64 {
+    static OPENED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    OPENED.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
 
 /// Publish the frame time scripts read as `FlxG.elapsed`. Flixel caps it at
 /// `FlxG.maxElapsed` (0.1 s), so a long hitch doesn't skip timers ahead.
@@ -979,6 +1074,8 @@ impl SolidPixels {
 /// State the host keeps between calls.
 #[derive(Default)]
 pub struct HostState {
+    /// The options menu's live preview: no scripts at all.
+    pub preview: bool,
     pub(crate) checkboxes: Vec<Checkbox>,
     /// The Mixtape API's `shared` values (one map for every script in the song).
     pub(crate) rm_shared: Value,
@@ -1026,6 +1123,8 @@ pub struct HostState {
     pub keys_locked: bool,
     /// The files `scripts.load` started.
     pub(crate) rm_added: HashSet<std::path::PathBuf>,
+    /// The song's `ready` has been raised: a script loaded from here on gets its own.
+    pub(crate) rm_ready: bool,
     /// `song.new_cutscene`'s scenes, by id.
     pub(crate) rm_scenes: Vec<api_scene::Scene>,
     /// `sprite.speaker`'s eyes, by the speaker's `rm_objs` index, and whether they look right.
@@ -1079,6 +1178,10 @@ pub struct HostState {
     pub(crate) texts: Vec<ScriptText>,
     /// `healthBar.createFilledBar(empty, fill)`: the health bar's colours.
     pub hud_bar_colors: Option<([f32; 3], [f32; 3])>,
+    /// The colour each side of it fades to at the bottom.
+    pub hud_bar_low: [Option<[f32; 3]>; 2],
+    /// `hud.health_bar.color`: one tint over the whole bar, whatever Colored Health Bar says.
+    pub hud_bar_tint: Option<[f32; 3]>,
     /// Psych's `triggerEvent` of a built-in event the play scene handles
     /// (scroll speed, health icons): run after this update.
     pub script_events: Vec<funkin_core::song::SongEventData>,
@@ -1089,12 +1192,17 @@ pub struct HostState {
     pub screen_moves: bool,
     /// What's on the pop-up screen (`screen.add`): it moves while the stage doesn't.
     pub screen_items: Vec<Value>,
+    /// The pop-up screen was opened this frame.
+    pub screen_new: bool,
+    /// The camera it's drawn on (`screen.camera`), when a script gave it one.
+    pub screen_cam: Option<Value>,
     /// What each note was judged (`note.rating`), by its place in the chart.
     pub note_ratings: HashMap<u64, Value>,
     /// Tweens it paused.
     pub screen_held: Vec<u64>,
     /// `stats.sicks = n` (goods, bads, shits), for the session.
     pub tallies_set: Option<[u32; 4]>,
+    pub combo_set: Option<u32>,
     /// `strum.clear()`: every note left goes.
     pub clear_notes: bool,
     /// `song.miss_mutes = false`: a miss leaves the player's vocals on.
@@ -1159,6 +1267,8 @@ pub struct HostState {
     pub strum_note_data: [Value; 2],
     /// `PlayState.instance.mayPauseGame = false`.
     pub no_pause: bool,
+    /// The reset key is off (a script's `song.can_reset = false`).
+    pub no_reset: bool,
     /// Where a script put the song for the next frame (ms).
     pub(crate) song_time_set: Option<f64>,
     /// `PlayState.instance.isInCutscene`.
@@ -1210,6 +1320,15 @@ pub struct HostState {
     pub(crate) note_styles: Vec<NoteStyleHost>,
     /// The song's note style id.
     pub note_style_id: String,
+    /// The note skin is pixel art.
+    pub pixel_notes: bool,
+    /// `strum.pixel_size`: how big one of a pixel note skin's pixels is.
+    pub pixel_size: f32,
+    /// Notes that haven't come into view, by time: side << 32 | index, and
+    /// whether it's a hold's trail.
+    pub coming: Vec<(u64, bool)>,
+    /// Notes (or only their trails) scripts took away.
+    pub gone_notes: Vec<(u64, bool)>,
     /// Script strumlines (`ScriptedStrumline.init`) that replaced the player's / opponent's.
     pub strum_inst: [Option<Value>; 2],
     /// The chart's notes (`currentChart.notes`) and scroll speed.
@@ -1250,6 +1369,8 @@ pub struct HostState {
     pub strum: [StrumState; 2],
     /// `Countdown.skipCountdown()` was called.
     pub skip_countdown: bool,
+    /// `song.skip_countdown`: skip it once it would begin (not while a script holds the song).
+    pub no_countdown: bool,
     /// `PlayState.instance.isInCountdown = true`: in a cancelled
     /// `onCountdownStart`, the song runs on from where the Conductor is
     /// (with no countdown shown) instead of holding for a cutscene.
@@ -1265,6 +1386,9 @@ pub struct HostState {
     /// the play session applies `note_flag_sets` and keeps the values.
     pub note_flag_sets: Vec<(u64, String, Value)>,
     pub note_flag_vals: HashMap<(u64, String), Value>,
+    pub made_notes: Vec<MadeNote>,
+    /// `sprite.icon`'s sprites: whose icon each shows.
+    pub icon_ids: HashMap<u64, (String, [f32; 2])>,
     /// Plain data fields scripts keep on engine sprites (`ignoreExclusionPref`, ...).
     pub(crate) sprite_extra: HashMap<(u64, String), Value>,
     /// The conversation on screen (`PlayState.startConversation`).
@@ -1338,6 +1462,8 @@ pub struct HostState {
     pub hud_hidden: bool,
     /// `camGame.visible = false`: the stage is not drawn.
     pub game_hidden: bool,
+    /// `camGame.alpha`, as how far the game is faded to black (0 = not at all).
+    pub game_fade: f32,
     /// `camGame`'s `x, y, width, height` once a script sets one: outside it
     /// the game is black (Flixel shows only the camera's rectangle).
     pub game_view: Option<[f64; 4]>,
@@ -1609,7 +1735,11 @@ impl Scripts {
         if let Err(e) = interp.load_tape(VSLICE_EXTRAS, "engine/VSliceExtras.tape") {
             log::warn!("script: {e}");
         }
-        load_all(&mut interp, assets);
+        // (The options menu's preview runs the engine alone, no scripts.)
+        let scripts = !state.preview;
+        if scripts {
+            load_all(&mut interp, assets);
+        }
         let char_ids: Vec<Option<String>> = match &world {
             Some(w) => w.chars.iter().map(|c| c.as_ref().map(|c| c.id.clone())).collect(),
             None => vec![None, None, None],
@@ -1741,7 +1871,7 @@ impl Scripts {
         }
         // Plain RM scripts: the Mixtape API's names, then the song's, stage's and
         // mod-wide scripts, `on load` as each loads, then `on ready`.
-        {
+        if scripts {
             let mut ctx = Ctx { gfx: Some(&mut *gfx), tex_scope, world: world.as_deref_mut(), audio, assets, state: &mut s.state };
             let root = assets.root().to_path_buf();
             let mut files: Vec<(std::path::PathBuf, Option<usize>)> =
@@ -1774,6 +1904,7 @@ impl Scripts {
                 }
             }
             s.rm.list.append(&mut ctx.state.rm_loaded);
+            ctx.state.rm_ready = true;
             let ev = event(vec![]);
             for m in &s.rm.list {
                 if let Err(e) = s.interp.run_handlers(&mut ctx, m, "on", "ready", &api_bind::rm_event("ready", &ev)) {
@@ -1786,13 +1917,23 @@ impl Scripts {
 
     /// Run the RM scripts' blocks for a host hook (`onBeatHit` → `beat`).
     fn rm_run(interp: &mut Interp, ctx: &mut Ctx, rm: &api_bind::RmScripts, failed: &mut HashSet<String>, phase: &str, hook: &str, ev: &Value) {
-        let Some(event) = api_bind::event_for_hook(hook) else { return };
-        // A pop-up screen (`screen.open`) gets its own every-frame event.
-        if event == "update" {
-            if let Some(name) = ctx.state.rm_screen.clone() {
+        Self::rm_blocks(interp, ctx, rm, failed, phase, hook, ev);
+        // A pop-up screen (`screen.open`) gets its own every-frame event, once the
+        // song has had its frame: a key that closes it isn't for what's behind it
+        // too. One opened this frame starts with the next.
+        if hook == "onUpdate" && phase == "after" && !ctx.state.screen_new {
+            for phase in ["on", "after"] {
+                let Some(name) = ctx.state.rm_screen.clone() else { break };
                 let sev = Value::object(vec![("name", Value::str(&name)), ("dt", ev.field("elapsed").unwrap_or(Value::Null))]);
                 interp.run_in_modules(ctx, phase, "screen_update", &sev);
             }
+        }
+    }
+
+    fn rm_blocks(interp: &mut Interp, ctx: &mut Ctx, rm: &api_bind::RmScripts, failed: &mut HashSet<String>, phase: &str, hook: &str, ev: &Value) {
+        let Some(event) = api_bind::event_for_hook(hook) else { return };
+        if event == "update" && phase == "on" {
+            ctx.state.screen_new = false;
         }
         let mut events = vec![event];
         if event == "beat" && ev.field("beat").is_some_and(|b| b.i().rem_euclid(4) == 0) {
@@ -2784,6 +2925,8 @@ impl Scripts {
                 break;
             }
         }
+        // (A script loaded since the last event hears this one.)
+        rm.list.append(&mut ctx.state.rm_loaded);
         if !rm.list.is_empty() && event.field("shouldPropagate").map_or(true, |v| v.truthy()) {
             Self::rm_run(interp, &mut ctx, rm, failed, "on", name, &event);
             // Notices (beat, step, update, ...): the engine's part is done by now.
@@ -3106,14 +3249,15 @@ impl Scripts {
     /// Per frame: tweens, timers, then `onUpdate`.
     /// Play `FunkinVideoSprite`s: show each frame on the sprite, and fire
     /// `onFormatSetup` (first picture), `onEndReached` and `onEncounteredError`.
-    fn update_videos(interp: &mut Interp, ctx: &mut Ctx, dt: f64) {
+    /// With `only`, just the videos on those sprites.
+    fn update_videos(interp: &mut Interp, ctx: &mut Ctx, dt: f64, only: Option<&[u64]>) {
         let mut fire: Vec<Signal> = vec![];
         for id in std::mem::take(&mut ctx.state.video_errors) {
             if let Some(v) = ctx.state.videos.get(&id) {
                 fire.push(v.signals[2].clone());
             }
         }
-        let ids: Vec<u64> = ctx.state.videos.keys().copied().collect();
+        let ids: Vec<u64> = ctx.state.videos.keys().copied().filter(|id| only.is_none_or(|o| o.contains(id))).collect();
         for id in ids {
             let audio = ctx.audio;
             let Some(gfx) = ctx.gfx.as_deref_mut() else { break };
@@ -3194,7 +3338,7 @@ impl Scripts {
             api_scene::run(interp, &mut ctx, failed, dt);
             run_signals(interp, &mut ctx, failed);
             Self::poll_bars(interp, &mut ctx);
-            Self::update_videos(interp, &mut ctx, dt);
+            Self::update_videos(interp, &mut ctx, dt, None);
             for f in ctx.state.cam_fades.iter_mut().flatten() {
                 f.t += dt;
             }
@@ -3312,15 +3456,15 @@ impl Scripts {
         set_flx_elapsed(dt);
         self.rm.list.append(&mut self.state.rm_loaded);
         let mut world = world;
-        if let Some(w) = world.as_deref_mut().filter(|_| !self.state.screen_moves) {
-            let mut ids: Vec<u64> = vec![];
-            for v in &self.state.screen_items {
-                match Ctx::group_id(v).and_then(|g| self.state.groups.get(g)) {
-                    Some(g) => ids.extend(g.members.iter().filter_map(Ctx::sprite_id)),
-                    None => ids.extend(Ctx::sprite_id(v)),
-                }
+        let mut ids: Vec<u64> = vec![];
+        for v in &self.state.screen_items {
+            match Ctx::group_id(v).and_then(|g| self.state.groups.get(g)) {
+                Some(g) => ids.extend(g.members.iter().filter_map(Ctx::sprite_id)),
+                None => ids.extend(Ctx::sprite_id(v)),
             }
-            for id in ids {
+        }
+        if let Some(w) = world.as_deref_mut().filter(|_| !self.state.screen_moves) {
+            for &id in &ids {
                 if let Some(p) = w.props.get_mut(id as usize) {
                     p.update(dt as f32);
                 }
@@ -3332,6 +3476,7 @@ impl Scripts {
         run_flickers(interp, &mut ctx, failed, dt);
         run_checkboxes(interp, &mut ctx);
         run_sounds(interp, &mut ctx, failed, dt);
+        Self::update_videos(interp, &mut ctx, dt, Some(&ids));
         for f in &mut ctx.state.flx_flashes {
             if let Some(x) = f {
                 x.t += dt;
@@ -3663,7 +3808,7 @@ fn chart_values(assets: &Assets, song: &str, var: &str, diff: &str) -> Option<(V
             ])
         })
         .collect();
-    let events = chart.events.iter().map(|e| song_event_data(&e.event_kind, e.time, &e.value)).collect();
+    let events = chart.events.iter().filter(|e| e.only.is_empty() || e.only.iter().any(|d| d == diff)).map(|e| song_event_data(&e.event_kind, e.time, &e.value)).collect();
     Some((notes, events))
 }
 
@@ -3751,6 +3896,8 @@ pub mod mod_saves {
         static OPEN: RefCell<HashMap<PathBuf, Value>> = RefCell::new(HashMap::new());
         /// `FlxG.save` for each mod.
         static FLXG: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+        /// What each file holds now.
+        static WRITTEN: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
     }
 
     /// A safe file or folder name: characters Windows or Linux won't take become `_`.
@@ -3758,6 +3905,13 @@ pub mod mod_saves {
         let s: String = s.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
         let s = s.trim_matches(|c| c == '.' || c == ' ').to_owned();
         if s.is_empty() { "_".into() } else { s }
+    }
+
+    /// The name a mod's saves go under: its folder's (a converted mod's is
+    /// `<name> (RM Engine)`: its saves go under `<name>`).
+    pub fn owner_of(dir: &std::path::Path) -> String {
+        let n = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        n.strip_suffix(" (RM Engine)").map(str::to_owned).unwrap_or(n)
     }
 
     /// The folder of the mod whose script is running now, `""` for none.
@@ -3769,9 +3923,7 @@ pub mod mod_saves {
                 // A script inside a mod's folder (RM scripts load from there).
                 funkin_core::vfs::from_mod(p).or_else(|| funkin_core::vfs::mods().into_iter().find(|m| p.starts_with(m)))
             })
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            // A converted mod's folder is `<name> (RM Engine)`: its saves go under `<name>`.
-            .map(|n| n.strip_suffix(" (RM Engine)").map(str::to_owned).unwrap_or(n))
+            .map(|d| owner_of(&d))
             .unwrap_or_default()
     }
 
@@ -3795,21 +3947,110 @@ pub mod mod_saves {
             o.borrow_mut()
                 .entry(f.clone())
                 .or_insert_with(|| {
-                    std::fs::read_to_string(&f)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                        .filter(|j| j.is_object())
-                        .map(|j| json_to_value(&j))
+                    read(&f)
+                        .or_else(|| {
+                            let old = read(&backup(&f))?;
+                            log::warn!("mod save {}: couldn't be read, so its backup is used", f.display());
+                            Some(old)
+                        })
                         .unwrap_or_else(|| Value::object(vec![]))
                 })
                 .clone()
         })
     }
 
+    fn is_number(k: &str) -> bool {
+        k.parse::<i64>().is_ok_and(|n| n.to_string() == k)
+    }
+
+    /// A save as text. A list with numbers for keys keeps them as numbers:
+    /// a text key that looks like one gets a `'` in front.
+    fn to_file(v: &Value) -> serde_json::Value {
+        use serde_json::Value as J;
+        let text_key = |k: &str| if is_number(k) || k.starts_with('\'') { format!("'{k}") } else { k.to_owned() };
+        match v {
+            Value::Array(a) => J::Array(a.borrow().iter().map(to_file).collect()),
+            Value::Object(o) => J::Object(o.borrow().iter().map(|(k, v)| (text_key(k), to_file(v))).collect()),
+            Value::Map(m) => {
+                let m = m.borrow();
+                let key = |k: &Value| match k {
+                    Value::Str(s) => text_key(s),
+                    Value::Float(f) if f.fract() == 0.0 => (*f as i64).to_string(),
+                    k => k.to_string(),
+                };
+                J::Object(m.keys.iter().zip(&m.values).map(|(k, v)| (key(k), to_file(v))).collect())
+            }
+            v => value_to_json(v),
+        }
+    }
+
+    fn from_file(j: &serde_json::Value) -> Value {
+        use serde_json::Value as J;
+        let text_key = |k: &str| k.strip_prefix('\'').unwrap_or(k).to_owned();
+        match j {
+            J::Array(a) => Value::array(a.iter().map(from_file).collect()),
+            J::Object(o) if o.keys().any(|k| is_number(k)) => {
+                let mut m = funkin_script::value::MapData::default();
+                // In number order (the file sorts them as text).
+                let mut keys: Vec<&String> = o.keys().collect();
+                keys.sort_by_key(|k| if is_number(k) { k.parse::<i64>().unwrap_or(0) } else { i64::MAX });
+                for k in keys {
+                    let key = if is_number(k) { Value::Int(k.parse().unwrap_or(0)) } else { Value::str(&text_key(k)) };
+                    m.set(key, from_file(&o[k]));
+                }
+                Value::Map(std::rc::Rc::new(RefCell::new(m)))
+            }
+            J::Object(o) => {
+                let l: Vec<(String, Value)> = o.iter().map(|(k, v)| (text_key(k), from_file(v))).collect();
+                Value::object(l.iter().map(|(k, v)| (k.as_str(), v.clone())).collect())
+            }
+            j => json_to_value(j),
+        }
+    }
+
+    /// The whole save: its own names are always text.
+    fn save_to_file(data: &Value) -> serde_json::Value {
+        match data {
+            Value::Object(o) => serde_json::Value::Object(o.borrow().iter().map(|(k, v)| (k.to_string(), to_file(v))).collect()),
+            v => value_to_json(v),
+        }
+    }
+
+    fn backup(f: &std::path::Path) -> PathBuf {
+        f.with_extension("json.bak")
+    }
+
+    fn read(f: &std::path::Path) -> Option<Value> {
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
+        let l: Vec<(&str, Value)> = j.as_object()?.iter().map(|(k, v)| (k.as_str(), from_file(v))).collect();
+        Some(Value::object(l))
+    }
+
+    /// Written beside the save and then put in its place, with the one before
+    /// kept as `.bak`: a crash or a power cut never leaves half a save.
     fn write(f: &PathBuf, data: &Value) -> bool {
-        let r = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(f, serde_json::to_string_pretty(&value_to_json(data)).unwrap_or_default()));
-        if let Err(e) = &r {
-            log::warn!("mod save {}: {e}", f.display());
+        let text = serde_json::to_string_pretty(&save_to_file(data)).unwrap_or_default();
+        if WRITTEN.with(|w| w.borrow().get(f) == Some(&text)) && f.is_file() {
+            return true;
+        }
+        let new = f.with_extension("json.new");
+        let put = || -> std::io::Result<()> {
+            if let Some(d) = f.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(&new, &text)?;
+            // (A save that can't be read isn't worth keeping over the backup.)
+            if read(f).is_some() {
+                std::fs::copy(f, backup(f))?;
+            }
+            std::fs::rename(&new, f)
+        };
+        let r = put();
+        match &r {
+            Ok(()) => WRITTEN.with(|w| {
+                w.borrow_mut().insert(f.clone(), text);
+            }),
+            Err(e) => log::warn!("mod save {}: {e}", f.display()),
         }
         r.is_ok()
     }
@@ -3825,15 +4066,21 @@ pub mod mod_saves {
     pub fn erase(owner: &str, path: &str, name: &str) -> Value {
         let f = file(owner, path, name);
         let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(backup(&f));
         let d = Value::object(vec![]);
         OPEN.with(|o| o.borrow_mut().insert(f, d.clone()));
         d
     }
 
-    /// Write every save opened this run (when the game closes, as Flixel does).
+    /// Write every save opened this run that changed (between songs, and when
+    /// the game closes, as Flixel does).
     pub fn flush_all() {
         let open: Vec<(PathBuf, Value)> = OPEN.with(|o| o.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         for (f, d) in open {
+            // (Nothing saved yet: no file for it.)
+            if matches!(&d, Value::Object(o) if o.borrow().is_empty()) && !f.is_file() {
+                continue;
+            }
             write(&f, &d);
         }
     }
@@ -3847,6 +4094,37 @@ pub mod mod_saves {
             assert_eq!(super::clean("a:b?c"), "a_b_c");
             let f = super::file("Whitty", "../../x", "save");
             assert!(f.starts_with(super::root().join("Whitty")), "{}", f.display());
+        }
+
+        /// A script's list comes back a list, and a broken save as its backup.
+        #[test]
+        fn saves_come_back_as_they_were() {
+            use super::Value;
+            let mut m = funkin_script::value::MapData::default();
+            for i in 1..=11 {
+                m.set(Value::Int(i), Value::str(&format!("item {i}")));
+            }
+            m.set(Value::str("2"), Value::Bool(true));
+            let list = Value::Map(std::rc::Rc::new(std::cell::RefCell::new(m)));
+            let data = Value::object(vec![("Shop/BoughtItems", list), ("Money", Value::Int(12))]);
+            let dir = std::env::temp_dir().join(format!("rm-mod-save-{}", std::process::id()));
+            let f = dir.join("rm.json");
+            assert!(super::write(&f, &data));
+            let check = |v: Value| {
+                assert_eq!(v.field("Money").map(|v| v.to_string()).as_deref(), Some("12"));
+                let Some(Value::Map(m)) = v.field("Shop/BoughtItems") else { panic!("not a list") };
+                let m = m.borrow();
+                assert_eq!(m.get(&Value::Int(2)).map(|v| v.to_string()).as_deref(), Some("item 2"));
+                assert_eq!(m.keys[10].to_string(), "11");
+                assert!(m.get(&Value::str("2")).is_some_and(|v| v.truthy()));
+            };
+            check(super::read(&f).unwrap());
+            data.set_field("Other", Value::Int(1));
+            assert!(super::write(&f, &data));
+            std::fs::write(&f, "{\"Mon").unwrap();
+            assert!(super::read(&f).is_none());
+            check(super::read(&super::backup(&f)).unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -5332,7 +5610,13 @@ impl Ctx<'_> {
         let (_lib, k) = key.split_once(':').unwrap_or(("", key));
         if let Some(m) = k.strip_prefix("@music/") {
             // Every library's music is in `shared/music/`.
-            let path = self.assets.shared("music").join(format!("{m}.ogg"));
+            let music = self.assets.shared("music");
+            let mut path = music.join(format!("{m}.ogg"));
+            if !funkin_core::vfs::exists(&path) {
+                // The base game's own, by its plain name: each has a folder, the game over's one between them.
+                let own = [music.join(m).join(format!("{m}.ogg")), music.join("gameplay/gameover").join(format!("{m}.ogg"))];
+                path = own.into_iter().find(|p| funkin_core::vfs::exists(p)).unwrap_or(path);
+            }
             return match crate::audio::Pcm::load_ogg(&path) {
                 Ok(p) => Some(std::sync::Arc::new(p)),
                 Err(e) => {
@@ -6663,6 +6947,9 @@ impl Ctx<'_> {
                 _ => {}
             }
         }
+        if field == "holdTimer" {
+            return Some(Value::Float(self.world.as_deref()?.spawn_holds.get(&(id as usize)).copied().unwrap_or(0.0)));
+        }
         if field == "characterType" {
             return Some(Value::str(char_type_name(self.world.as_deref().and_then(|w| w.singer_kind(id as usize)))));
         }
@@ -6679,6 +6966,7 @@ impl Ctx<'_> {
         Some(match field {
             "canPlayOtherAnims" => Value::Bool(a.can_play_other()),
             "specialAnim" => Value::Bool(a.held),
+            "heyTimer" => Value::Float(a.pose_time),
             "skipDance" => Value::Bool(a.no_dance),
             "hasDanced" => Value::Bool(a.has_danced()),
             "x" => Value::Float(a.x as f64),
@@ -6710,7 +6998,21 @@ impl Ctx<'_> {
             "name" if id & CHAR != 0 => Value::str(["bf", "dad", "gf"][(id & 0xFF) as usize % 3]),
             "name" => Value::str(&a.name),
             "characterId" => Value::from(char_id.unwrap_or_default()),
+            // The health icon its character file names.
+            "icon" => {
+                let cid = char_id.or_else(|| self.state.fetched_ids.get(&id).cloned())?;
+                let j = funkin_core::stage::character_json(self.assets.root(), &cid).ok();
+                Value::from(j.as_ref().and_then(|j| j.get("healthIcon")?.get("id")?.as_str()).unwrap_or(&cid).to_owned())
+            }
+            // Its health bar colour, 0 to 255 each: its file's, or its icon's main one.
+            "healthColor" => {
+                let cid = char_id.or_else(|| self.state.fetched_ids.get(&id).cloned())?;
+                let c = crate::health_icon::bar_color(&self.assets, &cid);
+                Value::array(c.iter().map(|v| Value::Int((v * 255.0).round() as i64)).collect())
+            }
             "danceEvery" => Value::Float(a.dance_every),
+            // As a Psych character's file has it: 1.1 steps each.
+            "singDuration" => Value::Float(self.world.as_deref().and_then(|w| w.sing_steps(id)).unwrap_or(4.4) / 1.1),
             "idleSuffix" => Value::str(&a.idle_suffix),
             // `colorTransform` offsets, -255..255 (the Mixtape API's `red_offset`...).
             "redOffset" => Value::Float(a.color_offset[0] as f64 * 255.0),
@@ -6824,6 +7126,12 @@ impl Ctx<'_> {
             }
             return true;
         }
+        if field == "holdTimer" && id & CHAR == 0 {
+            if let Some(w) = self.world.as_deref_mut() {
+                w.spawn_holds.insert(id as usize, v.f());
+            }
+            return true;
+        }
         if field == "holdTimer" && id & CHAR != 0 {
             if let Some(c) = self.world.as_deref_mut().and_then(|w| w.chars.get_mut((id & 0xFF) as usize)?.as_mut()) {
                 c.hold_timer = v.f();
@@ -6910,6 +7218,7 @@ impl Ctx<'_> {
             }
             "canPlayOtherAnims" => a.set_can_play_other(v.truthy()),
             "specialAnim" => a.held = v.truthy(),
+            "heyTimer" => a.pose_time = v.f(),
             "skipDance" => a.no_dance = v.truthy(),
             "hasDanced" => a.set_has_danced(v.truthy()),
             "width" | "height" => {
@@ -6938,6 +7247,11 @@ impl Ctx<'_> {
                 a.color = [c[0], c[1], c[2], a.color[3]];
             }
             "danceEvery" => a.dance_every = v.f(),
+            "singDuration" => {
+                if let Some(w) = self.world.as_deref_mut() {
+                    w.set_sing_steps(id, v.f() * 1.1);
+                }
+            }
             "cameras" | "camera" => {
                 // The first camera listed draws it (a sprite on several is rare).
                 let cam = match v {
@@ -7328,7 +7642,13 @@ impl Ctx<'_> {
                 return Some(Value::Host(HostRef { kind: K_SNAP, id: (self.state.snapshots.len() - 1) as u64 }));
             }
             "setGraphicSize" => {
+                let psych = self.world.as_deref().is_some_and(|w| w.psych);
                 let act = self.actor(id)?;
+                // As in Flixel, its box keeps its size until `updateHitbox` (a script
+                // that centres it first centres the old box, where it's drawn).
+                if psych && act.size_override.is_none() {
+                    act.size_override = Some(act.size());
+                }
                 let [w, h] = act.frame_size();
                 let tw = arg(a, 0).f() as f32;
                 let th = arg(a, 1).f() as f32;
@@ -7367,8 +7687,15 @@ impl Ctx<'_> {
                     }
                     // Flixel recentres `offset` for the current scale, and `origin`.
                     "updateHitbox" => {
+                        let psych = self.world.as_deref().is_some_and(|w| w.psych);
+                        // (Psych's icons keep their own offset, so they shrink about their middle.)
+                        let icon = self.state.icon_ids.get(&id).filter(|_| psych).map(|i| i.1);
                         let a = self.actor(id)?;
-                        a.offset = None;
+                        if psych {
+                            a.size_override = None;
+                            a.frame_hitbox();
+                        }
+                        a.offset = icon;
                         a.origin = None;
                     }
                     _ => {}
@@ -7800,7 +8127,8 @@ impl Ctx<'_> {
         let mut set = Vec::new();
         let tcs = self.state.chart_meta.as_ref().map(|m| m.time_changes.clone()).unwrap_or_default();
         let mut skipped = HashMap::new();
-        for ev in crate::psych::chart::convert_events(&[(0.0, name.to_owned(), value1, value2)], &tcs, &mut skipped, &mut |id, _| id.to_owned()) {
+        let gf_opponent = self.world.as_deref().and_then(|w| w.chars[1].as_ref()).is_some_and(|c| c.id.starts_with("gf"));
+        for ev in crate::psych::chart::convert_events(&[(0.0, name.to_owned(), value1, value2)], &tcs, &mut skipped, gf_opponent, &mut |id, _| id.to_owned()) {
             match prop_set(&ev.event_kind, &ev.value) {
                 Some(p) => set.push(p),
                 None => self.run_event(ev),
@@ -8226,6 +8554,7 @@ impl Host for Ctx<'_> {
                     "alpha" => Value::Float(s.lane_alpha[lane] as f64),
                     "visible" => Value::Bool(s.lane_visible[lane]),
                     "angle" => Value::Float(s.lane_angle[lane] as f64),
+                    "downscroll" | "downScroll" => Value::Bool(s.lane_down[lane].unwrap_or(s.downscroll)),
                     "scale" => Value::Host(HostRef { kind: K_NSCALE, id: SCALE_LANE | obj.id & 0x1FF }),
                     _ => return Ok(None),
                 })
@@ -8233,14 +8562,36 @@ impl Host for Ctx<'_> {
             K_NOTE | K_HOLD => {
                 let (side, idx) = ((obj.id >> 32) as usize & 1, (obj.id & 0xFFFF_FFFF) as usize);
                 let s = &self.state.strum[side];
-                let v = s.view(idx).cloned().unwrap_or_default();
+                let mut v = s.view(idx).cloned().unwrap_or_default();
                 let hold = obj.kind == K_HOLD;
+                if idx as u64 >= MADE_NOTE {
+                    let flag = |m: &MadeNote| m.flags.iter().rev().find(|(f, _)| f == field).map(|(_, v)| v.clone());
+                    return Ok(self.state.made_notes.get(idx - MADE_NOTE as usize).and_then(flag));
+                }
+                // Out of view, a note has its chart data all the same.
+                let data = self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).or_else(|| match &self.state.strum_note_data[side] {
+                    Value::Array(a) => a.borrow().get(idx).cloned(),
+                    _ => None,
+                });
+                if s.view(idx).is_none() {
+                    if let Some(d) = &data {
+                        v.dir = d.field("data").map_or(0, |d| d.i().max(0) as usize % s.keys.max(1));
+                        v.full_sustain = d.field("length").map_or(0.0, |l| l.f());
+                        v.has_hold = v.full_sustain > 0.0;
+                    }
+                }
+                // As a script just set them.
+                if let Some(l) = self.state.note_flag_vals.get(&(obj.id, "lane".into())) {
+                    v.dir = l.i().max(0) as usize;
+                }
+                v.hit |= self.state.note_flag_vals.get(&(obj.id, "hit".into())).is_some_and(|h| h.truthy());
+                let [fx, fy] = s.follow_off(v.dir);
                 let r = match field {
-                    "x" if hold => Some(Value::Float(s.hold_x.get(&idx).copied().unwrap_or(v.hold_x) as f64)),
-                    "y" if hold => Some(Value::Float((v.hold_y + s.hold_dy.get(&idx).copied().unwrap_or(0.0)) as f64)),
+                    "x" if hold => Some(Value::Float(s.hold_x.get(&idx).copied().unwrap_or(v.hold_x + fx) as f64)),
+                    "y" if hold => Some(Value::Float((v.hold_y + fy + s.hold_dy.get(&idx).copied().unwrap_or(0.0)) as f64)),
                     "alpha" if hold => Some(Value::Float(s.hold_alpha.get(&idx).copied().unwrap_or(1.0) as f64)),
-                    "x" => Some(Value::Float(s.note_x.get(&idx).copied().unwrap_or(v.x) as f64)),
-                    "y" => Some(Value::Float((v.y + s.dy.get(&idx).copied().unwrap_or(0.0)) as f64)),
+                    "x" => Some(Value::Float(s.note_x.get(&idx).copied().unwrap_or(v.x + fx) as f64)),
+                    "y" => Some(Value::Float((v.y + fy + s.dy.get(&idx).copied().unwrap_or(0.0)) as f64)),
                     "alpha" => Some(Value::Float(s.note_alpha.get(&idx).copied().unwrap_or(1.0) as f64)),
                     "width" | "height" if s.view(idx).is_some() || self.state.strum[side].skin_scale[1] > 0.0 => {
                         let own = self.nscale(obj.id | if hold { SCALE_TRAIL } else { 0 });
@@ -8249,10 +8600,12 @@ impl Host for Ctx<'_> {
                         Some(Value::Float(if field == "width" { w * own[0] / k } else { v.h * own[1] / k } as f64))
                     }
                     "scale_x" | "scale_y" => Some(Value::Float(self.nscale(obj.id | if hold { SCALE_TRAIL } else { 0 })[(field == "scale_y") as usize] as f64)),
-                    "offset_x" | "offset_y" if hold => Some(Value::Float(s.trail_off.get(&idx).and_then(|o| o[(field == "offset_y") as usize]).unwrap_or(0.0) as f64)),
+                    "offset_x" | "offset_y" if hold => Some(Value::Float(s.trail_off.get(&idx).and_then(|o| o[(field == "offset_y") as usize]).unwrap_or(if field == "offset_x" { s.trail_from.unwrap_or(if self.state.pixel_notes { 30.0 } else { 37.45 }) } else { 0.0 }) as f64)),
+                    "offset_x" | "offset_y" => Some(Value::Float(s.note_off.get(&idx).map_or(0.0, |o| o[(field == "offset_y") as usize]) as f64)),
                     "head" if hold => Some(Value::Host(HostRef { kind: K_NOTE, id: obj.id })),
                     "hitHealth" => Some(Value::Float(s.hit_health.get(&idx).copied().unwrap_or(PSYCH_HIT_HEALTH))),
                     "visible" if hold => Some(Value::Bool(s.hold_visible.get(&idx).copied().unwrap_or(true))),
+                    "flipX" | "flipY" if !hold => Some(Value::Bool(s.note_flip.get(&idx).is_some_and(|f| f[(field == "flipY") as usize]))),
                     "visible" => Some(Value::Bool(s.note_visible.get(&idx).copied().unwrap_or(true))),
                     "angle" if !hold => Some(Value::Float(s.note_angle.get(&idx).copied().unwrap_or(0.0) as f64)),
                     "yOffset" => Some(Value::Float(0.0)),
@@ -8261,12 +8614,12 @@ impl Host for Ctx<'_> {
                     "alive" | "exists" => Some(Value::Bool(true)),
                     "direction" | "noteDirection" => Some(Value::Int(v.dir as i64)),
                     // A note scrolled away (or hit) keeps its chart data.
-                    "strumTime" if s.view(idx).is_none() => self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("time")),
+                    "strumTime" if s.view(idx).is_none() => data.as_ref().and_then(|d| d.field("time")),
                     "strumTime" => Some(Value::Float(v.strum_time)),
-                    "length" => self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("length")).or(Some(Value::Float(v.full_sustain))),
+                    "length" => data.as_ref().and_then(|d| d.field("length")).or(Some(Value::Float(v.full_sustain))),
                     // `NoteSprite.isHoldNote`: `noteData.length > 0`.
                     "isHoldNote" => {
-                        let len = self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("length")).map_or(v.full_sustain, |l| l.f());
+                        let len = data.as_ref().and_then(|d| d.field("length")).map_or(v.full_sustain, |l| l.f());
                         Some(Value::Bool(len > 0.0))
                     }
                     "hasBeenHit" | "hitNote" => Some(Value::Bool(v.hit)),
@@ -8290,12 +8643,12 @@ impl Host for Ctx<'_> {
                                 }))
                         }))
                     })),
-                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" | "blockHit" if !hold => {
+                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" | "noSplash" | "fliesOut" | "blockHit" if !hold => {
                         Some(self.state.note_flag_vals.get(&(obj.id, field.to_owned())).cloned().unwrap_or(Value::Null))
                     }
                     // What its singer's animation name ends with (an `alt` note's is `-alt`).
                     "animSuffix" => Some(self.state.note_flag_vals.get(&(obj.id, field.to_owned())).cloned().unwrap_or_else(|| {
-                        let alt = self.state.note_info.get(&obj.id).and_then(|o| o.field("noteData")).and_then(|d| d.field("kind")).is_some_and(|k| k.to_string() == "alt");
+                        let alt = data.as_ref().and_then(|d| d.field("kind")).is_some_and(|k| k.to_string() == "alt");
                         Value::str(if alt { "-alt" } else { "" })
                     })),
                     "graphic" => Some(Value::object(vec![("width", Value::Float(0.0)), ("height", Value::Float(0.0))])),
@@ -8303,6 +8656,7 @@ impl Host for Ctx<'_> {
                 };
                 match r {
                     Some(r) => Some(r),
+                    None if field == "noteData" && data.is_some() => data,
                     None => match self.state.note_info.get(&obj.id).and_then(|o| o.field(field)) {
                         Some(f) => Some(f),
                         None => return Ok(None),
@@ -8441,7 +8795,8 @@ impl Host for Ctx<'_> {
                 }
                 if obj.id >> 8 == 4 {
                     return Ok(match field {
-                        "x" | "y" => Some(Value::Float(e.scale[(field == "y") as usize] as f64)),
+                        // An icon's own: its bop.
+                        "x" | "y" => Some(Value::Float(e.icon_at.get().filter(|_| e.scale == [1.0; 2]).map_or(e.scale[(field == "y") as usize], |p| p[2]) as f64)),
                         _ => None,
                     });
                 }
@@ -8455,10 +8810,16 @@ impl Host for Ctx<'_> {
                     "visible" => Value::Bool(e.visible),
                     "alpha" => Value::Float(e.alpha as f64),
                     "color" => Value::Int(color_to_int([e.color[0], e.color[1], e.color[2], 1.0])),
-                    "x" => Value::Float(e.pos[0].unwrap_or(r[0]) as f64),
-                    "y" => Value::Float(e.pos[1].unwrap_or(r[1]) as f64),
+                    "x" => Value::Float(e.pos[0].unwrap_or(e.icon_at.get().map_or(r[0], |p| p[0])) as f64),
+                    "y" => Value::Float(e.pos[1].unwrap_or(e.icon_at.get().map_or(r[1], |p| p[1])) as f64),
                     "width" | "frameWidth" => Value::Float(r[2] as f64),
                     "height" | "frameHeight" => Value::Float(r[3] as f64),
+                    "icon" => Value::str(e.icon_want.as_deref().unwrap_or(&e.icon)),
+                    "frame" if matches!((obj.id & 0xFF) as usize, HUD_ICON_P1 | HUD_ICON_P2) => Value::Int(e.icon_frame.unwrap_or(match e.face.as_str() {
+                        "losing" => 1,
+                        "winning" => 2,
+                        _ => 0,
+                    })),
                     "flipX" => Value::Bool(e.flip.unwrap_or(false)),
                     "autoUpdate" => Value::Bool(e.auto_update),
                     "bopEvery" => Value::Int(e.bop_every),
@@ -8474,6 +8835,7 @@ impl Host for Ctx<'_> {
                     "percent" if (obj.id & 0xFF) as usize == HUD_BAR => Value::Float((self.state.hud_health * 50.0).clamp(0.0, 100.0)),
                     "text" if e.text.is_some() => Value::str(e.text.as_deref().unwrap_or("")),
                     "text" if obj.id as usize == HUD_SCORE => Value::str(&self.state.score_text),
+                    "text" if obj.id as usize == HUD_BOTPLAY => Value::str("BOTPLAY"),
                     "text" => Value::str(""),
                     "animation" => Value::Host(HostRef { kind: K_HUD, id: obj.id | 1 << 8 }),
                     "name" | "curAnim" if obj.id >> 8 == 1 => Value::str(e.anim.as_deref().unwrap_or(&e.face)),
@@ -8576,6 +8938,7 @@ impl Host for Ctx<'_> {
                 "zoom" => Some(Value::Float(self.world.as_deref().map(|w| w.camera.zoom()).unwrap_or(1.0))),
                 "alpha" if obj.id == 1 => Some(Value::Float(1.0 - self.state.hud_fade as f64)),
                 "visible" if obj.id == 1 => Some(Value::Bool(!self.state.hud_hidden)),
+                "alpha" if obj.id == 0 => Some(Value::Float(1.0 - self.state.game_fade as f64)),
                 "visible" if obj.id == 0 => Some(Value::Bool(!self.state.game_hidden)),
                 "scroll" => Some(Value::Host(HostRef { kind: K_CAMPT, id: obj.id })),
                 _ => Some(self.stub(&format!("camera.{field}"))),
@@ -9108,7 +9471,11 @@ impl Host for Ctx<'_> {
             }
             K_POINT => {
                 let (id, which) = (obj.id & ((1 << 40) - 1), obj.id >> 40);
+                let psych = self.world.as_deref().is_some_and(|w| w.psych);
                 let Some(a) = self.actor(id) else { return Ok(false) };
+                if which == 0 && psych && id & CHAR == 0 {
+                    a.keep_box();
+                }
                 if which == 2 || which == 4 {
                     let p = if which == 2 {
                         let cur = a.flx_offset();
@@ -9210,6 +9577,7 @@ impl Host for Ctx<'_> {
                     "alpha" => s.lane_alpha[lane] = v.f() as f32,
                     "visible" => s.lane_visible[lane] = v.truthy(),
                     "angle" => s.lane_angle[lane] = v.f() as f32,
+                    "downscroll" | "downScroll" => s.lane_down[lane] = Some(v.truthy()),
                     _ => {}
                 }
                 true
@@ -9224,6 +9592,16 @@ impl Host for Ctx<'_> {
                     return Ok(true);
                 }
                 let hold = obj.kind == K_HOLD;
+                if field == "skin" {
+                    let art = (!v.is_null()).then(|| (self.image_file(&v.to_string()).with_extension(""), vec![], None));
+                    let s = &mut self.state.strum[side];
+                    let all = if hold { &mut s.trail_art } else { &mut s.note_art };
+                    match art {
+                        Some(a) => all.insert(idx, a),
+                        None => all.remove(&idx),
+                    };
+                    return Ok(true);
+                }
                 // The trail's own size: `[x, y]`, or one of them.
                 if hold && matches!(field, "scale" | "scale_x" | "scale_y") {
                     let id = obj.id | SCALE_TRAIL;
@@ -9243,12 +9621,13 @@ impl Host for Ctx<'_> {
                 }
                 let s = &mut self.state.strum[side];
                 let view = s.view(idx).cloned().unwrap_or_default();
+                let fy = s.follow_off(view.dir)[1];
                 match field {
                     "x" if hold => {
                         s.hold_x.insert(idx, v.f() as f32);
                     }
                     "y" if hold => {
-                        s.hold_dy.insert(idx, v.f() as f32 - view.hold_y);
+                        s.hold_dy.insert(idx, v.f() as f32 - view.hold_y - fy);
                     }
                     "alpha" if hold => {
                         s.hold_alpha.insert(idx, v.f() as f32);
@@ -9265,20 +9644,30 @@ impl Host for Ctx<'_> {
                     "offset_x" | "offset_y" if hold => {
                         s.trail_off.entry(idx).or_default()[(field == "offset_y") as usize] = Some(v.f() as f32);
                     }
+                    "offset_x" | "offset_y" => {
+                        s.note_off.entry(idx).or_default()[(field == "offset_y") as usize] = v.f() as f32;
+                    }
+                    "lane" | "hit" if !hold => {
+                        self.state.note_flag_sets.push((obj.id, field.to_owned(), v.clone()));
+                        self.state.note_flag_vals.insert((obj.id, field.to_owned()), v.clone());
+                    }
                     "hitHealth" => {
                         s.hit_health.insert(idx, v.f());
                     }
                     "x" => {
                         s.note_x.insert(idx, v.f() as f32);
                     }
+                    "flipX" | "flipY" if !hold => {
+                        s.note_flip.entry(idx).or_default()[(field == "flipY") as usize] = v.truthy();
+                    }
                     "y" => {
-                        s.dy.insert(idx, v.f() as f32 - view.y);
+                        s.dy.insert(idx, v.f() as f32 - view.y - fy);
                     }
                     "alpha" => {
                         s.note_alpha.insert(idx, v.f() as f32);
                     }
                     // (A hold's trail is the same note.)
-                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" | "blockHit" | "animSuffix" | "gfNote" if !hold || matches!(field, "gfNote" | "animSuffix") => {
+                    "ignoreNote" | "hitCausesMiss" | "missHealth" | "lowPriority" | "noAnimation" | "noMissAnimation" | "noSplash" | "fliesOut" | "blockHit" | "animSuffix" | "gfNote" if !hold || matches!(field, "gfNote" | "animSuffix") => {
                         self.state.note_flag_sets.push((obj.id, field.to_owned(), v.clone()));
                         self.state.note_flag_vals.insert((obj.id, field.to_owned()), v.clone());
                     }
@@ -9361,6 +9750,9 @@ impl Host for Ctx<'_> {
                 let font = if field == "font" { self.load_font(&v.to_string()) } else { None };
                 let e = &mut self.state.hud[(obj.id & 0xFF) as usize];
                 if obj.id >> 8 == 4 {
+                    if field == "x" {
+                        e.icon_scale = Some(v.f() as f32);
+                    }
                     match field {
                         "x" => e.scale[0] = v.f() as f32,
                         "y" => e.scale[1] = v.f() as f32,
@@ -9388,7 +9780,7 @@ impl Host for Ctx<'_> {
                     "color" => {
                         e.color = api_native::rgb(&v, 0xFFFF_FFFF);
                         if (obj.id & 0xFF) as usize == HUD_BAR {
-                            self.state.hud_bar_colors = Some((e.color, e.color));
+                            self.state.hud_bar_tint = Some(e.color);
                         }
                     }
                     "visible" => e.visible = v.truthy(),
@@ -9404,6 +9796,8 @@ impl Host for Ctx<'_> {
                         e.rect.set(r);
                         e.size[1] = Some(h);
                     }
+                    "icon" if matches!((obj.id & 0xFF) as usize, HUD_ICON_P1 | HUD_ICON_P2) => e.icon_want = Some(v.to_string()),
+                    "frame" if matches!((obj.id & 0xFF) as usize, HUD_ICON_P1 | HUD_ICON_P2) => e.icon_frame = Some(v.i()),
                     "flipX" => e.flip = Some(v.truthy()),
                     "autoUpdate" => e.auto_update = v.truthy(),
                     "bopEvery" => e.bop_every = v.i(),
@@ -9541,6 +9935,7 @@ impl Host for Ctx<'_> {
                         }
                     }
                     (1, "visible") => self.state.hud_hidden = !v.truthy(),
+                    (0, "alpha") => self.state.game_fade = 1.0 - (v.f() as f32).clamp(0.0, 1.0),
                     (0, "visible") => self.state.game_hidden = !v.truthy(),
                     (1, "alpha") => self.state.hud_fade = 1.0 - (v.f() as f32).clamp(0.0, 1.0),
                     // PlayState writes `currentCameraZoom * cameraBopMultiplier` to
@@ -10279,8 +10674,8 @@ impl Host for Ctx<'_> {
                     match method {
                         "addByPrefix" => {
                             let name = arg(&args, 0).to_string();
-                            art.1.retain(|(n, _)| *n != name);
-                            art.1.push((name, arg(&args, 1).to_string()));
+                            art.1.retain(|(n, ..)| *n != name);
+                            art.1.push((name, arg(&args, 1).to_string(), 30.0));
                         }
                         "play" => art.2 = Some(arg(&args, 0).to_string()),
                         _ => {}
@@ -10313,6 +10708,7 @@ impl Host for Ctx<'_> {
                     let c = int_to_color(v.i());
                     [c[0], c[1], c[2]]
                 };
+                self.state.hud_bar_tint = None;
                 self.state.hud_bar_colors = Some((c(arg(&args, 0)), c(arg(&args, 1))));
                 Ok(Some(Value::Null))
             }

@@ -95,6 +95,7 @@ pub(crate) fn game_value(path: &str) -> Option<&'static str> {
         "curStage" => "stage.id",
         "skipCountdown" => "song.skip_countdown",
         "canPause" => "song.can_pause",
+        "canReset" => "song.can_reset",
         "skipArrowStartTween" => "strum.skip_intro",
         "camZoomingMult" => "cam.bop_strength",
         "camZoomingDecay" => "cam.zoom_decay",
@@ -110,7 +111,8 @@ pub(crate) fn game_value(path: &str) -> Option<&'static str> {
         "ratingsData.length" => "4",
         "showRating" => "hud.show_ratings",
         "showComboNum" => "hud.show_combo",
-        "unspawnNotes.length" => "strum.notes().len()",
+        "unspawnNotes.length" => "strum.coming_count",
+        "boyfriend.stunned" => "input.locked",
         _ => return None,
     })
 }
@@ -158,6 +160,7 @@ pub(crate) fn field(kind: Kind, path: &str) -> Option<&'static str> {
         (Kind::Actor, "offset.y") => "offset_y",
         (Kind::Actor, "idleSuffix") => "idle_suffix",
         (Kind::Actor, "specialAnim") => "hold_anim",
+        (Kind::Actor, "heyTimer") => "pose_time",
         (Kind::Actor, "skipDance") => "no_dance",
         (Kind::Actor, "curCharacter") => "id",
         (Kind::Actor, "danceEveryNumBeats") => "dance_every",
@@ -165,6 +168,7 @@ pub(crate) fn field(kind: Kind, path: &str) -> Option<&'static str> {
         (Kind::Actor, "holdTimer") => "hold_time",
         (Kind::Actor | Kind::Sprite, "animation.curAnim.name" | "animation.name") => "anim",
         (Kind::Actor | Kind::Sprite, "animation.curAnim.finished" | "animation.finished") => "anim_done",
+        (Kind::Actor | Kind::Sprite, "animation.curAnim.numFrames") => "frame_count",
         (Kind::Actor | Kind::Sprite, "animation.curAnim.curFrame" | "animation.frameIndex") => "frame",
         (Kind::Actor | Kind::Sprite, "shader") => "shader",
         (Kind::Cam, "zoom") => "zoom",
@@ -178,14 +182,16 @@ pub(crate) fn field(kind: Kind, path: &str) -> Option<&'static str> {
         (Kind::Hud | Kind::Lane | Kind::Sprite, "scale.y") => "scale_y",
         (Kind::Hud | Kind::Sprite, "text") => "text",
         (Kind::Hud, "flipX") => "flip",
+        (Kind::Hud | Kind::Sprite, "char") => "icon",
+        (Kind::Hud, "animation.curAnim.curFrame" | "animation.frameIndex") => "frame",
         (Kind::Hud, "origin.x") => "origin_x",
         (Kind::Hud, "origin.y") => "origin_y",
         (Kind::Hud, "offset.x") => "offset_x",
         (Kind::Hud, "offset.y") => "offset_y",
         (Kind::Hud | Kind::Sprite, "width") => "width",
         (Kind::Hud | Kind::Sprite, "height") => "height",
-        (Kind::Sprite, "scrollFactor.x") => "parallax_x",
-        (Kind::Sprite, "scrollFactor.y") => "parallax_y",
+        (Kind::Actor | Kind::Sprite, "scrollFactor.x") => "parallax_x",
+        (Kind::Actor | Kind::Sprite, "scrollFactor.y") => "parallax_y",
         (Kind::Sprite, "flipX") => "flip",
         (Kind::Sprite, "flipY") => "flip_y",
         (Kind::Sprite, "antialiasing") => "smooth",
@@ -198,7 +204,7 @@ pub(crate) fn field(kind: Kind, path: &str) -> Option<&'static str> {
         (Kind::Sprite, "acceleration.x") => "acceleration_x",
         (Kind::Sprite, "acceleration.y") => "acceleration_y",
         (Kind::Sprite, "blend") => "blend",
-        (Kind::Sprite, "size") => "size",
+        (Kind::Sprite | Kind::Hud, "size") => "size",
         (Kind::Lane, "downScroll") => "downscroll",
         (Kind::Actor | Kind::Sprite | Kind::Hud, "colorTransform.redOffset") => "red_offset",
         (Kind::Actor | Kind::Sprite | Kind::Hud, "colorTransform.greenOffset") => "green_offset",
@@ -206,6 +212,11 @@ pub(crate) fn field(kind: Kind, path: &str) -> Option<&'static str> {
         (Kind::Actor | Kind::Sprite | Kind::Hud, "colorTransform.alphaOffset") => "alpha_offset",
         _ => return None,
     })
+}
+
+/// A plain quoted text: the same whenever it's read.
+fn is_text(s: &str) -> bool {
+    s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains('"')
 }
 
 /// Psych's ease names (any case) → `ease.<name>`.
@@ -323,6 +334,9 @@ impl Emitter {
             Some(Expr::Str(s)) => match s.to_ascii_lowercase().as_str() {
                 "camhud" | "hud" => "cam.hud".into(),
                 "camother" | "other" => "cam.top".into(),
+                "camgame" | "game" | "" => "cam.world".into(),
+                // One the mod's Haxe made and named (else the stage's, as in Psych).
+                _ if self.shared.has_var(s) => format!("shared.get({}, cam.world)", quote(s)),
                 _ => "cam.world".into(),
             },
             Some(other) => {
@@ -360,6 +374,11 @@ impl Emitter {
                 return Place::Static(if i == 0 && obj == "player" { format!("(-{obj}.camera_offset[0])") } else { format!("{obj}.camera_offset[{i}]") });
             }
         }
+        if let Some((head, i)) = p.strip_suffix(']').and_then(|r| r.split_once(".healthColorArray[")) {
+            if let Ok(i @ 0..=2) = i.parse::<usize>() {
+                return Place::Static(format!("{}.health_color[{i}]", self.obj_kind(head).0));
+            }
+        }
         if p.contains('[') {
             return Place::Unknown(format!("Psych property `{p}`"));
         }
@@ -373,8 +392,11 @@ impl Emitter {
                 if rest.is_empty() {
                     return Place::Static(obj);
                 }
-                return match field(kind, &rest) {
+                // (A tag may be a character or a camera the script made.)
+                return match field(kind, &rest).or_else(|| (kind == Kind::Sprite).then(|| field(Kind::Actor, &rest).or((rest == "zoom").then_some("zoom"))).flatten()) {
                     Some(f) => Place::Static(format!("{obj}.{f}")),
+                    // A sound the script keeps in a variable: Flixel counts milliseconds.
+                    None if rest == "time" && obj.starts_with("find(") => Place::Static(format!("({obj}.time * 1000.0)")),
                     None => Place::Unknown(format!("Psych property `{head}.{rest}`")),
                 };
             }
@@ -468,10 +490,18 @@ impl Emitter {
                     let at = r.find(']')?;
                     return Some(format!("{}[{}]", list(&r[at..])?, r[..at].parse::<usize>().ok().filter(|i| *i < 4)?));
                 }
+                if let Some(who) = p.strip_suffix(".healthColorArray") {
+                    let obj = self.obj_kind(who).0;
+                    return Some(self.call_helper("numbered", vec![format!("{obj}.health_color")]));
+                }
                 let (obj, Kind::Actor) = self.obj_kind(p.strip_suffix(".cameraPosition")?) else { return None };
                 // Psych counts the player's x the other way.
                 let x = if obj == "player" { "-" } else { "" };
                 Some(self.call_helper("numbered", vec![format!("[{x}{obj}.camera_offset[0], {obj}.camera_offset[1]]")]))
+            }
+            [who, Expr::Str(f)] if f == ".healthColorArray" => {
+                let obj = self.psych_obj(who);
+                Some(self.call_helper("numbered", vec![format!("{obj}.health_color")]))
             }
             [Expr::Str(h), i, Expr::Str(f)] if h == "ratingsData[" => {
                 let l = list(f)?;
@@ -504,6 +534,10 @@ impl Emitter {
         }
         match self.psych_path(e) {
             // A tag's field: none while the object doesn't exist, as in Psych.
+            Place::Static(s) if tag_place(&s).is_some() => {
+                let (o, axis) = tag_place(&s).unwrap_or_default();
+                self.call_helper("edge_of", vec![o, axis])
+            }
             Place::Static(s) if s.starts_with("find(") => match split_find(&s) {
                 Some((obj, f)) => format!("get({obj}, {})", quote(f)),
                 None => s,
@@ -523,6 +557,24 @@ impl Emitter {
         // Psych's word "combo" under a rating: off unless a script turns it on.
         if matches!(e, Expr::Str(p) if p == "showCombo") && v == "false" {
             return "none".into();
+        }
+        if matches!(e, Expr::Str(p) if matches!(p.as_str(), "strumLineNotes.camera" | "strumLineNotes.cameras")) {
+            return self.call_helper("strums_camera", vec![v]);
+        }
+        // The accuracy follows from the ratings, which the script counts too.
+        if matches!(e, Expr::Str(p) if matches!(p.as_str(), "totalNotesHit" | "totalPlayed")) && self.counts_ratings {
+            return "none".into();
+        }
+        if let Expr::Str(p) = e {
+            // The keys for Psych's own editors.
+            if matches!(p.as_str(), "debugKeysChart" | "debugKeysCharacter") {
+                return "none".into();
+            }
+            if let (Some(c), "0") = (p.strip_suffix("._fxFadeAlpha"), v.as_str()) {
+                if let Some((c, Kind::Cam)) = root(c) {
+                    return format!("{c}.clear_fade()");
+                }
+            }
         }
         // A text's own box: the colour behind it. (Its size follows its text here.)
         if let Expr::Str(p) = e {
@@ -561,6 +613,10 @@ impl Emitter {
             }
             // Psych draws the player's icon mirrored already: its `flipX` mirrors it back.
             Place::Static(s) if s == "hud.icon_player.flip" => format!("{s} = !({v})"),
+            Place::Static(s) if tag_place(&s).is_some() => {
+                let (o, axis) = tag_place(&s).unwrap_or_default();
+                self.call_helper("put_edge", vec![o, axis, v])
+            }
             Place::Static(s) => format!("{s} = {v}"),
             Place::Dynamic(d) => format!("set({d}, {v})"),
             Place::Unknown(why) => {
@@ -568,6 +624,13 @@ impl Emitter {
                 format!("none /* not converted: {} = {} */", comment_safe(&why), comment_safe(&v))
             }
         }
+    }
+
+    /// A see-through camera colour (`0x6CFC0000`): Psych 0.6 kept how solid it is, later versions don't.
+    fn flash_color(&self, e: Option<&Expr>) -> Option<String> {
+        let Some(Expr::Str(c)) = e else { return None };
+        let hex = c.trim().strip_prefix("0x").filter(|h| h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()))?;
+        (self.shared.psych_06 && !hex[..2].eq_ignore_ascii_case("ff")).then(|| quote(&format!("#{hex}")))
     }
 
     /// The object a `doTween*` names, and the field it tweens (`'bg.scale'` + x → scale_x).
@@ -602,7 +665,18 @@ impl Emitter {
 
     /// A tween's options: ease, name, and Psych's `onTweenCompleted` to every script.
     fn tween_opts(&mut self, tag: &str, ease: String) -> String {
-        format!("#{{ ease: {ease}, name: {tag}, done: || {{ scripts.call(\"onTweenCompleted\", {tag}); }} }}")
+        let done = self.done("onTweenCompleted", tag);
+        format!("#{{ ease: {ease}, name: {tag}, done: {done} }}")
+    }
+
+    /// A `done` closure telling every script `tag` is over. A tag worked out
+    /// from variables is taken now, as Psych does, not when it's over.
+    fn done(&mut self, callback: &str, tag: &str) -> String {
+        if is_text(tag) {
+            format!("|| {{ scripts.call(\"{callback}\", {tag}); }}")
+        } else {
+            self.call_helper("tag_done", vec![quote(callback), tag.to_owned()])
+        }
     }
 
     /// A Lua table constructor's fields as Mixtape API tween fields.
@@ -625,9 +699,20 @@ impl Emitter {
             "playerStrums" => format!("strum.player.lane({i})"),
             "opponentStrums" => format!("strum.opponent.lane({i})"),
             "strumLineNotes" => self.call_helper("lane_at", vec![i]),
-            "notes" | "unspawnNotes" => self.call_helper("note_at", vec![i]),
+            "notes" => self.call_helper("note_at", vec![i]),
+            "unspawnNotes" => format!("strum.coming({i})"),
             _ => return None,
         })
+    }
+
+    /// A lane of a group only named while running (`strumset`).
+    fn lane_of_named(&mut self, group: &Expr, i: &str, f: Option<&str>) -> Option<(String, &'static str)> {
+        if matches!(group, Expr::Str(_)) {
+            return None;
+        }
+        let f = field(Kind::Lane, f?)?;
+        let g = self.expr(group);
+        Some((self.call_helper("lane_in", vec![g, i.to_owned()]), f))
     }
 
     fn is_icon(&self, e: &Expr) -> bool {
@@ -642,10 +727,19 @@ impl Emitter {
                 "noteData" => "lane",
                 "mustPress" => "player",
                 "isSustainNote" => "is_trail",
+                "animation.curAnim.name" | "animation.name" => "anim",
                 "width" => "width",
                 "height" => "height",
                 "parent.width" => "head.width",
                 "parent.height" => "head.height",
+                "parent.noteType" => "head.kind",
+                "parent.noteData" => "head.lane",
+                "colorSwap.hue" => "hue",
+                "colorSwap.saturation" => "saturation",
+                "colorSwap.brightness" => "brightness",
+                "parent.colorSwap.hue" => "head.hue",
+                "parent.colorSwap.saturation" => "head.saturation",
+                "parent.colorSwap.brightness" => "head.brightness",
                 "strumTime" => "time_ms",
                 "x" => "x",
                 "y" => "y",
@@ -665,8 +759,12 @@ impl Emitter {
                 "hitCausesMiss" => "hurts",
                 "lowPriority" => "low_priority",
                 "noMissAnimation" => "no_miss_anim",
-                "sustainLength" => "length",
+                "noteSplashDisabled" | "noteSplashData.disabled" => "no_splash",
+                "fliesOut" => "flies_out",
+                "sustainLength" => "length_ms",
+                "multSpeed" => "speed",
                 "tooLate" => "missed",
+                "canBeHit" => "can_hit",
                 "copyAlpha" => "follow_alpha",
                 "copyX" => "follow_x",
                 "copyY" => "follow_y",
@@ -674,6 +772,8 @@ impl Emitter {
                 "gfNote" => "spectator",
                 "hitByOpponent" | "wasGoodHit" => "hit",
                 "ignoreNote" => "ignore",
+                "animSuffix" => "anim_suffix",
+                "blockHit" => "blocked",
                 _ => return None,
             });
         }
@@ -739,7 +839,7 @@ impl Emitter {
             "ratingFC" => "stats.fc",
             "botPlay" => "stats.botplay",
             "practice" => "stats.practice",
-            "mustHitSection" => "(cam.target == \"player\")",
+            "mustHitSection" => "(cam.turn == \"player\")",
             "gfSection" => "(cam.target == \"spectator\")",
             "altAnim" => "false",
             "deaths" => "stats.deaths",
@@ -818,22 +918,25 @@ impl Emitter {
         }
         let s = match n {
             // Properties.
+            // A mod can give the song another name (`setVar('songName', ..)`).
+            "getProperty" if lit(0).as_deref() == Some("songName") && self.shared.has_var("songName") => "shared.get(\"songName\", song.title)".into(),
             "getProperty" | "getPropertyLuaSprite" => self.get_place(&ex(0)),
             "setProperty" | "setPropertyLuaSprite" => {
                 let v = a!(1);
                 self.set_place(&ex(0), v)
             }
             "getVar" => format!("shared.get({}, none)", a!(0)),
-            "setVar" | "setOnLuas" | "setOnScripts" | "setGlobalFromScript" => {
-                let (k, v) = if n == "setGlobalFromScript" { (a!(1), a!(2)) } else { (a!(0), a!(1)) };
-                format!("shared.set({k}, {v})")
-            }
-            "getGlobalFromScript" => format!("shared.get({}, none)", a!(1)),
+            "setVar" | "setOnLuas" | "setOnScripts" => format!("shared.set({}, {})", a!(0), a!(1)),
+            "setGlobalFromScript" => format!("scripts.set_in({}, {}, {})", a!(0), a!(1), a!(2)),
+            "getGlobalFromScript" => format!("scripts.get_in({}, {})", a!(0), a!(1)),
             "getPropertyFromGroup" => {
                 let i = a!(1);
                 let g = ex(0);
                 // A note, or a lane past the last, may not exist: none then, as in Psych.
                 let by_index = matches!(&g, Expr::Str(s) if s == "notes" || s == "unspawnNotes") || i.parse::<i64>().is_err();
+                if let Some((o, f)) = self.lane_of_named(&g, &i, lit(2).as_deref()) {
+                    return Some(format!("get({o}, {})", quote(f)));
+                }
                 match (self.lane_of(&g, i), lit(2).and_then(|f| Self::group_field(&g, &f))) {
                     (Some(o), Some(f)) if by_index => format!("get({o}, {})", quote(f)),
                     (Some(o), Some(f)) => format!("{o}.{f}"),
@@ -855,6 +958,9 @@ impl Emitter {
                     return Some(format!("strum.player.splashes = {v}"));
                 }
                 let by_index = matches!(&g, Expr::Str(s) if s == "notes" || s == "unspawnNotes") || i.parse::<i64>().is_err();
+                if let Some((o, f)) = self.lane_of_named(&g, &i, lit(2).as_deref()) {
+                    return Some(format!("set({o}, {}, {v})", quote(f)));
+                }
                 match (self.lane_of(&g, i), lit(2).and_then(|f| Self::group_field(&g, &f))) {
                     (Some(o), Some(f)) if by_index => format!("set({o}, {}, {v})", quote(f)),
                     (Some(o), Some(f)) => format!("{o}.{f} = {v}"),
@@ -866,6 +972,16 @@ impl Emitter {
                         self.note_unsupported(format!("Psych `setPropertyFromGroup` on {}", lit(0).unwrap_or_else(|| "a group".into())));
                         "none".into()
                     }
+                }
+            }
+            "removeFromGroup" => {
+                let i = a!(1, "0");
+                match ex(0) {
+                    Expr::Str(g) if g == "notes" || g == "unspawnNotes" => {
+                        let n = self.lane_of(&ex(0), i)?;
+                        format!("strum.remove({n})")
+                    }
+                    _ => return None,
                 }
             }
             "getPropertyFromClass" | "setPropertyFromClass" => return Some(self.class_prop(n == "setPropertyFromClass", args)),
@@ -913,13 +1029,20 @@ impl Emitter {
                 let o = self.psych_obj(&ex(0));
                 format!("{o}.add_anim({}, {}, #{{ fps: {}, loop: {} }})", a!(1), a!(2), a!(3, "24"), a!(4, "false"))
             }
-            "addOffset" => format!("{}.offset({}, {}, {})", self.psych_obj(&ex(0)), a!(1), a!(2, "0.0"), a!(3, "0.0")),
+            "addOffset" => format!("{}.offset({}, {}, {}, #{{ exact: true }})", self.psych_obj(&ex(0)), a!(1), a!(2, "0.0"), a!(3, "0.0")),
             "playAnim" | "objectPlayAnimation" | "luaSpritePlayAnimation" | "characterPlayAnim" => {
                 let o = match (n, args.first()) {
                     ("characterPlayAnim", Some(Expr::Str(c))) => root(c).map(|r| r.0.to_owned()).unwrap_or_else(|| "player".into()),
                     _ => self.psych_obj(&ex(0)),
                 };
-                format!("{o}.play({}, #{{ force: {} }})", a!(1), a!(2, "false"))
+                // (Backwards, and from a frame: only written when asked for.)
+                let mut more = String::new();
+                for (i, key) in [(3, "reverse"), (4, "frame")] {
+                    if !matches!(args.get(i), None | Some(Expr::Nil | Expr::False)) {
+                        more += &format!(", {key}: {}", a!(i));
+                    }
+                }
+                format!("{o}.play({}, #{{ force: {}{more} }})", a!(1), a!(2, "false"))
             }
             "characterDance" => format!("{}.dance()", self.psych_obj(&ex(0))),
             "setScrollFactor" | "setLuaSpriteScrollFactor" => format!("{}.parallax = [{}, {}]", self.psych_obj(&ex(0)), a!(1, "1.0"), a!(2, "1.0")),
@@ -933,6 +1056,11 @@ impl Emitter {
                 // It also fits the sprite's box to its new size, unless told not to.
                 if (o.starts_with("find(") || o.starts_with("lane_at(") || o.contains(".lane(")) && !matches!(args.get(3), Some(Expr::False)) {
                     return Some(self.call_helper("scale_to", vec![o, x, y]));
+                }
+                // A character's own `scale` is times its file's; Psych's isn't.
+                if matches!(o.as_str(), "player" | "opponent" | "spectator") {
+                    let fit = !matches!(args.get(3), Some(Expr::False));
+                    return Some(self.call_helper("scale_actor", vec![o, x, y, fit.to_string()]));
                 }
                 format!("{o}.scale = [{x}, {y}]")
             }
@@ -987,6 +1115,8 @@ impl Emitter {
                 match args.get(1).and_then(rel) {
                     Some((t, off)) if off <= 0 => format!("{o}.below({})", self.obj_kind(&t).0),
                     Some((t, _)) => format!("{o}.above({})", self.obj_kind(&t).0),
+                    // `setObjectOrder(tag, 20)`: the 20th of what's shown.
+                    None if matches!(args.get(1), Some(Expr::Num(..))) => format!("{o}.place({})", a!(1)),
                     None => format!("{o}.order = {}", a!(1, "0")),
                 }
             }
@@ -1002,7 +1132,7 @@ impl Emitter {
             "setColor" => format!("{}.color = {}", self.psych_obj(&ex(0)), a!(1)),
 
             // Texts.
-            "makeLuaText" | "setTextString" if args.get(1).is_some_and(asks_song_name) => {
+            "makeLuaText" | "setTextString" if args.get(1).is_some_and(asks_song_name) && !self.shared.has_var("songName") => {
                 // `getProperty('songName')` on screen is the song's title.
                 let mut args = args.to_vec();
                 title_for_song_name(&mut args[1]);
@@ -1108,7 +1238,7 @@ impl Emitter {
                         }
                     }
                 }
-                let done = format!("name: {tag}, done: || {{ scripts.call(\"onTweenCompleted\", {tag}); }}");
+                let done = format!("name: {tag}, done: {}", self.done("onTweenCompleted", &tag));
                 if !paths.is_empty() {
                     // The first one tells the scripts when they're done.
                     let all: Vec<String> = paths
@@ -1140,7 +1270,11 @@ impl Emitter {
             "runTimer" => {
                 let (tag, t, loops) = (a!(0), a!(1, "1.0"), a!(2, "1"));
                 // Psych's `onTimerCompleted(tag, loops, loopsLeft)` goes to every script.
-                format!("timer.every({t}, {loops}, |i| {{ scripts.call(\"onTimerCompleted\", {tag}, {loops}, {loops} - i - 1); }}, #{{ name: {tag} }})")
+                if !is_text(&tag) || loops.parse::<f64>().is_err() {
+                    let done = self.call_helper("timer_done", vec![tag.clone(), loops.clone()]);
+                    return Some(format!("timer.every({t}, {loops}, {done}, #{{ name: {tag} }})"));
+                }
+                format!("timer.every({t}, {loops}, |nth_| {{ scripts.call(\"onTimerCompleted\", {tag}, {loops}, {loops} - nth_ - 1); }}, #{{ name: {tag} }})")
             }
             "cancelTimer" => format!("timer.stop({})", a!(0)),
 
@@ -1151,7 +1285,7 @@ impl Emitter {
                     None | Some(Expr::False | Expr::Nil) => ", force: false".to_owned(),
                     Some(_) => format!(", force: ({}) == true", a!(3)),
                 };
-                format!("{}.flash(#{{ color: {}, time: {}{force} }})", self.psych_cam(args.first()), a!(1, "\"FFFFFF\""), a!(2, "1.0"))
+                format!("{}.flash(#{{ color: {}, time: {}{force} }})", self.psych_cam(args.first()), self.flash_color(args.get(1)).unwrap_or_else(|| a!(1, "\"FFFFFF\"")), a!(2, "1.0"))
             }
             "cameraShake" => format!("{}.shake({}, {})", self.psych_cam(args.first()), a!(1, "0.05"), a!(2, "0.5")),
             "cameraFade" => {
@@ -1161,7 +1295,7 @@ impl Emitter {
                     Some(Expr::True) => ", out: false".to_owned(),
                     Some(_) => format!(", out: !({})", a!(4)),
                 };
-                format!("{}.fade(#{{ color: {}, time: {}{out} }})", self.psych_cam(args.first()), a!(1, "\"000000\""), a!(2, "1.0"))
+                format!("{}.fade(#{{ color: {}, time: {}{out} }})", self.psych_cam(args.first()), self.flash_color(args.get(1)).unwrap_or_else(|| a!(1, "\"000000\"")), a!(2, "1.0"))
             }
             "cameraSetTarget" => {
                 let t = match lit(0).as_deref() {
@@ -1202,7 +1336,8 @@ impl Emitter {
                     Some(Expr::Str(s)) => quote(&format!("{s}_video")),
                     _ => format!("{tag} + \"_video\""),
                 };
-                format!("video.sprite({v}, #{{ x: {x}, y: {y}, name: {name}, camera: {c}, loop: {}, done: || {{ scripts.call(\"onVideoFinished\", {tag}); }} }})", a!(5, "false"))
+                let done = self.done("onVideoFinished", &tag);
+                format!("video.sprite({v}, #{{ x: {x}, y: {y}, name: {name}, camera: {c}, loop: {}, done: {done} }})", a!(5, "false"))
             }
             "playSound" => {
                 let (p, vol) = (a!(0), a!(1, "1.0"));
@@ -1210,7 +1345,8 @@ impl Emitter {
                     None | Some(Expr::Nil) => format!("sound.play({p}, #{{ volume: {vol} }})"),
                     Some(t) => {
                         let tag = self.expr(t);
-                        format!("sound.play({p}, #{{ volume: {vol}, name: {tag}, loop: {}, done: || {{ scripts.call(\"onSoundFinished\", {tag}); }} }})", a!(3, "false"))
+                        let done = self.done("onSoundFinished", &tag);
+                        format!("sound.play({p}, #{{ volume: {vol}, name: {tag}, loop: {}, done: {done} }})", a!(3, "false"))
                     }
                 }
             }
@@ -1277,6 +1413,14 @@ impl Emitter {
                     "keyPressed" => "pressed",
                     _ => "released",
                 };
+                if lit(0).is_some_and(|k| k.eq_ignore_ascii_case("space")) {
+                    // The key itself, not a control.
+                    return Some(format!("input.{}(\"space\")", match n {
+                        "keyJustPressed" => "key_just",
+                        "keyPressed" => "key",
+                        _ => "key_released",
+                    }));
+                }
                 let k = match lit(0) {
                     Some(k) => quote(&psych_control(&k)),
                     None => a!(0),
@@ -1286,8 +1430,11 @@ impl Emitter {
             "keyboardJustPressed" => format!("input.key_just({})", a!(0)),
             "keyboardPressed" => format!("input.key({})", a!(0)),
             "keyboardReleased" => format!("input.key_released({})", a!(0)),
-            "getMouseX" => "input.mouse_x".into(),
-            "getMouseY" => "input.mouse_y".into(),
+            // Where the mouse is in what the camera shows, its zoom included.
+            "getMouseX" | "getMouseY" => {
+                let (axis, mid) = if n == "getMouseX" { ("x", 640) } else { ("y", 360) };
+                format!("(({mid} + (input.mouse_{axis} - {mid}) / {}.zoom))", self.psych_cam(args.first()))
+            }
             "mouseClicked" => format!("input.mouse_just({})", a!(0, "\"left\"")),
             "mousePressed" => format!("input.mouse({})", a!(0, "\"left\"")),
             "mouseReleased" => format!("input.mouse_released({})", a!(0, "\"left\"")),
@@ -1466,6 +1613,14 @@ impl Emitter {
                 None => self.call_helper("numbered", vec!["song.playlist".into()]),
             };
         }
+        // A retry counts as seen here anyway.
+        if let (true, "PlayState", "seenCutscene", Some(Expr::True)) = (set, class, path.as_str(), args.get(2)) {
+            return "none /* the engine remembers it for a retry */".into();
+        }
+        // Only for this mod's transition: ours has none between a week's songs.
+        if let (true, "FlxTransitionableState", "skipNextTransIn" | "skipNextTransOut") = (set, class.rsplit('.').next().unwrap_or(class), path.as_str()) {
+            return "none /* there's no screen wipe to skip here */".into();
+        }
         // Sizes the mod's scripts change for each other.
         if let Some((name, was)) = match (class, path.as_str()) {
             ("PlayState", "daPixelZoom") => Some(("daPixelZoom", "6")),
@@ -1475,6 +1630,10 @@ impl Emitter {
             return match args.get(2).filter(|_| set) {
                 Some(v) => {
                     let v = self.expr(v);
+                    // Psych's notes are made after `onCreate`, at the size it leaves.
+                    if name == "daPixelZoom" && self.in_func == "onCreate" {
+                        return format!("shared.set(\"{name}\", {v}); strum.pixel_size = {v}");
+                    }
                     format!("shared.set(\"{name}\", {v})")
                 }
                 None => format!("shared.get(\"{name}\", {was})"),
@@ -1484,12 +1643,28 @@ impl Emitter {
             let v = args.get(2).map(|e| self.expr(e)).unwrap_or_else(|| "none".into());
             return format!("options.set(\"{n}\", {v})");
         }
+        // Once the song is made, all it still hides is the ratings that pop up.
+        if let (true, "ClientPrefs", "hideHud" | "data.hideHud") = (set, class, path.as_str()) {
+            let v = args.get(2).map(|e| self.expr(e)).unwrap_or_else(|| "false".into());
+            return format!("hud.show_ratings = !({v}); hud.show_combo = hud.show_ratings");
+        }
+        if let (false, "FlxG", Some(k)) = (set, class, path.strip_prefix("keys.")) {
+            for (pre, f) in [("justPressed.", "key_just"), ("pressed.", "key"), ("justReleased.", "key_released")] {
+                if let Some(k) = k.strip_prefix(pre) {
+                    return format!("input.{f}(\"{}\")", k.to_lowercase());
+                }
+            }
+        }
         let place = match (class, path.as_str()) {
             ("PlayState", "isPixelStage") if !set => "stage.pixel",
             ("PlayState", "SONG.needsVoices") if !set => "song.has_voices",
             ("PlayState" | "Playstate", "SONG.validScore") if !set => "true",
             ("Conductor", "offset") | ("ClientPrefs", "ratingOffset" | "data.ratingOffset") if !set => "0",
             ("FlxG", "elapsed") if !set => "screen.dt",
+            ("FlxG", "game.ticks") if !set => "(screen.time * 1000.0)",
+            ("ClientPrefs", "sickWindow" | "data.sickWindow") if !set => "45.0",
+            ("ClientPrefs", "goodWindow" | "data.goodWindow") if !set => "90.0",
+            ("ClientPrefs", "badWindow" | "data.badWindow") if !set => "135.0",
             ("FlxG", "drawFramerate" | "updateFramerate") => "options.framerate",
             ("FlxG", "width") => "screen.width",
             ("FlxG", "height") => "screen.height",
@@ -1578,7 +1753,6 @@ fn psych_control(k: &str) -> String {
         "note_down" => "down".into(),
         "note_up" => "up".into(),
         "note_right" => "right".into(),
-        "space" => "accept".into(),
         other => other.to_owned(),
     }
 }
@@ -1638,6 +1812,8 @@ pub(crate) const BLOCKS: &[(&str, &str, &str, &str, &str)] = &[
     ("opponentNoteHit", "after", "note_hit", "e.note, e.note.lane, or_empty(e.note.kind), false", "!e.note.player"),
     ("opponentNoteHit", "after", "hold_tick", "e.note, e.note.lane, or_empty(e.note.kind), true", "!e.note.player"),
     ("noteMiss", "after", "note_miss", "e.note, e.note.lane, or_empty(e.note.kind), false", "e.note.player"),
+    // (Psych misses each piece of a trail; 1.0 only the note.)
+    ("noteMiss", "after", "hold_miss", "e.note, e.note.lane, or_empty(e.note.kind), true", "e.note.player"),
     ("noteMissPress", "after", "press_miss", "e.lane", ""),
     ("onGhostTap", "after", "ghost_tap", "e.lane", ""),
     ("onKeyPress", "after", "key_press", "e.lane", ""),
@@ -1710,6 +1886,80 @@ fn remove_sprite(s) {
         &[],
     ),
     (
+        "strum_sprite",
+        2,
+        r#"
+// The sprite of an arrow of a script's own, at an arrow's size.
+fn strum_sprite(x, y) {
+    let s = sprite.load("", #{ x: x, y: y });
+    s.scale = [0.694, 0.694];
+    s
+}"#,
+        &[],
+    ),
+    (
+        "strums_camera",
+        1,
+        r#"
+// Show both strumlines' arrows on a camera.
+fn strums_camera(c) {
+    for line in [strum.opponent, strum.player] {
+        for i in 0..line.keys { line.lane(i).camera = c; }
+    }
+}"#,
+        &[],
+    ),
+    (
+        "edge_of",
+        2,
+        r#"
+// Where something is, by its left or top edge (a character's own x and y are its feet).
+fn edge_of(o, axis) {
+    if o == player || o == opponent || o == spectator {
+        return if axis == "x" { o.left } else { o.top };
+    }
+    get(o, axis)
+}"#,
+        &[],
+    ),
+    (
+        "put_edge",
+        3,
+        r#"
+// Put something somewhere by its left or top edge (a character's own x and y are its feet).
+fn put_edge(o, axis, v) {
+    let person = o != none && (o == player || o == opponent || o == spectator);
+    if person && axis == "x" {
+        o.left = v;
+    } else if person {
+        o.top = v;
+    } else {
+        set(o, axis, v);
+    }
+}"#,
+        &[],
+    ),
+    (
+        "scale_actor",
+        4,
+        r#"
+// Scale a character as Psych does: from its box's top left corner, or (not `fit`) its middle.
+fn scale_actor(a, x, y, fit) {
+    let l = a.left;
+    let t = a.top;
+    let w = a.width;
+    let h = a.height;
+    a.scale_x = x;
+    a.scale_y = y;
+    a.left = if fit { l } else { l - (a.width - w) / 2.0 };
+    a.top = if fit { t } else { t - (a.height - h) / 2.0 };
+    if fit {
+        a.update_size();
+    }
+}"#,
+        &[],
+    ),
+    (
         "scale_to",
         3,
         r#"
@@ -1758,6 +2008,39 @@ fn text_font(t, f, letter) {
     text_size(t, t.size, letter);
 }"#,
         &["text_size"],
+    ),
+    (
+        "tag_done",
+        2,
+        "// Tells every script that `tag` (as it is now) is over.
+fn tag_done(callback, tag) {
+    || { scripts.call(callback, tag); }
+}",
+        &[],
+    ),
+    (
+        "timer_done",
+        2,
+        "// Tells every script about each go of the timer `tag` (as it is now).
+fn timer_done(tag, loops) {
+    |nth| { scripts.call(\"onTimerCompleted\", tag, loops, loops - nth - 1); }
+}",
+        &[],
+    ),
+    (
+        "lane_in",
+        2,
+        "// A lane of one of Psych's strum groups, by the group's name.
+fn lane_in(group, i) {
+    if group == \"opponentStrums\" {
+        return strum.opponent.lane(number_of(i).to_int());
+    }
+    if group == \"playerStrums\" {
+        return strum.player.lane(number_of(i).to_int());
+    }
+    lane_at(i)
+}",
+        &["lane_at", "number_of"],
     ),
     (
         "lane_at",
@@ -1845,6 +2128,9 @@ fn listed(t) {
         1,
         "// A list as a map, counted from 1.
 fn numbered(l) {
+    if l == none {
+        return none;
+    }
     let mut t = #{};
     let mut i = 1;
     for p in l {
@@ -1898,6 +2184,15 @@ fn or_empty(v) {
         &[],
     ),
 ];
+
+/// The x or y of a tag only known while running (`find(tag).x`): it may name
+/// one of the characters, whose own x and y are where their feet are.
+fn tag_place(s: &str) -> Option<(String, String)> {
+    let (o, f) = split_find(s).filter(|_| s.starts_with("find("))?;
+    let inner = o.strip_prefix("find(")?.strip_suffix(')')?;
+    let word = inner.len() > 1 && inner.starts_with('"') && inner[1..].find('"') == Some(inner.len() - 2);
+    (!word && matches!(f, "x" | "y")).then(|| (o.to_owned(), quote(f)))
+}
 
 /// `find(x).a.b` → (`find(x)`, `a.b`): the object part ends at the `)` that
 /// closes `find(`.

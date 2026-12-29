@@ -72,6 +72,51 @@ pub struct Translation {
     pub callbacks: BTreeSet<String>,
     /// What the engine doesn't do yet (Psych functions, Lua features).
     pub unsupported: BTreeSet<String>,
+    /// Mistakes of the script's own, which show in the original engine too.
+    /// They're kept as they are: only the mod's developer can put them right.
+    pub mod_bugs: BTreeSet<String>,
+}
+
+/// Mistakes in a script that show in Psych itself.
+fn mod_bugs(src: &str) -> BTreeSet<String> {
+    // (Without comments and spaces, and with one kind of quote.)
+    let code: String = src.lines().map(|l| l.split("--").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '"' { '\'' } else { c }).collect();
+    let mut out = BTreeSet::new();
+    // An icon that follows the health bar sideways, at a fixed height near the
+    // top: right with Downscroll on, adrift from the bar with it off.
+    if !code.to_ascii_lowercase().contains("downscroll") {
+        for icon in ["iconP1", "iconP2"] {
+            for (at, _) in code.match_indices(&format!(".x',getProperty('{icon}.x')")) {
+                let Some(tag) = code[..at].rsplit_once("setProperty('").map(|t| t.1).filter(|t| !t.contains('\'')) else { continue };
+                let set = format!("setProperty('{tag}.y',");
+                let mut heights = code.match_indices(&set).map(|(i, _)| code[i + set.len()..].split(')').next().and_then(|v| v.parse::<f64>().ok()));
+                if let (Some(Some(y)), None) = (heights.next(), heights.next()) {
+                    if (-150.0..=200.0).contains(&y) {
+                        out.insert(format!("the icon \"{tag}\" is always {y} pixels from the top, which only suits Downscroll: with it off, the icon isn't on the health bar"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A note type whose script takes the opponent's notes out of the game, hides
+/// them, and lets them drift away from the receptors by how long ago they were
+/// hit. The engine does that itself (`note.flies_out`), so the script becomes
+/// the few lines that ask for it.
+fn fly_out_notes(src: &str) -> Option<String> {
+    let code: String = src.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '"' { '\'' } else { c }).collect();
+    let has = |s: &str| code.contains(s);
+    let away = has("getSongPosition()-") && has("'strumTime')") && !has("'strumTime')-getSongPosition()");
+    if !(has("functiononSpawnNote(") && has("game.notes.remove(note") && has("note.visible=false;") && has(").insert(") && has("'visible',true)") && away) {
+        return None;
+    }
+    let kind = code.split("noteType=='").nth(1)?.split('\'').next().filter(|k| !k.is_empty())?;
+    Some(format!(
+        "function onCreate()\n    for i = 0, getProperty('unspawnNotes.length') - 1 do\n        if getPropertyFromGroup('unspawnNotes', i, 'noteType') == '{kind}' and not getPropertyFromGroup('unspawnNotes', i, 'mustPress') then\n            setPropertyFromGroup('unspawnNotes', i, 'fliesOut', true)\n        end\n    end\nend\n"
+    ))
 }
 
 /// Psych callbacks the engine calls, with the arguments Psych passes.
@@ -198,18 +243,21 @@ pub fn translate(src: &str, file: &str, scope: &Scope) -> Result<Translation, St
 /// [`translate`], for a script of a mod: `shared` is what the mod's scripts
 /// share ([`hx_native::Shared::scan`] of all of them).
 pub fn translate_in(src: &str, file: &str, scope: &Scope, shared: &std::rc::Rc<hx_native::Shared>) -> Result<Translation, String> {
-    let src = src.trim_start_matches('\u{feff}');
+    let whole = src.trim_start_matches('\u{feff}');
+    let flown = fly_out_notes(whole);
+    let src = flown.as_deref().unwrap_or(whole);
     let tokens = lexer::lex(src).map_err(|e| format!("{file}: {e}"))?;
     let mut block = parser::parse(tokens).map_err(|e| format!("{file}: {e}"))?;
     let mut em = Emitter::new(file);
     em.shared = shared.clone();
+    em.counts_ratings = ["sicks", "goods", "bads", "shits"].iter().all(|r| whole.contains(&format!("'{r}'")) || whole.contains(&format!("\"{r}\"")));
     if prepare::prepare(&mut block) {
         em.unsupported.insert("Lua `_G` as a value (kept as a table of the script's own)".into());
     }
     em.collect(&block);
     let tape = em.emit_file(&block, scope);
     compiles(file, &tape)?;
-    Ok(Translation { tape, api: em.api, callbacks: em.callbacks, unsupported: em.unsupported })
+    Ok(Translation { tape, api: em.api, callbacks: em.callbacks, unsupported: em.unsupported, mod_bugs: mod_bugs(whole) })
 }
 
 /// Check that a translation compiles.
@@ -731,7 +779,7 @@ fn text_swap(s, p, r, n) {
     (
         "format_text",
         2,
-        "// string.format(fmt, args): %s %d %i %f %.Nf %x %%.
+        "// string.format(fmt, args): %s %d %i %f %.Nf %x %%, with widths.
 fn format_text(fmt, args) {
     let mut out = \"\";
     let cs = fmt.chars();
@@ -757,8 +805,9 @@ fn format_text(fmt, args) {
         }
         let v = args.get(n);
         n += 1;
+        let mut piece = \"\";
         if k == \"d\" || k == \"i\" {
-            out = out + (v * 1.0).floor().to_int();
+            piece = \"\" + (v * 1.0).floor().to_int();
         } else if k == \"f\" {
             let dot = spec.find(\".\");
             let digits = if dot == none { 6 } else { spec.slice(dot + 1, spec.len()).to_int() };
@@ -775,7 +824,7 @@ fn format_text(fmt, args) {
                 let have = t.len() - t.find(\".\") - 1;
                 t = t + \"0\".repeat(max(digits - have, 0));
             }
-            out = out + t;
+            piece = t;
         } else if k == \"x\" || k == \"X\" {
             let mut x = (v * 1.0).floor().to_int();
             let mut h = \"\";
@@ -786,10 +835,31 @@ fn format_text(fmt, args) {
                 h = \"0123456789abcdef\".slice(x % 16, x % 16 + 1) + h;
                 x = x / 16;
             }
-            out = out + if k == \"X\" { h.to_upper() } else { h };
+            piece = if k == \"X\" { h.to_upper() } else { h };
         } else {
-            out = out + text_of(v);
+            piece = text_of(v);
         }
+        // The width: spaces, or zeros after the sign; \"-\" fills on the right.
+        let mut at = 0;
+        while at < spec.len() && \"-+ #0\".contains(spec.slice(at, at + 1)) {
+            at += 1;
+        }
+        let flags = spec.slice(0, at);
+        let whole = spec.slice(at, spec.len()).split(\".\").get(0);
+        let number = \"dif\".contains(k);
+        if number && flags.contains(\"+\") && !piece.starts_with(\"-\") {
+            piece = \"+\" + piece;
+        }
+        let gap = max(if whole == \"\" { 0 } else { whole.to_int() } - piece.len(), 0);
+        if flags.contains(\"-\") {
+            piece = piece + \" \".repeat(gap);
+        } else if flags.contains(\"0\") && k != \"s\" {
+            let sign = if number && (piece.starts_with(\"-\") || piece.starts_with(\"+\")) { 1 } else { 0 };
+            piece = piece.slice(0, sign) + \"0\".repeat(gap) + piece.slice(sign, piece.len());
+        } else {
+            piece = \" \".repeat(gap) + piece;
+        }
+        out = out + piece;
     }
     out
 }",
@@ -860,6 +930,8 @@ struct Emitter {
     split: HashSet<String>,
     /// What the mod's scripts share (what `setVar` names hold), for Haxe.
     shared: std::rc::Rc<hx_native::Shared>,
+    /// The script counts every rating itself.
+    counts_ratings: bool,
     /// Helpers the script's Haxe needs, by the name they're written under.
     hx_helpers: BTreeMap<String, String>,
 }
@@ -919,6 +991,7 @@ impl Emitter {
             texts: HashSet::new(),
             split: HashSet::new(),
             shared: Default::default(),
+            counts_ratings: false,
             hx_helpers: BTreeMap::new(),
         }
     }
@@ -1350,6 +1423,9 @@ impl Emitter {
 
         // The blocks: when Psych calls each callback the script defines.
         for &(cb, phase, event, args, cond) in psych_api::BLOCKS {
+            if event == "hold_miss" && !self.shared.psych_06 {
+                continue;
+            }
             let defined = self.funcs.get(cb).copied();
             let runtime = defined.is_none() && self.globals.contains(cb);
             if defined.is_none() && !runtime {
@@ -1409,7 +1485,9 @@ impl Emitter {
         if !self.globals.is_empty() {
             vars.push_str("\n// The script's variables.\n");
             for g in self.globals.clone() {
-                let _ = writeln!(vars, "let mut {} = none;", mangle(&g));
+                // One of Psych's own that the script changes starts as Psych set it.
+                let was = self.psych_var(&g).unwrap_or_else(|| "none".into());
+                let _ = writeln!(vars, "let mut {} = {was};", mangle(&g));
             }
         }
 

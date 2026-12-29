@@ -206,7 +206,8 @@ impl NoteSkinPage {
                     ),
                     _ => (String::new(), 2),
                 };
-                ((*name).to_owned(), value, DESC[i], kind, self.row_on(i, settings))
+                let desc = if i >= ROW_NOTE && settings.quant_notes { "Quant Notes (in NOTES) is on, so your own note colours are off." } else { DESC[i] };
+                ((*name).to_owned(), value, desc, kind, self.row_on(i, settings))
             })
             .collect()
     }
@@ -234,7 +235,8 @@ impl NoteSkinPage {
         match row {
             ROW_OVERRIDE => true,
             ROW_SKIN | ROW_PIXEL => p.override_on,
-            _ => p.override_on && self.entry(settings).is_some_and(|e| e.rgb()),
+            // (Quant Notes picks the colours itself.)
+            _ => p.override_on && !settings.quant_notes && self.entry(settings).is_some_and(|e| e.rgb()),
         }
     }
 
@@ -529,8 +531,10 @@ impl NoteSkinPage {
         let shader = if rgb { gfx.shader_program(crate::gfx::builtin_shaders::RGB_PALETTE_SHADER, false).ok() } else { None };
         let with_palette = |gfx: &mut Gfx, lane: usize, f: &mut dyn FnMut(&mut Gfx)| {
             let mut params = crate::gfx::shader::ShaderParams::default();
-            for (name, c) in ["rCol", "gCol", "bCol"].iter().zip(p.colors[lane]) {
-                params.set(name, rgb_of(c).iter().map(|v| *v as f64).collect());
+            // Quant Notes: a 4th, an 8th, a 12th and a 16th.
+            let pal = if settings.quant_notes { crate::notestyle::quant_palette(lane) } else { p.colors[lane].map(rgb_of) };
+            for (name, c) in ["rCol", "gCol", "bCol"].iter().zip(pal) {
+                params.set(name, c.iter().map(|v| *v as f64).collect());
             }
             if let Some(id) = shader {
                 gfx.set_shader(Some((id, &params, Default::default())));
@@ -545,7 +549,7 @@ impl NoteSkinPage {
             for lane in 0..4 {
                 let (c, d) = (COLOURS[lane], DIRS[lane]);
                 // Receptors: the selected note confirmed (coloured), the rest static.
-                let selected = lane == self.note && pick_a > 0.5;
+                let selected = settings.quant_notes || (lane == self.note && pick_a > 0.5);
                 let confirm = first(&format!("{d} confirm"));
                 let stat = first(&format!("arrow{}", d.to_uppercase())).or_else(|| first(&format!("{d} static")));
                 match (selected, confirm, stat) {
@@ -585,6 +589,10 @@ impl NoteSkinPage {
             gfx.image(b, [0.0, 0.0, 1.0, 256.0], bx, by, 30.0, bh, [1.0, 1.0, 1.0, pick_a]);
             let y = by + bh * (1.0 - self.hsv[2]);
             gfx.rect(bx - 8.0, y - 3.0, 46.0, 6.0, [1.0, 1.0, 1.0, pick_a]);
+        }
+        if settings.quant_notes {
+            text(gfx, "Quant Notes is on: it picks the colours.", 700.0, 640.0, 20.0, [1.0, 0.9, 0.5, 1.0], false);
+            return;
         }
         let [r0, g0, b0] = rgb_of(colour);
         text(gfx, &format!("R {:.0}  G {:.0}  B {:.0}", r0 * 255.0, g0 * 255.0, b0 * 255.0), 700.0, 640.0, 20.0, [1.0, 1.0, 1.0, 0.8 * pick_a], false);

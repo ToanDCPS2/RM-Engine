@@ -110,13 +110,22 @@ fn drum_ringed(gfx: &mut Gfx, atlas: &crate::gfx::atlas::Atlas, frame: usize, x:
     atlas.draw_centered_xf(gfx, frame, x, y, s, s, angle, [1.0, 1.0, 1.0, a]);
 }
 
+/// A camera flash with `k` of it left, as strong as its colour is solid (one
+/// without any alpha counts as solid, as in Flixel).
+fn draw_flash(gfx: &mut Gfx, c: [f32; 4], k: f32) {
+    if k > 0.0 {
+        gfx.set_transform(Affine::IDENTITY);
+        gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [c[0], c[1], c[2], k * if c[3] > 0.0 { c[3] } else { 1.0 }]);
+    }
+}
+
 /// `zoomIntoResultsScreen`'s fade to black.
 const RESULTS_FADE_SECS: f64 = 0.6;
 
 pub use crate::notestyle::NoteSkin;
 
 /// Display preferences that shape the gameplay HUD.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayPrefs {
     pub downscroll: bool,
     pub middlescroll: bool,
@@ -169,6 +178,39 @@ pub struct PlayPrefs {
     pub restart: bool,
     /// `cameraFollowPoint` carried over from the previous song of a week.
     pub camera_follow: Option<[f64; 2]>,
+}
+
+impl PlayPrefs {
+    /// The player's settings, as a song uses them.
+    pub fn of(s: &crate::settings::Settings) -> Self {
+        Self {
+            downscroll: s.downscroll,
+            middlescroll: s.middlescroll,
+            hide_opponent: s.hide_opponent_notes,
+            ghost_tapping: s.ghost_tapping,
+            time_bar: s.time_bar,
+            time_bar_length: s.time_bar_length as f32 / 100.0,
+            colored_health_bar: s.colored_health_bar,
+            stats: crate::menus::options_preview::StatShow::of(s),
+            strum_offsets: s.strum_offset,
+            note_highway: s.note_highway,
+            angled_notes: s.highway_angled_notes,
+            drum: s.drum_mode && !s.note_highway,
+            strumline_bg: s.strumline_background as f32 / 100.0,
+            note_splashes: s.note_splashes,
+            quant_notes: s.quant_notes,
+            splash_alpha: s.note_splash_opacity as f32 / 100.0,
+            video_cutscenes: s.video_cutscenes,
+            skin_override: crate::note_skins::override_style(s),
+            zoom_camera: s.zoom_camera,
+            subtitles: s.subtitles,
+            naughty: s.naughtyness,
+            skip_ms: 0.0,
+            advance_key: s.controls.keys(crate::settings::Control::CutsceneAdvance).first().map_or("?", |&k| crate::settings::key_label(k)),
+            restart: false,
+            camera_follow: None,
+        }
+    }
 }
 
 /// The decoded audio of the song being played, kept so a restart doesn't
@@ -286,6 +328,8 @@ struct Splash {
     variant: usize,
     fps: f32,
     since: f64,
+    /// The quant of the note hit (Quant Notes colours it).
+    quant: usize,
     /// A splash a script built and placed (`constructNoteSplash`).
     art: Option<SplashArt>,
 }
@@ -309,6 +353,38 @@ impl Splash {
     }
 }
 
+/// A quant's colour, for `COLOURIZE_SHADER`.
+fn quant_tint(q: usize) -> crate::gfx::shader::ShaderParams {
+    let mut p = crate::gfx::shader::ShaderParams::default();
+    p.set("col", crate::notestyle::quant_colour(q).iter().map(|v| *v as f64).collect());
+    p
+}
+
+/// Draw something with a note's own colour change (Psych's `ColorSwap`), if it has one.
+fn shift_draw(gfx: &mut Gfx, shift: Option<&[f32; 3]>, draw: impl FnOnce(&mut Gfx)) {
+    let Some((s, id)) = shift.filter(|s| **s != [0.0; 3]).and_then(|s| Some((s, gfx.shader_program(crate::gfx::builtin_shaders::HSV_SHADER, false).ok()?))) else {
+        return draw(gfx);
+    };
+    let mut p = crate::gfx::shader::ShaderParams::default();
+    for (name, v) in [("hue", s[0].fract()), ("sat", 1.0 + s[1]), ("val", 1.0 + s[2])] {
+        p.set(name, vec![v as f64]);
+    }
+    gfx.set_shader(Some((id, &p, Default::default())));
+    draw(gfx);
+    gfx.set_shader(None);
+}
+
+/// Draw something in a quant's colour (none: as it is).
+fn quant_draw(gfx: &mut Gfx, quant: Option<usize>, draw: impl FnOnce(&mut Gfx)) {
+    let Some(id) = quant.and_then(|_| gfx.shader_program(crate::gfx::builtin_shaders::COLOURIZE_SHADER, false).ok()) else {
+        return draw(gfx);
+    };
+    let params = quant_tint(quant.unwrap_or(0));
+    gfx.set_shader(Some((id, &params, Default::default())));
+    draw(gfx);
+    gfx.set_shader(None);
+}
+
 /// Each lane's note graphics and spot for the song's key count: the note
 /// style's own four, or what a note style / strumline script builds (the
 /// multikey addon's six or nine lanes).
@@ -324,6 +400,10 @@ struct Lanes {
     strum_size: (f32, f32),
     hold_scale: f32,
     hold_off: [f32; 2],
+    /// How far left of the lane's middle a note's middle is.
+    nudge: f32,
+    /// `strum.pixel_size` against the skin's own.
+    pixel: f32,
     /// The hold graphic's columns (0..1): body start, end; end cap start, end.
     hold_u: Vec<[f32; 4]>,
     /// `Strumline.getXPos` per side and lane.
@@ -434,6 +514,8 @@ pub struct Playtest {
     pub inst: Option<Pcm>,
     pub player_voices: Vec<Pcm>,
     pub opponent_voices: Vec<Pcm>,
+    /// The options menu's live preview: no scripts.
+    pub preview: bool,
     /// `minimalMode`: no stage, characters or scripts' visuals.
     pub minimal: bool,
     /// `playtestSongScripts`: run the song's own script.
@@ -598,6 +680,9 @@ pub struct PlayScene {
     /// `confirmHoldTimer` start (song ms), per receptor.
     strum_timer: [[Option<f64>; MAX_KEY_COUNT]; 2],
     covers: [[Option<Cover>; MAX_KEY_COUNT]; 2],
+    /// The quant of the last note hit in each lane: Quant Notes lights the
+    /// strumline up in its colour.
+    quant_hit: [[usize; MAX_KEY_COUNT]; 2],
     /// `Strumline.KEY_COUNT` (a multikey script may change it), and each lane's look.
     keys: usize,
     lanes: Option<Lanes>,
@@ -622,6 +707,13 @@ pub struct PlayScene {
     last_step: i64,
     /// Steps already told to scripts for each held note (side, note).
     hold_ticks: std::collections::HashMap<(usize, usize), u32>,
+    /// The player's missed or dropped trails still going by: the note, its next
+    /// step's time and its end.
+    lost_trails: Vec<(usize, f64, f64)>,
+    /// Where a Psych song's camera was headed before this frame's section, and
+    /// where that section turns it.
+    camera_was: Option<[f64; 2]>,
+    camera_next: Option<[f64; 2]>,
     /// Note keys pressed (true) and let go since the last frame, for scripts.
     key_events: Vec<(usize, bool)>,
     /// The camera was sent to a character: scripts hear about it this frame.
@@ -633,6 +725,8 @@ pub struct PlayScene {
     icon_step: i64,
     /// The next note per side to send `onNoteIncoming` for.
     incoming: [usize; 2],
+    /// Whether a side has notes that fly out of the receptors.
+    fly_outs: [bool; 2],
     last_frame: Option<Instant>,
     /// Live rating/combo popups, oldest first.
     popups: Vec<Popup>,
@@ -728,6 +822,8 @@ pub struct PlayScene {
     dialogue_cmd: Option<bool>,
     /// A camera flash a script asked for: colour, duration (s), start (song ms).
     script_flash: Option<([f32; 4], f32, f64)>,
+    /// One a script started on the game over screen: colour, length, seconds so far.
+    death_flash: Option<([f32; 4], f32, f32)>,
     /// The song's modchart (`data/modcharts/`), if it has one.
     modchart: Option<crate::modchart::Modchart>,
 }
@@ -751,7 +847,7 @@ impl PlayScene {
         practice: bool,
     ) -> Result<Self, String> {
         let playtest = PLAYTEST.with(|p| p.borrow().as_ref().map(|p| (p.song.clone(), p.inst.clone(), p.player_voices.clone(), p.opponent_voices.clone(), p.minimal)));
-        let (song_scripts, volumes) = PLAYTEST.with(|p| p.borrow().as_ref().map(|p| (p.song_scripts, p.volumes)).unwrap_or((true, None)));
+        let (song_scripts, volumes, preview) = PLAYTEST.with(|p| p.borrow().as_ref().map(|p| (p.song_scripts, p.volumes, p.preview)).unwrap_or((true, None, false)));
         let song = match &playtest {
             Some((song, ..)) => song.clone(),
             None => registry.load_song(&request.song_id).map_err(|e| e.to_string())?,
@@ -759,6 +855,8 @@ impl PlayScene {
         let var = song
             .variation_for_difficulty(&request.difficulty, Some(&request.variation))
             .ok_or_else(|| format!("{} has no {} chart", request.song_id, request.difficulty))?;
+        // With what the difficulty has of its own (cast, stage, skin, events).
+        let var = &var.for_difficulty(&request.difficulty);
         let meta = &var.metadata;
         let notes = var
             .chart
@@ -845,19 +943,28 @@ impl PlayScene {
             }
         }
         let minimal = playtest.as_ref().is_some_and(|p| p.4);
+        // A 3D stage may want this song (`stages3d/`); else it's the song's own.
+        let mut stage_id = crate::stage3d::scene::for_song(assets.root(), registry, &request.song_id, &request.difficulty, &meta.play_data.stage);
         // A minimal playtest has no stage or characters.
         let mut world = if minimal { None } else { match World::load(
             gfx,
             assets,
-            &meta.play_data.stage,
+            &stage_id,
             &chars.player,
             &chars.opponent,
             &chars.girlfriend,
         ) {
             Ok(w) => Some(w),
             Err(e) => {
-                log::warn!("stage {}: {e}", meta.play_data.stage);
-                None
+                log::warn!("stage {stage_id}: {e}");
+                // A broken 3D stage: the song's own one instead.
+                let own = &meta.play_data.stage;
+                if stage_id == *own {
+                    None
+                } else {
+                    stage_id = own.clone();
+                    World::load(gfx, assets, own, &chars.player, &chars.opponent, &chars.girlfriend).map_err(|e| log::warn!("stage {own}: {e}")).ok()
+                }
             }
         } };
 
@@ -870,9 +977,7 @@ impl PlayScene {
                 }
             }
             if w.psych {
-                for c in w.chars.iter_mut().flatten() {
-                    c.use_psych_rules();
-                }
+                w.use_psych_rules();
             }
         }
 
@@ -917,8 +1022,11 @@ impl PlayScene {
         let scripts = {
             let st = crate::scripting::HostState {
                 song_id: request.song_id.clone(),
+                // Known before the song starts: scripts time things to it as they load.
+                song_length: Some(song_length_ms),
+                preview,
                 no_song_script: !song_scripts,
-                stage_id: meta.play_data.stage.clone(),
+                stage_id: stage_id.clone(),
                 chart_meta: Some(meta.clone()),
                 is_story: request.is_story,
                 restart: prefs.restart,
@@ -933,6 +1041,9 @@ impl PlayScene {
                 advance_key: prefs.advance_key.to_owned(),
                 song_event_kinds: session.events.iter().map(|e| e.event_kind.clone()).collect(),
                 note_style_id: note_style.clone(),
+                pixel_notes: crate::notestyle::is_pixel_style(assets, &note_style),
+                strum_note_data: [side_note_data(&session.player.notes, true), side_note_data(&session.opponent.notes, false)],
+                coming: coming_notes(&session.player.notes, &session.opponent.notes),
                 chart_notes: std::rc::Rc::new(notes.to_vec()),
                 chart_events: std::rc::Rc::new(session.events.clone()),
                 scroll_speed,
@@ -1056,6 +1167,7 @@ impl PlayScene {
             strums: [[StrumAnim::Static; MAX_KEY_COUNT]; 2],
             strum_timer: [[None; MAX_KEY_COUNT]; 2],
             covers: [[None; MAX_KEY_COUNT]; 2],
+            quant_hit: [[0; MAX_KEY_COUNT]; 2],
             keys,
             lanes: None,
             precise: Vec::new(),
@@ -1070,12 +1182,16 @@ impl PlayScene {
             start_ms,
             last_step: i64::MIN,
             hold_ticks: Default::default(),
+            lost_trails: vec![],
+            camera_was: None,
+            camera_next: None,
             key_events: vec![],
             camera_moved: false,
             icons,
             health_lerp: HEALTH_STARTING,
             icon_step: i64::MIN,
             incoming: [0; 2],
+            fly_outs: [false; 2],
             last_frame: None,
             popups: Vec::new(),
             popup_combo: 0,
@@ -1125,6 +1241,7 @@ impl PlayScene {
             advance_dialogue: false,
             dialogue_cmd: None,
             script_flash: None,
+            death_flash: None,
         })
     }
 
@@ -1198,7 +1315,28 @@ impl PlayScene {
         self.scripts.go_set_follow(d.follow);
         self.death = Some(d);
         self.scripts.rm_after(gfx, self.world.as_mut(), audio, "onGameOver", &crate::scripting::event(vec![]));
+        // A video started by dying, over the game over screen (as in Psych before 1.0).
+        if let Some(key) = self.scripts.state.video_request.take().filter(|_| self.prefs.video_cutscenes) {
+            self.video_fade = None;
+            match self.open_video(&key) {
+                Ok(v) => self.video = Some(v),
+                Err(e) => log::warn!("game over video {key}: {e}"),
+            }
+        }
         true
+    }
+
+    /// A video of the song's or mod's, by its key.
+    fn open_video(&self, key: &str) -> Result<crate::video::Video, String> {
+        let file = if key.contains('.') { key.to_owned() } else { format!("{key}.mp4") };
+        let file = file.rsplit(':').next().unwrap_or(&file).trim_start_matches("videos/");
+        let path = self.scripts.assets().shared("videos").join("videos").join(file);
+        funkin_core::vfs::read(&path).map_err(|e| e.to_string()).and_then(crate::video::Video::open)
+    }
+
+    /// Drop the video over the game over screen; `false` if there's none.
+    pub fn death_skip_video(&mut self) -> bool {
+        self.video.take().is_some()
     }
 
     /// Run what the game over and its scripts asked of each other.
@@ -1253,6 +1391,9 @@ impl PlayScene {
     }
 
     pub fn death_update(&mut self, gfx: &mut Gfx, dt: f32, audio: &Audio, assets: &Assets) -> crate::game_over::DeathAction {
+        if self.video.as_mut().is_some_and(|v| v.update(dt, gfx, audio)) {
+            self.video = None;
+        }
         let (Some(d), Some(w)) = (&mut self.death, &mut self.world) else { return crate::game_over::DeathAction::None };
         let mut ctl = self.scripts.go_ctl();
         let added = self.scripts.go_added().to_vec();
@@ -1267,6 +1408,12 @@ impl PlayScene {
         self.death_pump(gfx, audio, assets, reqs);
         self.scripts.death_tick(gfx, self.world.as_mut(), audio, dt as f64);
         self.death_pump(gfx, audio, assets, Vec::new());
+        if let Some((_, _, t)) = &mut self.death_flash {
+            *t += dt;
+        }
+        if let Some((c, d)) = self.scripts.camera_flash() {
+            self.death_flash = Some((c, d, 0.0));
+        }
         action
     }
 
@@ -1295,6 +1442,14 @@ impl PlayScene {
     pub fn draw_death(&self, gfx: &mut Gfx) {
         if let (Some(d), Some(w)) = (&self.death, &self.world) {
             d.draw(gfx, w, self.scripts.go_added());
+            if let Some((c, d, t)) = self.death_flash {
+                draw_flash(gfx, c, 1.0 - t / d.max(1e-3));
+            }
+        }
+        if let Some(v) = &self.video {
+            gfx.set_transform(Affine::IDENTITY);
+            gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 1.0]);
+            v.draw(gfx);
         }
     }
 
@@ -1395,7 +1550,7 @@ impl PlayScene {
 
     /// RESET: die straight away (`PlayState`: health = HEALTH_MIN).
     pub fn reset_death(&mut self) {
-        self.reset = true;
+        self.reset |= !self.scripts.state.no_reset;
     }
 
     fn layout(&self, _skin: &NoteSkin) -> ([[Option<f32>; MAX_KEY_COUNT]; 2], [f32; 2]) {
@@ -1453,6 +1608,11 @@ impl PlayScene {
         self.strum_timer[0][dir.index()] = None;
     }
 
+    /// A Psych song's dialogue is on screen.
+    pub fn in_dialogue(&self) -> bool {
+        self.scripts.state.psych_dialogue.is_some()
+    }
+
     /// Dev-only `perform`: the keys a player would press or let go of right now
     /// (lane, pressed), skipping every `miss`th note (0: none).
     pub fn performer_keys(&self, miss: usize) -> Vec<(usize, bool)> {
@@ -1506,6 +1666,7 @@ impl PlayScene {
         self.scripts.dispatch(gfx, self.world.as_mut(), audio, "rmUnload", crate::scripting::event(vec![]));
         // Their music and sounds end with the song.
         self.scripts.stop_sounds(audio);
+        funkin_core::vfs::set_first(None);
     }
 
     /// `resume`: the pause menu closed and the song goes on.
@@ -1545,6 +1706,139 @@ impl PlayScene {
             let ev = self.note_event_ref(side, i, None);
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onNoteHoldTick", ev);
         }
+        // Each step of a trail that got away, once it's too late to hold.
+        let late = pos - funkin_core::constants::HIT_WINDOW_MS;
+        let mut gone = vec![];
+        self.lost_trails.retain_mut(|(i, next, end)| {
+            while *next < *end - step_ms * 0.5 && *next < late {
+                gone.push(*i);
+                *next += step_ms;
+            }
+            *next < *end - step_ms * 0.5
+        });
+        for i in gone {
+            let ev = self.note_event_ref(0, i, None);
+            self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onNoteHoldMiss", ev);
+        }
+    }
+
+    /// The lanes scripts added: their keys hold, their receptors light up with
+    /// hits, and where they are for the notes.
+    fn update_extra_lanes(&mut self) {
+        self.session.more_lanes = (self.keys, self.scripts.state.strum[0].extra.iter().filter(|x| x.like.is_some()).count());
+        for side in 0..2 {
+            let keys = self.keys;
+            for l in 0..self.scripts.state.strum[side].extra.len() {
+                let x = self.scripts.state.strum[side].extra[l].clone();
+                if let (0, Some(k), Some(d)) = (side, x.key, NoteDirection::from_index(keys + l)) {
+                    if self.scripts.state.keys_down.contains(&k) {
+                        self.session.player.press_key(d);
+                    } else {
+                        self.session.player.release_key(d);
+                    }
+                }
+                if let (0, Some(k), Some(d)) = (side, x.like, NoteDirection::from_index(keys + l)) {
+                    let down = self.keys_held[k] && !self.session.config.botplay;
+                    if down {
+                        self.session.player.press_key(d);
+                    } else {
+                        self.session.player.release_key(d);
+                    }
+                    // Lit for as long as its key is down, like the lane it goes with.
+                    if !self.session.config.botplay {
+                        self.strum_timer[0][keys + l] = None;
+                        let s = &mut self.strums[0][keys + l];
+                        match (down, *s) {
+                            (true, StrumAnim::Static) => *s = StrumAnim::Press,
+                            (false, _) => *s = StrumAnim::Static,
+                            _ => {}
+                        }
+                    }
+                }
+                let lit = match self.strums[side][keys + l] {
+                    StrumAnim::Confirm { since } | StrumAnim::ConfirmHold { since } => Some(since),
+                    _ => None,
+                };
+                let Some(a) = self.world.as_mut().and_then(|w| w.props.get_mut(x.sprite as usize)) else { continue };
+                if a.no_picture() {
+                    let at = [a.x, a.y, if a.visible { a.alpha } else { 0.0 }];
+                    let e = &mut self.scripts.state.strum[side].extra[l];
+                    (e.skin, e.at) = (true, at);
+                    continue;
+                }
+                if lit != x.lit {
+                    a.play(if lit.is_some() { "confirm" } else { "static" }, true, false);
+                }
+                // `centerOffsets` / `centerOrigin`: each pose about the middle of its box.
+                let (b, f) = (a.unscaled_size(), a.frame_size());
+                a.offset = Some([0, 1].map(|i| (f[i] - b[i] * a.scale[i]) / 2.0));
+                a.origin = Some([f[0] / 2.0, f[1] / 2.0]);
+                let e = &mut self.scripts.state.strum[side].extra[l];
+                e.lit = lit;
+                e.at = [a.x, a.y, if a.visible { a.alpha } else { 0.0 }];
+            }
+        }
+    }
+
+    /// A note on a lane a script added, in its own art (its top left corner on
+    /// the lane's, a Psych sheet's 0.7 size) with its trail.
+    fn draw_extra_note(&self, gfx: &mut Gfx, side: usize, idx: usize, sign: f32, px_per_ms: f32, alpha: f32) {
+        let ss = &self.scripts.state.strum[side];
+        let n = &(if side == 0 { &self.session.player } else { &self.session.opponent }).notes[idx];
+        let Some(x) = ss.extra.get(n.direction.index() - self.keys) else { return };
+        let ([lx, ly, la], pos) = (x.at, self.song_pos);
+        let shown = |art: Option<&crate::scripting::NoteArt>, end: Option<bool>| {
+            let (p, anims, play) = art?;
+            let at = self.art_atlases.get(p)?.as_ref()?;
+            let (_, prefix, fps) = anims.iter().find(|(n, ..)| end.map_or(Some(n) == play.as_ref(), |e| n.ends_with("end") == e))?;
+            let s = at.prefix(prefix);
+            let f = *s.frames.get((self.scene_time.max(0.0) * fps) as usize % s.frames.len().max(1))?;
+            let w = at.frames.first()?.frame_w;
+            Some((at, f, (w * 0.7).floor() / w))
+        };
+        let dist = |t: f64| ((t - pos) as f32) * px_per_ms;
+        if let Some(h) = n.hold.as_ref().filter(|h| h.alive && !(h.hit_note && h.missed_note) && h.full_sustain_length > 0.0 && ss.hold_visible.get(&idx).copied().unwrap_or(true)) {
+            let [ox, oy] = ss.trail_off.get(&idx).copied().unwrap_or_default().map(|o| o.unwrap_or(0.0));
+            let a = alpha * la * ss.hold_alpha.get(&idx).copied().unwrap_or(self.hold_alpha);
+            let (body, cap) = (shown(ss.trail_art.get(&idx), Some(false)), shown(ss.trail_art.get(&idx), Some(true)));
+            // From the middle of its note to where the hold ends.
+            let first = dist(n.strum_time()) + STRUMLINE_SIZE / 2.0;
+            let end = first + h.full_sustain_length as f32 * px_per_ms;
+            let last = (end - cap.map_or(0.0, |(at, f, s)| at.frames[f].h * s)).max(first);
+            // While held it's cut at the middle of an arrow.
+            let from = if h.hit_note { STRUMLINE_SIZE / 2.0 } else { f32::MIN };
+            let base = if sign < 0.0 { ly + STRUMLINE_SIZE } else { ly } + oy;
+            // From d0 to d1 along the trail: the body stretched (inside its
+            // edges, so none of the clear pixels round it), the end cut to size.
+            let mut part = |(at, f, s): (&crate::gfx::atlas::Atlas, usize, f32), d0: f32, d1: f32, body: bool| {
+                let (near, f) = (d0.max(from), &at.frames[f]);
+                if d1 <= near || a <= 0.0 {
+                    return;
+                }
+                let src = if body { [f.x, f.y + 1.0, f.w, f.h - 2.0] } else { [f.x, f.y + (near - d0) / s, f.w, f.h - (near - d0) / s] };
+                let (x0, x1) = (lx + ox, lx + ox + f.w * s);
+                let (y0, y1) = (base + sign * near, base + sign * d1);
+                gfx.quad(at.texture, src, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], [1.0, 1.0, 1.0, a]);
+            };
+            if let Some(b) = body {
+                // A little under the end, so no seam shows where they meet.
+                part(b, first, (last + 2.0).min(end), true);
+            }
+            if let Some(c) = cap {
+                part(c, last, end, false);
+            }
+        }
+        if n.has_been_hit || !ss.note_visible.get(&idx).copied().unwrap_or(true) {
+            return;
+        }
+        if let Some((at, f, s)) = shown(ss.note_art.get(&idx), None) {
+            let [ox, oy] = ss.note_off.get(&idx).copied().unwrap_or_default();
+            let [sx, sy] = ss.note_scale.get(&idx).copied().unwrap_or([s; 2]);
+            let (w, h) = (at.frames[f].frame_w * sx, at.frames[f].frame_h * sy);
+            let a = alpha * la * ss.note_alpha.get(&idx).copied().unwrap_or(1.0);
+            let y = ly + oy + ss.dy.get(&idx).copied().unwrap_or(0.0) + sign * dist(n.strum_time());
+            at.draw_centered_xf(gfx, f, lx + ox + w / 2.0, y + h / 2.0, sx, sy, ss.note_angle.get(&idx).copied().unwrap_or(0.0), [1.0, 1.0, 1.0, a]);
+        }
     }
 
     /// `Strumline.playNoteSplash` + `NoteSplash.play`: a random variant at a
@@ -1560,7 +1854,7 @@ impl PlayScene {
         }
         let variant = (self.rand() % n as u64) as usize;
         let fps = (fps0 + self.rand_int(-var, var)).max(1.0);
-        self.add_splash(sp, 0, Splash { lane, variant, fps, since: pos, art: None });
+        self.add_splash(sp, 0, Splash { lane, variant, fps, since: pos, quant: self.quant_hit[0][lane], art: None });
     }
 
     fn add_splash(&mut self, sp: &SplashSkin, side: usize, new: Splash) {
@@ -1602,7 +1896,7 @@ impl PlayScene {
                 scale: p.scale as f32,
             };
             let since = self.song_pos;
-            self.add_splash(sp, side & 1, Splash { lane: 0, variant: 0, fps, since, art: Some(art) });
+            self.add_splash(sp, side & 1, Splash { lane: 0, variant: 0, fps, since, quant: self.quant_hit[side & 1][0], art: Some(art) });
         }
     }
 
@@ -1670,22 +1964,38 @@ impl PlayScene {
     fn build_lanes(&mut self, gfx: &mut Gfx, audio: &Audio, skin: &NoteSkin) -> Lanes {
         let keys = self.keys;
         let mut ln = Lanes {
-            note_frames: (0..keys).map(|l| skin.note_frames[l % 4]).collect(),
+            note_frames: (0..MAX_KEY_COUNT).map(|l| skin.note_frames[l % 4]).collect(),
             note_h: vec![],
             note_scale: skin.note_scale,
-            statics: (0..keys).map(|l| skin.statics[l % 4].clone()).collect(),
-            presses: (0..keys).map(|l| skin.presses[l % 4].clone()).collect(),
-            confirms: (0..keys).map(|l| skin.confirms[l % 4].clone()).collect(),
+            statics: (0..MAX_KEY_COUNT).map(|l| skin.statics[l % 4].clone()).collect(),
+            presses: (0..MAX_KEY_COUNT).map(|l| skin.presses[l % 4].clone()).collect(),
+            confirms: (0..MAX_KEY_COUNT).map(|l| skin.confirms[l % 4].clone()).collect(),
             strum_scale: skin.strum_scale,
             strum_off: skin.strum_off,
             strum_size: skin.strum_size,
             hold_scale: skin.hold_scale,
             hold_off: skin.hold_off,
-            hold_u: (0..keys).map(|l| skin.hold_u[l % 4]).collect(),
+            nudge: NOTE_NUDGE,
+            pixel: 1.0,
+            hold_u: (0..MAX_KEY_COUNT).map(|l| skin.hold_u[l % 4]).collect(),
             xpos: [0, 1].map(|s| (0..keys).map(|l| l as f32 * NOTE_SPACING * self.scripts.state.strum[s].spacing).collect()),
         };
         if self.psych() {
             (ln.strum_off, ln.strum_size) = psych_box(skin.strum_off, skin.strum_size, skin.strum_art);
+        }
+        if skin.hold_pixel && self.psych() {
+            // Psych's pixel arrows and notes share their left edge, whatever
+            // their size, with the trail down the note's middle.
+            let k = Some(self.scripts.state.pixel_size / 6.0).filter(|k| *k > 0.0).unwrap_or(1.0);
+            ln.pixel = k;
+            ln.note_scale *= k;
+            ln.strum_scale *= k;
+            ln.hold_scale *= k;
+            ln.strum_size = (ln.strum_size.0 * k, ln.strum_size.1 * k);
+            ln.strum_off[0] = -RECEPTOR_INITIAL_OFFSET;
+            let w = ln.note_frames.first().and_then(|&f| skin.notes.frames.get(f)).map_or(0.0, |f| f.frame_w) * ln.note_scale;
+            ln.nudge = STRUMLINE_SIZE / 2.0 - w / 2.0;
+            ln.hold_off[0] = ln.nudge;
         }
         self.scripts.state.hold_tex = Some(skin.hold);
         let splash_size = skin.splash.as_ref().and_then(|sp| sp.atlas.frames.first()).map_or((0.0, 0.0), |f| (f.frame_w, f.frame_h));
@@ -2002,6 +2312,7 @@ impl PlayScene {
                 }
                 // Psych aims the camera again at every section, moved or not,
                 // until the song ends (a cutscene has the camera then).
+                self.camera_was.get_or_insert(w.camera.follow_point);
                 if s >= 0 && s.rem_euclid(16) == 0 && !self.song_end_held && w.refocus() {
                     self.camera_moved = true;
                 }
@@ -2024,7 +2335,8 @@ impl PlayScene {
             });
         }
         for side in 0..2 {
-            let paths: Vec<std::path::PathBuf> = self.scripts.state.strum[side].note_art.values().map(|a| a.0.clone()).filter(|p| !self.art_atlases.contains_key(p)).collect();
+            let st = &self.scripts.state.strum[side];
+            let paths: Vec<std::path::PathBuf> = st.note_art.values().chain(st.trail_art.values()).map(|a| a.0.clone()).filter(|p| !self.art_atlases.contains_key(p)).collect();
             for p in paths {
                 let at = crate::gfx::atlas::Atlas::load(gfx, &p).map_err(|e| log::warn!("note art: {e}")).ok();
                 self.art_atlases.insert(p, at);
@@ -2049,7 +2361,8 @@ impl PlayScene {
         }
         if self.quant_notes.is_none() {
             // Pixel note styles keep their own notes.
-            self.quant_notes = Some(if self.prefs.quant_notes && !skin.hold_pixel {
+            // (The player's own note skin is recoloured as it is.)
+            self.quant_notes = Some(if self.prefs.quant_notes && !skin.hold_pixel && self.prefs.skin_override.is_none() {
                 let q = crate::notestyle::psych_rgb_notes(gfx, self.scripts.assets());
                 if q.is_none() {
                     log::warn!("Quant Notes: no psych/images/noteSkins/NOTE_assets (download the game files again)");
@@ -2107,6 +2420,7 @@ impl PlayScene {
             self.lanes = Some(self.build_lanes(gfx, audio, skin));
         }
         self.apply_strum_actions(skin, &mut events);
+        self.update_extra_lanes();
         self.session.update(pos, &mut events);
         // Psych's steps, beats and sections come before that frame's notes and events.
         if self.world.as_ref().is_some_and(|w| w.psych) {
@@ -2124,6 +2438,8 @@ impl PlayScene {
                     let s = if side == Side::Player { 0 } else { 1 };
                     let lane = direction.index();
                     self.strums[s][lane] = StrumAnim::Confirm { since: pos };
+                    let line = if s == 0 { &self.session.player } else { &self.session.opponent };
+                    self.quant_hit[s][lane] = self.quant_of(line.notes[index].strum_time());
                     // A `first_hit` stage's camera bop starts with the first note.
                     // (in Psych, the opponent's first note).
                     if let Some(w) = self.world.as_mut().filter(|w| !w.psych || s == 1) {
@@ -2133,7 +2449,10 @@ impl PlayScene {
                     self.strum_timer[s][lane] = (s == 1 || botplay).then_some(pos);
                     let line = if s == 0 { &self.session.player } else { &self.session.opponent };
                     // The Note Splashes pref also hides hold covers and their end splash.
-                    if self.keys == 4 && self.prefs.note_splashes && line.notes[index].hold.as_ref().is_some_and(|h| h.full_sustain_length > 0.0) {
+                    // A trail too short to show from behind its note, or hidden by a script, gets no cover.
+                    let least = if self.world.as_ref().is_some_and(|w| w.psych) { STRUMLINE_SIZE as f64 / 2.0 / (PIXELS_PER_MS * self.scroll[s].at(pos)).abs().max(1e-3) } else { 0.0 };
+                    let shown = self.scripts.state.strum[s].hold_visible.get(&index).copied().unwrap_or(true);
+                    if self.keys == 4 && lane < 4 && self.prefs.note_splashes && shown && line.notes[index].hold.as_ref().is_some_and(|h| h.full_sustain_length > least) {
                         self.covers[s][lane] = Some(Cover { phase: CoverPhase::Start, since: pos });
                     }
                     let line = if s == 0 { &self.session.player } else { &self.session.opponent };
@@ -2159,7 +2478,8 @@ impl PlayScene {
                     ];
                     let ev = self.note_script(gfx, audio, "onNoteHit", Some((s, index)), &kind, direction, s == 0, Some(jname), &params);
                     let cancelled = ev.field("eventCanceled").is_some_and(|v| v.truthy());
-                    if s == 0 && !cancelled && ev.field("doesNotesplash").is_some_and(|v| v.truthy()) {
+                    let plain = self.scripts.state.note_flag_vals.get(&(index as u64, "noSplash".to_owned())).is_some_and(|v| v.truthy());
+                    if s == 0 && !plain && lane < self.keys && !cancelled && ev.field("doesNotesplash").is_some_and(|v| v.truthy()) {
                         let lane_v = vec![Value::Int((lane % 4) as i64)];
                         if self.scripts.strum_override(gfx, self.world.as_mut(), audio, 0, "playNoteSplash", lane_v).is_none() {
                             self.play_note_splash(skin, lane, pos);
@@ -2234,6 +2554,10 @@ impl PlayScene {
                     self.note_after(gfx, audio, "onNoteHit", &ev);
                 }
                 PlayEvent::NoteMiss { index, direction, combo_count, health_change } => {
+                    let n = &self.session.player.notes[index];
+                    if n.data.length > 0.0 {
+                        self.lost_trails.push((index, n.strum_time(), n.strum_time() + n.data.length));
+                    }
                     let kind = self.session.player.notes[index].data.kind.clone().unwrap_or_default();
                     let params = self.session.player.notes[index].data.params.clone();
                     self.event_extra = vec![
@@ -2278,6 +2602,11 @@ impl PlayScene {
                 }
                 PlayEvent::GhostMiss { direction, .. } => self.lane_event(gfx, audio, "rmGhostTap", direction.index()),
                 PlayEvent::HoldDropped { index, direction, penalized, combo_count, health_change, score_change, .. } => {
+                    let n = &self.session.player.notes[index];
+                    if n.has_been_hit {
+                        let (from, end) = (n.strum_time(), n.strum_time() + n.data.length);
+                        self.lost_trails.push((index, from + ((pos - from) / step_ms).ceil().max(0.0) * step_ms, end));
+                    }
                     self.covers[0][direction.index()] = None;
                     if penalized {
                         // onNoteHoldDrop: BF's miss animation, GF's drop; then the penalty.
@@ -2369,9 +2698,13 @@ impl PlayScene {
                     self.handle_event(i, step_ms);
                     if let Some(w) = &mut self.world {
                         if let Some((slot, c)) = self.char_swaps.remove(&i) {
-                            w.put_character(slot, c);
+                            // Already there (a script was first): it stays where it is.
+                            if !w.chars[slot].as_ref().is_some_and(|was| was.id == c.id) {
+                                w.put_character(slot, c);
+                            }
                             // Psych's bar takes the characters' colours again.
                             if w.psych {
+                                self.scripts.state.hud_bar_tint = None;
                                 self.scripts.state.hud_bar_colors = None;
                             }
                         }
@@ -2397,7 +2730,7 @@ impl PlayScene {
         let confirm_len = self.lanes.as_ref().map_or(&skin.confirms[0], |l| &l.confirms[0]).duration(ANIM_FPS) as f64 * 1000.0;
         let psych = self.world.as_ref().is_some_and(|w| w.psych);
         for side in 0..2 {
-            for lane in 0..self.keys {
+            for lane in 0..(self.keys + self.scripts.state.strum[side].extra.len()).min(MAX_KEY_COUNT) {
                 if psych {
                     // (Hits and `tick_holds` light it, the timer or the key puts it out.)
                 } else if self.hold_active(side, lane, pos) {
@@ -2478,6 +2811,14 @@ impl PlayScene {
         if !self.world.as_ref().is_some_and(|w| w.psych) {
             self.run_steps(gfx, audio);
         }
+        if let Some(w) = self.world.as_mut().filter(|w| w.psych && self.camera_moved && !w.cam_locked) {
+            // Psych eases its camera before it turns to a section's singer, and a
+            // script's `onUpdate` comes between the two: this frame goes on to
+            // where the camera was headed.
+            let (to, from) = (w.camera.follow_point, self.camera_was.take());
+            w.camera.follow_point = from.unwrap_or(to);
+            self.camera_next = from.map(|_| to);
+        }
         if let Some(w) = &mut self.world {
             if std::mem::take(&mut self.camera_moved) && !w.cam_locked {
                 if let Some(t) = ["player", "opponent", "spectator"].get(w.focus_char.max(0) as usize).filter(|_| w.focus_char >= 0) {
@@ -2486,6 +2827,9 @@ impl PlayScene {
                 }
             }
             w.update(elapsed, step_ms, holding, self.keys_held.iter().any(|&k| k));
+            if let Some(to) = self.camera_next.take() {
+                w.camera.follow_point = to;
+            }
             self.scripts.update_vis(w, &self.inst.pcm, pos);
         }
         // Scripts: the countdown and song start, then tweens, timers and `onUpdate`.
@@ -2551,6 +2895,16 @@ impl PlayScene {
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onNoteIncoming", ev);
         }
         self.apply_note_flags();
+        for (id, hold) in std::mem::take(&mut self.scripts.state.gone_notes) {
+            let line = if id >> 32 == 0 { &mut self.session.player } else { &mut self.session.opponent };
+            let Some(n) = line.notes.get_mut((id & 0xFFFF_FFFF) as usize) else { continue };
+            if !hold {
+                (n.has_been_hit, n.handled_miss, n.kept) = (true, true, false);
+            }
+            if let Some(h) = &mut n.hold {
+                (h.alive, h.handled_miss) = (false, true);
+            }
+        }
         if std::mem::take(&mut self.scripts.state.clear_notes) {
             for n in self.session.player.notes.iter_mut().chain(&mut self.session.opponent.notes) {
                 (n.has_been_hit, n.handled_miss, n.kept) = (true, true, false);
@@ -2579,6 +2933,10 @@ impl PlayScene {
         }
         if let Some(p) = self.scripts.state.pause_countdown.take() {
             self.countdown_paused = p;
+        }
+        // `song.skip_countdown`, once nothing holds the song (a cutscene plays first).
+        if self.scripts.state.countdown_started && !self.held && std::mem::take(&mut self.scripts.state.no_countdown) {
+            self.scripts.state.skip_countdown = true;
         }
         // `Countdown.skipCountdown()`: the song starts now.
         if std::mem::take(&mut self.scripts.state.skip_countdown) && self.song_pos < 0.0 {
@@ -2628,6 +2986,21 @@ impl PlayScene {
             self.icon_step = step - 1;
         }
         let from = (self.icon_step + 1).max(step - 16);
+        // Icons scripts picked by name; the bar keeps its colours.
+        for (k, slot) in self.icons.iter_mut().enumerate() {
+            let Some(name) = self.scripts.state.hud[crate::scripting::HUD_ICON_P1 + k].icon_want.take() else { continue };
+            if slot.as_ref().is_some_and(|i| i.id == name) {
+                continue;
+            }
+            let data = IconData::new(&name, 1.0, false, name.ends_with("-pixel"), [0.0; 2]);
+            let assets = self.scripts.assets();
+            if let Some(mut new) = gfx.with_scope(self.tex_mark, |g| HealthIcon::load_data(g, assets, data, k == 0)) {
+                if let Some(old) = slot.as_ref() {
+                    new.color = old.color;
+                }
+                *slot = Some(new);
+            }
+        }
         let st = &mut self.scripts.state;
         st.hud_health = self.health_lerp;
         st.score_text = if self.session.config.botplay { "Bot Play Enabled".to_owned() } else { format!("Score: {}", format_thousands(self.session.score())) };
@@ -2646,9 +3019,17 @@ impl PlayScene {
                 icon.set_offset(o);
             }
             e.face = icon.face().to_owned();
+            if e.icon != icon.id {
+                e.icon.clone_from(&icon.id);
+            }
             icon.bop_every = e.bop_every;
             icon.bop_angle = e.bop_angle;
             icon.ease_out = psych;
+            // (Before the beat, which kicks it up again.)
+            if let Some(s) = e.icon_scale.take().filter(|_| psych) {
+                icon.rescale(s);
+                e.scale = [1.0; 2];
+            }
             for s in from..=step {
                 icon.on_step(s, step_ms, None);
             }
@@ -2656,7 +3037,11 @@ impl PlayScene {
                 icon.set_face(&face);
             }
             // (Psych has no winning icon: it shows the first of a sheet's frames.)
-            icon.update(elapsed as f32, self.session.health, e.auto_update, !psych);
+            let held = e.icon_frame.take();
+            if let Some(f) = held {
+                icon.set_face(["idle", "losing", "winning"].get(f.max(0) as usize).copied().unwrap_or("idle"));
+            }
+            icon.update(elapsed as f32, self.session.health, e.auto_update && held.is_none(), !psych);
             if let Some(h) = e.size[1] {
                 icon.hold_height(h);
             }
@@ -2673,8 +3058,11 @@ impl PlayScene {
         } else if matches!(outcome, PlayOutcome::Died) {
             // `GAME_OVER`: a script may cancel the death.
             let ev = crate::scripting::event(vec![("cancelable", Value::Bool(true))]);
+            // A cutscene video goes with the player; one started by dying plays over the game over.
+            let video = self.video.take();
             self.scripts.dispatch(gfx, self.world.as_mut(), audio, "onGameOver", ev.clone());
             if ev.field("eventCanceled").is_some_and(|v| v.truthy()) {
+                self.video = video;
                 outcome = PlayOutcome::Running;
             } else {
                 self.scripts.state.game_over = true;
@@ -2912,10 +3300,7 @@ impl PlayScene {
                 }
                 if let Some((c, d, at)) = self.script_flash {
                     let k = 1.0 - ((self.song_pos - at) / 1000.0) as f32 / d.max(1e-3);
-                    if k > 0.0 {
-                        gfx.set_transform(Affine::IDENTITY);
-                        gfx.rect(0.0, 0.0, 1280.0, 720.0, [c[0], c[1], c[2], k]);
-                    }
+                    draw_flash(gfx, c, k);
                 }
                 if let Some((t, pixel)) = self.intro_fade {
                     // FlxG.camera.fade(BLACK, 1, true) after a retry.
@@ -2931,6 +3316,9 @@ impl PlayScene {
                 self.scripts.draw_fade(gfx, 0);
                 self.scripts.draw_flx_fade(gfx, 0);
                 gfx.set_transform(Affine::IDENTITY);
+                if self.scripts.state.game_fade > 0.0 {
+                    gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, self.scripts.state.game_fade]);
+                }
                 // camGame narrowed by a script (`camGame.width = 800`): black outside it.
                 if let Some([x, y, cw, ch]) = self.scripts.state.game_view {
                     let (x, y, cw, ch) = (x as f32, y as f32, cw as f32, ch as f32);
@@ -3034,6 +3422,9 @@ impl PlayScene {
 
     /// A script FlxCamera: strumlines moved onto it (in world space), then its sprites.
     fn draw_cam(&self, gfx: &mut Gfx, w: &World, cam: u64, skin: &NoteSkin) {
+        if w.extra_cam_view(cam).is_none() {
+            return;
+        }
         // A camera smaller than the screen shows only inside its rectangle.
         let rect = w.extra_cam_rect(cam);
         let filters = self.scripts.state.other_filters.get(&cam).filter(|f| !f.is_empty());
@@ -3091,6 +3482,7 @@ impl PlayScene {
             Health,
             Icon(usize),
             Stats,
+            Botplay,
             Popup,
             Strum(usize),
             Prop(usize),
@@ -3106,6 +3498,8 @@ impl PlayScene {
             (900, Item::Popup),
             (1000, Item::Strum(1)),
             (1001, Item::Strum(0)),
+            // Over the arrows, as in Psych 0.6.
+            (z(crate::scripting::HUD_BOTPLAY, 1002), Item::Botplay),
         ];
         if let Some(w) = &self.world {
             items.extend(w.props_on(1).into_iter().map(|(z, i)| (z, Item::Prop(i))));
@@ -3119,6 +3513,7 @@ impl PlayScene {
                     let [bx, by, bw, _] = hud[crate::scripting::HUD_BAR_BG].rect.get();
                     self.draw_stats(gfx, font, vcr, bx, by, bw);
                 }
+                Item::Botplay => self.draw_botplay(gfx, vcr),
                 Item::Popup => self.draw_popup(gfx, skin),
                 Item::Strum(side) if self.scripts.state.strum[side].cam < 3 => self.draw_strumline(gfx, skin, side),
                 Item::Strum(_) => {}
@@ -3134,6 +3529,11 @@ impl PlayScene {
             self.draw_drum_counter(gfx, font, vcr);
         }
         self.draw_countdown(gfx, skin);
+    }
+
+    /// Which quant a note at `ms` falls on (4th, 8th, 12th, ...).
+    fn quant_of(&self, ms: f64) -> usize {
+        crate::notestyle::quant_of(self.session.conductor.time_in_steps(ms) / 4.0, self.session.conductor.beat_length_ms())
     }
 
     /// One strumline: its background, receptors, notes and hold covers.
@@ -3568,7 +3968,13 @@ impl PlayScene {
         let sy = self.strum_y(skin) + oy;
         // `Strumline.getXPos` + the strumline's x: each lane's left edge.
         let lane_x = |cx: f32| cx - STRUMLINE_SIZE / 2.0;
-        let xs = xs.map(|l| l.map(|c| c.map(|c| c + ox)));
+        let mut xs = xs.map(|l| l.map(|c| c.map(|c| c + ox)));
+        // Lanes a script added that are the skin's own arrows: where their sprite is.
+        for (l, x) in ss.extra.iter().enumerate().filter(|(l, x)| x.skin && self.keys + l < MAX_KEY_COUNT) {
+            xs[side][self.keys + l] = Some(x.at[0] - RECEPTOR_INITIAL_OFFSET - ln.strum_off[0] + STRUMLINE_SIZE / 2.0);
+        }
+        let skin_lane = |lane: usize| lane.checked_sub(self.keys).and_then(|l| ss.extra.get(l)).filter(|x| x.skin).map(|x| [x.at[1] - sy - ln.strum_off[1], x.at[2]]);
+        let lanes = (self.keys + ss.extra.len()).min(MAX_KEY_COUNT);
 
         // Strumline backgrounds (`Strumline.background`, 16 px padding).
         // Options > Note Highway: the player's board, and the opponent's
@@ -3623,6 +4029,8 @@ impl PlayScene {
         let lying = warp.map(|w| crate::gfx::Warp { billboard: false, grid: 4, ..w });
         let upright = if self.prefs.angled_notes { warp.map(|w| crate::gfx::Warp { billboard: false, grid: 4, lean: 0.75, ..w }) } else { warp };
         gfx.set_warp(upright);
+        // Quant Notes (pixel note styles keep their own colours).
+        let quant = self.prefs.quant_notes && !skin.hold_pixel;
 
         {
             let line = if side == 0 {
@@ -3635,7 +4043,7 @@ impl PlayScene {
             // Receptors.
             let strums_on = ss.part_visible[crate::scripting::SG_STRUMS];
             let strum_scale = ss.scale.unwrap_or([ln.strum_scale; 2]);
-            for lane in 0..self.keys {
+            for lane in 0..lanes {
                 let Some(cx) = xs[side][lane] else { continue };
                 if !strums_on || !ss.lane_visible[lane] || ghost {
                     continue;
@@ -3644,7 +4052,10 @@ impl PlayScene {
                 let ul = user_lane(lane);
                 lo = [lo[0] + ul[0], lo[1] + ul[1]];
                 let mut la = sa * ss.lane_alpha[lane] * ss.part_alpha[crate::scripting::SG_STRUMS];
-                if !self.restart && !self.scripts.state.skip_strum_intro {
+                if let Some([dy, a]) = skin_lane(lane) {
+                    la *= a;
+                    lo[1] += dy;
+                } else if !self.restart && !self.scripts.state.skip_strum_intro {
                     let (fa, fy) = self.arrow_intro(lane);
                     la *= fa;
                     lo[1] += fy;
@@ -3659,7 +4070,18 @@ impl PlayScene {
                 if let Some(f) = anim.frame_at(t, ANIM_FPS, false) {
                     let [scx, scy] = ss.lane_scale[lane].unwrap_or(strum_scale).map(|v| v * ss.lane_zoom[lane]);
                     let lf = ss.lane_fit[lane];
-                    skin.strum.draw_centered_xf(gfx, f, lane_x(cx) + receptor_dx + lo[0] + lf[0], receptor_cy + lo[1] + lf[1], scx, scy, ss.lane_angle[lane], [1.0, 1.0, 1.0, la]);
+                    // Quant Notes: lit in the colour of the note it hit.
+                    let lit = quant && !matches!(self.strums[side][lane], StrumAnim::Static);
+                    quant_draw(gfx, lit.then_some(self.quant_hit[side][lane]), |gfx| {
+                        skin.strum.draw_centered_xf(gfx, f, lane_x(cx) + receptor_dx + lo[0] + lf[0], receptor_cy + lo[1] + lf[1], scx, scy, ss.lane_angle[lane], [1.0, 1.0, 1.0, la]);
+                    });
+                }
+            }
+
+            // Lanes a script added.
+            for x in ss.extra.iter().filter(|x| strums_on && !ghost && !x.skin) {
+                if let Some(a) = self.world.as_ref().and_then(|w| w.props.get(x.sprite as usize)) {
+                    a.draw_alpha(gfx, &funkin_core::camera::GameCamera::new(1.0, VIEW_W as f64, VIEW_H as f64), sa);
                 }
             }
 
@@ -3675,7 +4097,14 @@ impl PlayScene {
             for (i, n) in line.notes[start..].iter().enumerate().take_while(|(_, n)| n.strum_time() <= horizon) {
                 let idx = start + i;
                 let lane = n.direction.index();
+                if lane >= self.keys && lane - self.keys < ss.extra.len() && !ss.extra[lane - self.keys].skin {
+                    self.draw_extra_note(gfx, side, idx, sign, px_per_ms, sa * ss.part_alpha[crate::scripting::SG_NOTES]);
+                    continue;
+                }
                 if lane >= ln.note_frames.len() {
+                    continue;
+                }
+                if n.flags.flies_out {
                     continue;
                 }
                 let hold_w = hold_tex_w * (ln.hold_u[lane][1] - ln.hold_u[lane][0]) * ln.hold_scale;
@@ -3684,6 +4113,15 @@ impl PlayScene {
                 let sa = if ss.notes_fade { sa * ss.lane_alpha[lane] } else { sa };
                 let ul = user_lane(lane);
                 let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
+                let (sa, sy) = skin_lane(lane).map_or((sa, sy), |[dy, a]| (sa * a, sy + dy));
+                // A lane a script turned round (the note highway keeps its one way).
+                let sign = match ss.lane_down[lane] {
+                    Some(down) if warp.is_none() => if down { -1.0 } else { 1.0 },
+                    _ => sign,
+                };
+                // A speed of its own; under nothing, it comes from the other side.
+                let own = ss.note_speed.get(&idx).copied().unwrap_or(1.0);
+                let (sign, px_per_ms) = (if own < 0.0 { -sign } else { sign }, px_per_ms * own.abs());
                 let dist = |t: f64| ((t - pos) as f32) * px_per_ms;
                 let vw = match self.vwoosh_cut {
                     Some(cut) if n.strum_time() <= cut => sign * vwoosh_in(self.scene_time - (VWOOSH_DELAY_MS / 1000.0) as f32),
@@ -3696,19 +4134,8 @@ impl PlayScene {
                     if h.alive && !dropped && ss.part_visible[crate::scripting::SG_HOLDS] && ss.hold_visible.get(&idx).copied().unwrap_or(true) {
                         let end_t = n.strum_time() + h.full_sustain_length;
                         let near = if h.hit_note { dist(n.strum_time()).max(0.0) } else { dist(n.strum_time()) };
-                        let far = if skin.hold_stretch || (psych && !skin.hold_pixel) {
-                            // Psych's trail is a piece per step, and the last one
-                            // (the end) keeps its own height: it stops short.
-                            let c = &self.session.conductor;
-                            let len = c.time_in_steps(end_t) - c.time_in_steps(n.strum_time());
-                            let pieces = len.round();
-                            let [_, _, cv0, cv1] = skin.hold_v[lane % 4];
-                            // (The end of Psych's own notes: 64 pixels, at 0.7.)
-                            let end_h = if skin.hold_stretch { (cv1 - cv0) * gfx.texture_size(skin.hold).1 * ln.hold_scale } else { 44.8 };
-                            if pieces < 1.0 { near } else { dist(n.strum_time() + h.full_sustain_length * (pieces - 1.0) / len) + end_h }
-                        } else {
-                            dist(end_t)
-                        };
+                        // Every song's trails end where the hold does.
+                        let far = dist(end_t);
                         if far > near {
                             // Strumline: y = strum.y - INITIAL_OFFSET + noteY + STRUMLINE_SIZE / 2
                             // (the trail's near end), drawn at minus the style's offsets.
@@ -3724,13 +4151,16 @@ impl PlayScene {
                                 let note_w = skin.notes.frames[ln.note_frames[lane]].frame_w * ss.note_scale.get(&idx).map_or(ln.note_scale, |s| s[0]);
                                 x += ox - (note_w - hold_w * wide) / 2.0;
                             }
-                            let near_y = near_y + oy.unwrap_or(0.0);
+                            // What a script moved past the receptor is cut there while it's
+                            // held (the opponent's, always).
+                            let oy = oy.unwrap_or(0.0);
+                            let cut = if h.hit_note || (psych && side == 1) { (-near - sign * oy).clamp(0.0, far - near) } else { 0.0 };
+                            let (near_y, long) = (near_y + oy + sign * cut, far - near - cut);
                             let a = sa * ss.hold_alpha.get(&idx).copied().unwrap_or(self.hold_alpha) * ss.part_alpha[crate::scripting::SG_HOLDS];
                             // Quant Notes: the trail in its note's colour.
                             let mut quant_params = crate::gfx::shader::ShaderParams::default();
-                            let quant_shader = if self.quant_notes.as_ref().is_some_and(|q| q.is_some()) {
-                                let c = crate::notestyle::quant_colour(crate::notestyle::quant_of(self.session.conductor.time_in_steps(n.strum_time()) / 4.0, self.session.conductor.beat_length_ms()));
-                                quant_params.set("col", c.iter().map(|v| *v as f64).collect());
+                            let quant_shader = if quant {
+                                quant_params = quant_tint(self.quant_of(n.strum_time()));
                                 gfx.shader_program(crate::gfx::builtin_shaders::COLOURIZE_SHADER, false).ok()
                             } else {
                                 None
@@ -3742,10 +4172,10 @@ impl PlayScene {
                             if warp.is_some() {
                                 // A trail lies on the highway: every corner projected.
                                 gfx.set_warp(lying);
-                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a, wide);
+                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, long, sign, a, wide);
                                 gfx.set_warp(upright);
                             } else {
-                                draw_hold(gfx, hold_skin, ln, lane, x, near_y, far - near, sign, a, wide);
+                                shift_draw(gfx, ss.note_shift.get(&idx).filter(|_| quant_shader.is_none()), |gfx| draw_hold(gfx, hold_skin, ln, lane, x, near_y, long, sign, a, wide));
                             }
                             if quant_shader.is_some() {
                                 gfx.set_shader(None);
@@ -3755,13 +4185,16 @@ impl PlayScene {
                 }
                 if (!n.has_been_hit || n.kept) && ss.part_visible[crate::scripting::SG_NOTES] && ss.note_visible.get(&idx).copied().unwrap_or(true) {
                     // NoteSprite: centred on the lane minus NUDGE, top at strum.y - INITIAL_OFFSET + noteY.
-                    let y = sy - RECEPTOR_INITIAL_OFFSET + sign * dist(n.strum_time()) + ln.note_h[lane] / 2.0 + ss.dy.get(&idx).copied().unwrap_or(0.0) + vw;
+                    let [nox, noy] = ss.note_off.get(&idx).copied().unwrap_or_default();
+                    let y = noy + sy - RECEPTOR_INITIAL_OFFSET + sign * dist(n.strum_time()) + ln.note_h[lane] / 2.0 + ss.dy.get(&idx).copied().unwrap_or(0.0) + vw;
                     let x = match ss.note_x.get(&idx) {
                         // A script's x is the sprite's left edge (hitbox at the skin's scale).
                         Some(&x) => x + skin.notes.frames[ln.note_frames[lane]].frame_w * ln.note_scale / 2.0,
-                        None => cx - NOTE_NUDGE,
+                        None => cx - ln.nudge + nox,
                     };
                     let [nsx, nsy] = ss.note_scale.get(&idx).copied().unwrap_or([ln.note_scale; 2]);
+                    let [fx, fy] = ss.note_flip.get(&idx).copied().unwrap_or_default();
+                    let (nsx, nsy) = (if fx { -nsx } else { nsx }, if fy { -nsy } else { nsy });
                     let angle = ss.note_angle.get(&idx).copied().unwrap_or(0.0);
                     let a = sa * ss.note_alpha.get(&idx).copied().unwrap_or(1.0) * ss.part_alpha[crate::scripting::SG_NOTES];
                     let hurt = (n.data.kind() == Some(HURT_NOTE)).then(|| self.hurt_notes.as_ref().and_then(|h| h.as_ref())).flatten();
@@ -3778,17 +4211,24 @@ impl PlayScene {
                             if shader.is_some() {
                                 gfx.set_shader(None);
                             }
-                        } else if let Some((atlas, f)) = ss.note_art.get(&idx).and_then(|(p, anims, play)| {
+                        } else if let Some((atlas, f, by)) = ss.note_art.get(&idx).and_then(|(p, anims, play)| {
                             let at = self.art_atlases.get(p)?.as_ref()?;
-                            let prefix = &anims.iter().find(|(n, _)| Some(n) == play.as_ref())?.1;
-                            Some((at, *at.prefix(prefix).frames.first()?))
+                            if anims.is_empty() {
+                                // Laid out from the corner, as Psych does: a bigger picture reaches further right and down.
+                                let f = *at.prefix(["purple0", "blue0", "green0", "red0"][lane % 4]).frames.first()?;
+                                let (new, own) = (&at.frames[f], &skin.notes.frames[ln.note_frames[lane]]);
+                                return Some((at, f, [(new.frame_w - own.frame_w) * ln.note_scale / 2.0, (new.frame_h - own.frame_h) * ln.note_scale / 2.0]));
+                            }
+                            let prefix = &anims.iter().find(|(n, ..)| Some(n) == play.as_ref())?.1;
+                            Some((at, *at.prefix(prefix).frames.first()?, [0.0; 2]))
                         }) {
+                            let (x, y) = (x + by[0], y + by[1]);
                             atlas.draw_centered_xf(gfx, f, x, y, nsx, nsy, angle, [1.0, 1.0, 1.0, a]);
                         } else if let Some(ks) = n.data.kind().and_then(|k| self.kind_skins.as_ref()?.get(k)) {
-                            let k = ks.note_scale / ln.note_scale.max(0.01);
+                            let k = ks.note_scale / ln.note_scale.max(0.01) * if ks.hold_pixel { ln.pixel } else { 1.0 };
                             ks.notes.draw_centered_xf(gfx, ks.note_frames[lane % 4], x, y, nsx * k, nsy * k, angle, [1.0, 1.0, 1.0, a]);
                         } else if let Some((atlas, dirs)) = self.quant_notes.as_ref().and_then(|q| q.as_ref()) {
-                            let pal = crate::notestyle::quant_palette(crate::notestyle::quant_of(self.session.conductor.time_in_steps(n.strum_time()) / 4.0, self.session.conductor.beat_length_ms()));
+                            let pal = crate::notestyle::quant_palette(self.quant_of(n.strum_time()));
                             let mut params = crate::gfx::shader::ShaderParams::default();
                             for (name, c) in ["rCol", "gCol", "bCol"].iter().zip(pal) {
                                 params.set(name, c.iter().map(|v| *v as f64).collect());
@@ -3804,11 +4244,20 @@ impl PlayScene {
                                 gfx.set_shader(None);
                             }
                         } else {
-                            skin.notes.draw_centered_xf(gfx, ln.note_frames[lane], x, y, nsx, nsy, angle, [1.0, 1.0, 1.0, a]);
+                            let shift = ss.note_shift.get(&idx).filter(|_| !quant);
+                            shift_draw(gfx, shift, |gfx| {
+                                quant_draw(gfx, quant.then(|| self.quant_of(n.strum_time())), |gfx| {
+                                    skin.notes.draw_centered_xf(gfx, ln.note_frames[lane], x, y, nsx, nsy, angle, [1.0, 1.0, 1.0, a]);
+                                });
+                            });
                         }
                     }
                 }
             }
+        }
+
+        if self.fly_outs[side] && warp.is_none() {
+            self.draw_fly_outs(gfx, skin, ln, side, &xs[side], sy, sign, side_alpha[side], px_per_ms);
         }
 
         // Covers and splashes stand up off the highway.
@@ -3837,7 +4286,9 @@ impl PlayScene {
                 let x = lane_x(cx) + STRUMLINE_SIZE / 2.0 - w / 2.0 + skin.cover_off[0] * s - 12.0;
                 let y = sy + RECEPTOR_INITIAL_OFFSET + STRUMLINE_SIZE / 2.0 + skin.cover_off[1] * s - 96.0;
                 let fade = if ss.notes_fade { ss.lane_alpha[lane] } else { 1.0 };
-                atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, self.prefs.splash_alpha * side_alpha[side] * fade]);
+                quant_draw(gfx, quant.then_some(self.quant_hit[side][lane]), |gfx| {
+                    atlas.draw(gfx, f, x, y, s, [1.0, 1.0, 1.0, self.prefs.splash_alpha * side_alpha[side] * fade]);
+                });
             }
         }
 
@@ -3879,7 +4330,9 @@ impl PlayScene {
                     }
                     _ => (dx, dy),
                 };
-                sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * side_alpha[side]]);
+                quant_draw(gfx, quant.then_some(p.quant), |gfx| {
+                    sp.atlas.draw(gfx, f, dx, dy, s, [1.0, 1.0, 1.0, sp.alpha * self.prefs.splash_alpha * side_alpha[side]]);
+                });
             }
             gfx.set_blend(crate::gfx::Blend::Normal);
         }
@@ -3899,6 +4352,8 @@ impl PlayScene {
     /// `PlayState.instance.health = x` from a script.
     /// Psych's per-note gameplay fields scripts set on notes (`ignoreNote`, ...).
     fn apply_note_flags(&mut self) {
+        // (note, whose side it goes to)
+        let mut moved: Vec<(usize, usize, usize)> = vec![];
         for (id, field, v) in std::mem::take(&mut self.scripts.state.note_flag_sets) {
             let (side, idx) = ((id >> 32) as usize & 1, (id & 0xFFFF_FFFF) as usize);
             let line = if side == 0 { &mut self.session.player } else { &mut self.session.opponent };
@@ -3912,10 +4367,132 @@ impl PlayScene {
                 "noAnimation" => f.no_animation = v.truthy(),
                 "noMissAnimation" => f.no_miss_animation = v.truthy(),
                 "blockHit" => f.blocked = v.truthy(),
+                "lane" => {
+                    if let Some(d) = NoteDirection::from_index(v.i().max(0) as usize) {
+                        n.direction = d;
+                    }
+                }
+                // A script judged it itself: hit, with nothing scored.
+                "hit" if v.truthy() && !n.has_been_hit && !n.has_missed => {
+                    let lane = n.direction.index();
+                    line.hit_note(idx, self.song_pos);
+                    // (On a lane a script added, that's what lights it.)
+                    if lane >= self.keys && lane < self.keys + self.scripts.state.strum[side].extra.len() {
+                        self.strums[side][lane] = StrumAnim::Confirm { since: self.song_pos };
+                        self.strum_timer[side][lane] = Some(self.song_pos);
+                    }
+                }
+                "fliesOut" => {
+                    f.flies_out = v.truthy();
+                    self.fly_outs[side] |= f.flies_out;
+                }
                 "gfNote" => f.spectator = Some(v.truthy()),
+                "kind" => {
+                    // (Psych: an alt note stays one, whatever type it's given after.)
+                    if n.data.kind() == Some("alt") && self.world.as_ref().is_some_and(|w| w.psych) {
+                        self.scripts.state.note_flag_vals.entry((id, "animSuffix".to_owned())).or_insert_with(|| Value::str("-alt"));
+                    }
+                    n.data.kind = Some(v.to_string()).filter(|k| !v.is_null() && !k.is_empty());
+                }
+                "player" => moved.push((side, idx, usize::from(!v.truthy()))),
                 _ => {}
             }
         }
+        moved.retain(|m| m.0 != m.2);
+        if !moved.is_empty() || self.scripts.state.made_notes.iter().any(|m| m.added) {
+            self.rebuild_notes(moved);
+        }
+    }
+
+    /// Take in the notes scripts made and the ones they gave to the other side:
+    /// every note gets its number again, and what's kept by number follows.
+    fn rebuild_notes(&mut self, moved: Vec<(usize, usize, usize)>) {
+        use std::collections::HashMap;
+        let to: HashMap<(usize, usize), usize> = moved.into_iter().map(|(s, i, t)| ((s, i), t)).collect();
+        let came = self.incoming;
+        // (its number before, the note), per side.
+        let mut sides: [Vec<(Option<u64>, funkin_core::play::PlayNote)>; 2] = [vec![], vec![]];
+        for side in 0..2 {
+            let line = if side == 0 { &mut self.session.player } else { &mut self.session.opponent };
+            for (i, mut n) in std::mem::take(&mut line.notes).into_iter().enumerate() {
+                let t = to.get(&(side, i)).copied().unwrap_or(side);
+                if t != side {
+                    n.data.data = n.data.data.rem_euclid(4) + 4 * t as i32;
+                }
+                sides[t].push((Some((side as u64) << 32 | i as u64), n));
+            }
+        }
+        let st = &mut self.scripts.state;
+        let mut lanes: Vec<(u64, usize)> = vec![];
+        let mut flags = vec![];
+        for (k, m) in st.made_notes.iter_mut().enumerate().filter(|(_, m)| m.added) {
+            let side = usize::from(!m.player);
+            let data = funkin_core::song::SongNoteData { time: m.time_ms, data: (m.lane % 4 + 4 * side) as i32, length: m.length_ms, kind: m.kind.clone(), params: vec![] };
+            let f = note_flags(&data);
+            let mut n = funkin_core::play::PlayNote::new(data, f);
+            n.direction = NoteDirection::from_index(m.lane).unwrap_or(n.direction);
+            let id = 1 << 32 | (crate::scripting::MADE_NOTE + k as u64);
+            lanes.push((id, m.lane));
+            flags.extend(std::mem::take(&mut m.flags).into_iter().map(|(f, v)| (id, f, v)));
+            sides[side].push((Some(id), n));
+        }
+        let mut ids: HashMap<u64, u64> = HashMap::new();
+        for (side, mut l) in sides.into_iter().enumerate() {
+            l.sort_by(|a, b| a.1.strum_time().total_cmp(&b.1.strum_time()));
+            for (i, (old, _)) in l.iter().enumerate() {
+                if let Some(old) = old {
+                    ids.insert(*old, (side as u64) << 32 | i as u64);
+                }
+            }
+            // The last that already came into view, where it is now.
+            self.incoming[side] = l.iter().rposition(|(old, _)| old.is_some_and(|o| (o & 0xFFFF_FFFF) < came[(o >> 32) as usize & 1] as u64)).map_or(0, |i| i + 1);
+            let line = if side == 0 { &mut self.session.player } else { &mut self.session.opponent };
+            line.replace_notes(l.into_iter().map(|(_, n)| n).collect());
+        }
+        let now = |id: u64| ids.get(&id).copied();
+        st.note_flag_vals = std::mem::take(&mut st.note_flag_vals).into_iter().filter(|((_, f), _)| f != "player").filter_map(|((id, f), v)| Some(((now(id)?, f), v))).collect();
+        for (id, lane) in lanes {
+            if let Some(id) = now(id).filter(|_| lane >= 4) {
+                st.note_flag_vals.insert((id, "lane".into()), Value::Int(lane as i64));
+            }
+        }
+        for (id, f, v) in flags {
+            if let Some(id) = now(id) {
+                st.note_flag_vals.insert((id, f.clone()), v.clone());
+                st.note_flag_sets.push((id, f, v));
+            }
+        }
+        st.note_info = std::mem::take(&mut st.note_info).into_iter().filter_map(|(id, v)| Some((now(id)?, v))).collect();
+        st.note_ratings = std::mem::take(&mut st.note_ratings).into_iter().filter_map(|(id, v)| Some((now(id)?, v))).collect();
+        macro_rules! follow {
+            ($($f:ident),*) => {$({
+                let mut new = [HashMap::new(), HashMap::new()];
+                for side in 0..2 {
+                    for (i, v) in std::mem::take(&mut st.strum[side].$f) {
+                        if let Some(id) = now((side as u64) << 32 | i as u64) {
+                            new[(id >> 32) as usize].insert((id & 0xFFFF_FFFF) as usize, v);
+                        }
+                    }
+                }
+                let [a, b] = new;
+                (st.strum[0].$f, st.strum[1].$f) = (a, b);
+            })*};
+        }
+        follow!(note_x, note_scale, note_alpha, note_angle, note_visible, note_art, note_flip, note_off, note_speed, note_shift, hold_x, hold_alpha, hold_visible, trail_art, trail_off, trail_scale, hit_health);
+        self.hold_ticks = std::mem::take(&mut self.hold_ticks)
+            .into_iter()
+            .filter_map(|((s, i), v)| now((s as u64) << 32 | i as u64).map(|id| (((id >> 32) as usize, (id & 0xFFFF_FFFF) as usize), v)))
+            .collect();
+        self.lost_trails = std::mem::take(&mut self.lost_trails).into_iter().filter_map(|(i, a, b)| now(i as u64).filter(|id| id >> 32 == 0).map(|id| (id as usize, a, b))).collect();
+        // (Kept as empty places, so the numbers scripts still hold stay right.)
+        for m in st.made_notes.iter_mut().filter(|m| m.added) {
+            m.added = false;
+        }
+        let incoming = self.incoming;
+        st.coming = coming_notes(&self.session.player.notes, &self.session.opponent.notes);
+        st.coming.retain(|(id, _)| (id & 0xFFFF_FFFF) as usize >= incoming[(id >> 32) as usize & 1]);
+        self.session.tallies.total_notes = self.session.player.notes.iter().filter(|n| n.flags.scoreable).count() as u32;
+        self.build_strum_note_data();
     }
 
     fn take_script_health(&mut self) {
@@ -3931,6 +4508,11 @@ impl PlayScene {
             (t.sick, t.good, t.bad, t.shit) = (s, g, b, x);
         }
         self.scripts.state.song_score = self.session.song_score;
+        if let Some(c) = self.scripts.state.combo_set.take() {
+            let t = &mut self.session.tallies;
+            t.combo = c;
+            t.max_combo = t.max_combo.max(c);
+        }
         self.scripts.state.tallies = self.session.tallies;
     }
 
@@ -4062,7 +4644,8 @@ impl PlayScene {
 
     /// `PlayState.mayPauseGame` (a script's cutscene may forbid pausing).
     pub fn may_pause(&self) -> bool {
-        !self.scripts.state.no_pause
+        // (Psych has no pause until the countdown starts: a script's own screen may be up.)
+        !self.scripts.state.no_pause && !(self.held && self.psych())
     }
 
     /// `CUTSCENE_ADVANCE` during a conversation.
@@ -4112,18 +4695,40 @@ impl PlayScene {
     fn build_side_note_data(&mut self, side: usize) {
         {
             let line = if side == 0 { &self.session.player } else { &self.session.opponent };
-            let list: Vec<funkin_script::Value> = line
-                .notes
-                .iter()
-                .map(|n| {
-                    let kind = n.data.kind.clone().unwrap_or_default();
-                    let ev = crate::scripting::note_event_params(&kind, n.direction.index(), side == 0, None, &n.data.params);
-                    let d = ev.field("note").and_then(|p| p.field("noteData")).unwrap_or(funkin_script::Value::Null);
-                    fill_note_data(&d, n);
-                    d
-                })
-                .collect();
-            self.scripts.state.strum_note_data[side] = funkin_script::Value::array(list);
+            self.scripts.state.strum_note_data[side] = side_note_data(&line.notes, side == 0);
+        }
+    }
+
+    /// The notes that fly away from the receptors (`note.flies_out`), from the
+    /// moment each is hit until it's off the screen.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fly_outs(&self, gfx: &mut Gfx, skin: &NoteSkin, ln: &Lanes, side: usize, xs: &[Option<f32>; MAX_KEY_COUNT], sy: f32, sign: f32, sa: f32, px_per_ms: f32) {
+        let ss = &self.scripts.state.strum[side];
+        let line = if side == 0 { &self.session.player } else { &self.session.opponent };
+        let pos = self.song_pos;
+        let quant = self.prefs.quant_notes && !skin.hold_pixel;
+        for n in line.notes.iter().take_while(|n| n.strum_time() <= pos).filter(|n| n.flags.flies_out) {
+            let lane = n.direction.index();
+            // (A held one is let go of from its start: its end comes last, with the arrow.)
+            let end = n.strum_time() + n.hold.as_ref().map_or(0.0, |h| h.full_sustain_length);
+            let gone = |t: f64| (pos - t) as f32 * px_per_ms;
+            let (near, far) = (gone(end), gone(n.strum_time()));
+            let Some(cx) = xs.get(lane).copied().flatten().filter(|_| lane < ln.note_frames.len() && near < VIEW_H + 200.0) else { continue };
+            let [fx, fy] = if ss.notes_follow { [ss.lane_off[lane][0] + ss.lane_fit[lane][0], ss.lane_off[lane][1] + ss.lane_fit[lane][1]] } else { [0.0, 0.0] };
+            let ul = self.prefs.strum_offsets.lanes[side].get(lane).copied().unwrap_or([0.0; 2]);
+            let (cx, sy) = (cx + fx + ul[0], sy + fy + ul[1]);
+            let sign = ss.lane_down[lane].map_or(sign, |down| if down { -1.0 } else { 1.0 });
+            let a = if ss.notes_fade { sa * ss.lane_alpha[lane] } else { sa };
+            quant_draw(gfx, quant.then(|| self.quant_of(n.strum_time())), |gfx| {
+                if end > n.strum_time() {
+                    let y = sy - RECEPTOR_INITIAL_OFFSET + sign * near.max(0.0) + STRUMLINE_SIZE / 2.0 - ln.hold_off[1];
+                    draw_hold(gfx, skin, ln, lane, cx - ln.hold_off[0], y, far - near.max(0.0), sign, a * self.hold_alpha, 1.0);
+                }
+                if near >= 0.0 {
+                    let y = sy - RECEPTOR_INITIAL_OFFSET + sign * near + ln.note_h[lane] / 2.0;
+                    skin.notes.draw_centered_xf(gfx, ln.note_frames[lane], cx - ln.nudge, y, ln.note_scale, ln.note_scale, 0.0, [1.0, 1.0, 1.0, a]);
+                }
+            });
         }
     }
 
@@ -4137,13 +4742,14 @@ impl PlayScene {
         let sign = if self.prefs.downscroll { -1.0 } else { 1.0 };
         let sy = self.strum_y(skin);
         let Some(ln) = self.lanes.take() else { return vec![] };
-        let keys = self.keys.min(ln.note_frames.len()).max(1);
+        let keys = self.keys.max(1);
         self.scripts.state.may_hit = self.session.player.notes_may_hit(pos);
         self.scripts.state.may_ghost_tap = self.session.player.may_ghost_tap(pos);
         let (rw, rh) = ln.strum_size;
         let lane_x = |cx: f32| cx - STRUMLINE_SIZE / 2.0;
         let hold_tex_w = gfx.texture_size(skin.hold).0;
         let mut incoming = vec![];
+        let psych = self.psych();
         for side in 0..2 {
             let line = if side == 0 { &self.session.player } else { &self.session.opponent };
             let st = &mut self.scripts.state.strum[side];
@@ -4154,6 +4760,12 @@ impl PlayScene {
             st.width = cxs[keys - 1] - cxs[0] + STRUMLINE_SIZE;
             st.height = rh;
             st.skin_scale = [ln.strum_scale, ln.note_scale];
+            st.trail_from = Some(if skin.hold_pixel && psych {
+                30.0
+            } else {
+                let note_w = ln.note_frames.first().and_then(|&f| skin.notes.frames.get(f)).map_or(0.0, |f| f.frame_w) * ln.note_scale;
+                (note_w - hold_tex_w * (ln.hold_u[0][1] - ln.hold_u[0][0]) * ln.hold_scale) / 2.0
+            });
             st.downscroll = self.prefs.downscroll;
             st.speed = self.scroll[side].at(pos) as f32;
             for lane in 0..keys {
@@ -4175,19 +4787,26 @@ impl PlayScene {
             let start = line.cursor().min(line.notes.partition_point(|n| n.strum_time() < pos - 1000.0));
             let (ox, oy) = (st.off[0], st.off[1]);
             for (idx, n) in line.notes.iter().enumerate().skip(start).take_while(|(_, n)| n.strum_time() <= horizon) {
-                let lane = n.direction.index();
+                let real = n.direction.index();
+                let extra = real.checked_sub(keys).and_then(|l| st.extra.get(l)).map(|x| {
+                    let [ax, ay, a] = x.at;
+                    if x.skin { [ax - RECEPTOR_INITIAL_OFFSET - ln.strum_off[0], ay - ln.strum_off[1], a] } else { x.at }
+                });
+                // (A lane a script added is measured as an arrow's.)
+                let lane = if extra.is_some() { real % keys } else { real };
                 if lane >= ln.note_frames.len() {
                     continue;
                 }
                 let hold_w = hold_tex_w * (ln.hold_u[lane][1] - ln.hold_u[lane][0]) * ln.hold_scale;
-                let cx = cxs[lane];
+                let (cx, sy) = extra.map_or((cxs[lane], sy), |[x, y, _]| (x + STRUMLINE_SIZE / 2.0, y));
+                let sign = st.lane_down[lane].map_or(sign, |down| if down { -1.0 } else { 1.0 });
                 let dist = ((n.strum_time() - pos) as f32) * px_per_ms;
                 let f = &skin.notes.frames[ln.note_frames[lane]];
                 let (w, h) = (f.frame_w * ln.note_scale, f.frame_h * ln.note_scale);
                 let mut v = NoteView {
                     idx,
-                    dir: lane,
-                    x: cx - NOTE_NUDGE - w / 2.0 + ox,
+                    dir: real,
+                    x: cx - ln.nudge - w / 2.0 + ox,
                     y: sy - RECEPTOR_INITIAL_OFFSET + sign * dist + oy,
                     w,
                     h,
@@ -4215,6 +4834,8 @@ impl PlayScene {
                 }
                 if idx >= self.incoming[side] {
                     self.incoming[side] = idx + 1;
+                    let id = (side as u64) << 32 | idx as u64;
+                    self.scripts.state.coming.retain(|(i, _)| *i != id);
                     if !n.has_been_hit {
                         incoming.push((side, idx));
                     }
@@ -4331,12 +4952,9 @@ fn update_cutscene(&mut self, gfx: &mut Gfx, audio: &Audio, elapsed: f64) {
     }
     if let Some(key) = self.scripts.state.video_request.take() {
         self.video_key = Some(key.clone());
-        let file = if key.contains('.') { key.clone() } else { format!("{key}.mp4") };
-        let file = file.rsplit(':').next().unwrap_or(&file).trim_start_matches("videos/").to_owned();
-        let path = self.scripts.assets().shared("videos").join("videos").join(&file);
         self.video = None;
         self.video_fade = None;
-        match funkin_core::vfs::read(&path).map_err(|e| e.to_string()).and_then(crate::video::Video::open) {
+        match self.open_video(&key) {
             Ok(v) => {
                 self.video = Some(v);
                 self.scripts.state.video_playing = true;
@@ -4344,7 +4962,7 @@ fn update_cutscene(&mut self, gfx: &mut Gfx, audio: &Audio, elapsed: f64) {
             }
             Err(e) => {
                 // As when a video can't play in the original: finish at once.
-                log::warn!("cutscene {file}: {e}");
+                log::warn!("cutscene {key}: {e}");
                 self.scripts.state.video_finish = true;
             }
         }
@@ -4495,6 +5113,26 @@ fn draw_time_bar(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>) {
     }
 }
 
+/// Psych's `botplayTxt`: 480 wide in the middle, under the time bar (over it in
+/// downscroll) as in 0.6 and 0.7, fading in and out while botplay is on.
+fn draw_botplay(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>) {
+    let hud = &self.scripts.state.hud;
+    let e = &hud[crate::scripting::HUD_BOTPLAY];
+    let Some(v) = e.font.as_deref().or(vcr) else { return };
+    if !self.psych() || !self.session.config.botplay || !e.visible || e.removed {
+        return;
+    }
+    let y = e.pos[1].unwrap_or(if self.prefs.downscroll { VIEW_H - 114.0 } else { 83.0 });
+    let (x, w, size) = (e.pos[0].unwrap_or(400.0), 480.0, 32.0 * e.scale[1]);
+    let lines: Vec<String> = e.text.as_deref().unwrap_or("BOTPLAY").split('\n').flat_map(|l| crate::menus::mods::wrap(gfx, v, l, size, w)).collect();
+    e.rect.set([x, y, w, v.text_height(size, lines.len().max(1))]);
+    let alpha = (1.0 - (self.scene_time * std::f32::consts::PI).sin()).clamp(0.0, 1.0) * e.alpha;
+    for (i, l) in lines.iter().enumerate() {
+        let lx = (x + (w - v.width(gfx, l, size)) / 2.0).floor();
+        crate::menus::options::draw_outlined_alpha(gfx, v, l, lx, y + i as f32 * v.line_height(size), size, 1.25, alpha);
+    }
+}
+
 /// The stats line under the health bar and the judgement counter, as the HUD
 /// options set them. Only the score: the base game's spot at the bar's right.
 fn draw_stats(&self, gfx: &mut Gfx, font: &Font, vcr: Option<&TtfFont>, bx: f32, by: f32, bw: f32) {
@@ -4592,8 +5230,11 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
             draw_bg(gfx);
         }
         if bar.visible && !bar.removed {
-            // Colored Health Bar: the opponent's colour on the left, the player's on the right.
-            let (empty, fill) = if let Some(c) = self.scripts.state.hud_bar_colors {
+            // Colored Health Bar: the opponent's colour on the left, the player's on the
+            // right, or the two a script picked. Off, it's red and green for mods too.
+            let (empty, fill) = if let Some(c) = self.scripts.state.hud_bar_tint {
+                (c, c)
+            } else if let Some(c) = self.scripts.state.hud_bar_colors.filter(|_| colored) {
                 c
             } else if colored {
                 let color = |i: usize| self.icons[i].as_ref().map(|c| c.color).unwrap_or([161.0 / 255.0; 3]);
@@ -4602,11 +5243,23 @@ fn draw_hud(&self, gfx: &mut Gfx, skin: &NoteSkin, font: &Font, vcr: Option<&Ttf
             } else {
                 ([1.0, 0.0, 0.0], [0.4, 1.0, 0.2])
             };
-            gfx.rect(fx, fy, fw, fh, [empty[0], empty[1], empty[2], bar.alpha]);
+            let st = &self.scripts.state;
+            let low = if st.hud_bar_tint.is_none() && st.hud_bar_colors.is_some() && colored { st.hud_bar_low } else { [None; 2] };
+            // One side, fading to `low` at the bottom.
+            let side = |gfx: &mut Gfx, x: f32, w: f32, c: [f32; 3], low: Option<[f32; 3]>| {
+                let Some(l) = low else { return gfx.rect(x, fy, w, fh, [c[0], c[1], c[2], bar.alpha]) };
+                let n = fh.round().max(1.0);
+                for i in 0..n as usize {
+                    let t = i as f32 / (n - 1.0).max(1.0);
+                    let m = |k: usize| c[k] + (l[k] - c[k]) * t;
+                    gfx.rect(x, fy + i as f32 * fh / n, w, fh / n, [m(0), m(1), m(2), bar.alpha]);
+                }
+            };
+            side(gfx, fx, fw, empty, low[0]);
             let green = ((frac * 100.0).floor() * fw / 100.0).round();
             // A flipped bar (`healthBar.flipX`): the player's side fills from the left.
             let gx = if bar.flip == Some(true) { fx } else { fx + fw - green };
-            gfx.rect(gx, fy, green, fh, [fill[0], fill[1], fill[2], bar.alpha]);
+            side(gfx, gx, green, fill, low[1]);
         }
         if bg_front {
             draw_bg(gfx);
@@ -4626,10 +5279,15 @@ fn draw_icon(&self, gfx: &mut Gfx, k: usize) {
     let [ix, iw] = hud[crate::scripting::HUD_BAR].drawn_x.get().unwrap_or([ix, iw]);
     let e = &hud[crate::scripting::HUD_ICON_P1 + k];
     let mut r = icon.place(ix, iy, iw, self.health_lerp, self.world.as_ref().is_some_and(|w| w.psych));
+    // In a song from Psych, scripts read and set the spot Psych has for it, which
+    // the icon is drawn around.
+    let spot = self.world.as_ref().is_some_and(|w| w.psych).then(|| icon.psych_spot(ix, iy, iw, self.health_lerp));
+    let from = spot.map_or([0.0; 2], |p| [r[0] - p[0], r[1] - p[1]]);
+    e.icon_at.set(spot);
     // A script's position sticks while `autoUpdate` is off.
     if !e.auto_update || e.pos.iter().any(Option::is_some) {
-        r[0] = e.pos[0].unwrap_or(r[0]);
-        r[1] = e.pos[1].unwrap_or(r[1]);
+        r[0] = e.pos[0].map_or(r[0], |x| x + from[0]);
+        r[1] = e.pos[1].map_or(r[1], |y| y + from[1]);
     }
     e.rect.set(r);
     if e.visible && !e.removed && e.alpha > 0.0 {
@@ -4768,6 +5426,7 @@ fn seed_places(st: &mut crate::scripting::HostState, assets: &Assets, style: &st
     let psych = strum_x == PSYCH_STRUM_X;
     if let Some((off, size, art, scale)) = crate::notestyle::receptor_box(assets, style) {
         let (off, size) = if psych { psych_box(off, size, art) } else { (off, size) };
+        let off = if psych && st.pixel_notes { [-RECEPTOR_INITIAL_OFFSET, off[1]] } else { off };
         let sy = strum_y_of(p, psych, off, size);
         let (xs, _) = lane_layout(p, 4, strum_x, &|_, i| i as f32 * NOTE_SPACING);
         for (side, s) in st.strum.iter_mut().enumerate() {
@@ -4787,6 +5446,7 @@ fn seed_places(st: &mut crate::scripting::HostState, assets: &Assets, style: &st
     let w = (VIEW_W * p.time_bar_length).floor();
     st.hud[crate::scripting::HUD_TIME_BAR].rect.set([((VIEW_W - w) / 2.0).floor(), text_y + 10.0, w, 19.0]);
     st.hud[crate::scripting::HUD_TIME_TEXT].rect.set([(VIEW_W - 400.0) / 2.0, text_y, 400.0, 40.0]);
+    st.hud[crate::scripting::HUD_BOTPLAY].rect.set([400.0, if p.downscroll { VIEW_H - 114.0 } else { 83.0 }, 480.0, 40.0]);
 }
 
 impl PlayScene {
@@ -4899,7 +5559,8 @@ fn sung_by_gf(kind: &str, params: &[funkin_core::song::NoteParamData]) -> bool {
 }
 
 /// The base game's song events, and whether each sets `processOldEvents`.
-const BUILTIN_EVENTS: [(&str, bool); 13] = [
+const BUILTIN_EVENTS: [(&str, bool); 14] = [
+("stage.lights", true),
 ("AddCameraZoom", false),
 ("AltIdleAnimation", true),
 ("Alt Idle Animation", true),
@@ -4989,14 +5650,147 @@ fn seed_hud(hud: &[crate::scripting::HudElem], gfx: &Gfx, bar_tex: TexId, downsc
     for (k, icon) in icons.iter().enumerate() {
         if let Some(icon) = icon {
             hud[HUD_ICON_P1 + k].rect.set(icon.place(bar[0], bar[1], bar[2], health, psych));
+            hud[HUD_ICON_P1 + k].icon_at.set(psych.then(|| icon.psych_spot(bar[0], bar[1], bar[2], health)));
         }
     }
 }
 
 /// A note's chart data as scripts read it (`noteData.time` / `length` / `data`).
+/// A strumline's notes as `SongNoteData`.
+fn side_note_data(notes: &[funkin_core::play::PlayNote], player: bool) -> Value {
+    Value::array(
+        notes
+            .iter()
+            .map(|n| {
+                let kind = n.data.kind.clone().unwrap_or_default();
+                let ev = crate::scripting::note_event_params(&kind, n.direction.index(), player, None, &n.data.params);
+                let d = ev.field("note").and_then(|p| p.field("noteData")).unwrap_or(Value::Null);
+                fill_note_data(&d, n);
+                d
+            })
+            .collect(),
+    )
+}
+
+/// Every note by its time, a hold's trail right after it (`strum.coming`).
+/// Notes at the same time go by strumline and lane.
+fn coming_notes(player: &[funkin_core::play::PlayNote], opponent: &[funkin_core::play::PlayNote]) -> Vec<(u64, bool)> {
+    let mut all: Vec<(f64, u64, bool)> = [player, opponent]
+        .iter()
+        .enumerate()
+        .flat_map(|(side, l)| l.iter().enumerate().map(move |(i, n)| ((n.strum_time() * 100.0).round(), (side as u64) << 32 | i as u64, n.hold.is_some() && n.data.length > 0.0)))
+        .collect();
+    let lane = |id: u64| [player, opponent][(id >> 32) as usize][(id & 0xFFFF_FFFF) as usize].direction.index();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1 >> 32, lane(a.1)).cmp(&(b.1 >> 32, lane(b.1)))));
+    all.into_iter().flat_map(|(_, id, hold)| std::iter::once((id, false)).chain(hold.then_some((id, true)))).collect()
+}
+
 fn fill_note_data(d: &funkin_script::Value, n: &funkin_core::play::PlayNote) {
     d.set_field("length", funkin_script::Value::Float(n.data.length));
     d.set_field("time", funkin_script::Value::Float(n.strum_time()));
     // The chart's own column: multikey scripts tell the sides apart by `data / KEY_COUNT`.
     d.set_field("data", funkin_script::Value::Int(n.data.data as i64));
+}
+
+/// The options menu's live preview (`menus::options_preview`): this same song
+/// code, playing by itself in a corner of the menu.
+impl PlayScene {
+    /// Look at `focus` (world space) and take over the stats of the run it replaces.
+    pub(crate) fn preview_begin(&mut self, focus: Option<[f64; 2]>, subtitle: &str, tallies: funkin_core::scoring::Tallies, score: f64, health: f64) {
+        if let (Some(w), Some(p)) = (&mut self.world, focus) {
+            w.camera.follow_point = p;
+            w.camera.snap();
+        }
+        if let Some(w) = &mut self.world {
+            w.camera.bops_started = true;
+        }
+        if self.prefs.subtitles && !subtitle.is_empty() {
+            self.subtitles = vec![Subtitle { start: 0.0, end: f64::MAX, text: subtitle.to_owned() }];
+        }
+        self.preview_stats(tallies, score, health);
+        self.health_lerp = health;
+    }
+
+    pub(crate) fn preview_stats(&mut self, tallies: funkin_core::scoring::Tallies, score: f64, health: f64) {
+        self.popup_combo = tallies.combo;
+        self.session.tallies = tallies;
+        self.session.song_score = score;
+        self.session.health = health;
+    }
+
+    pub(crate) fn preview_state(&self) -> (funkin_core::scoring::Tallies, f64, f64) {
+        (self.session.tallies.clone(), self.session.song_score, self.session.health)
+    }
+
+    /// When the note `performer_keys` wants pressed in `lane` is due.
+    pub(crate) fn preview_due(&self, lane: usize) -> Option<f64> {
+        let line = &self.session.player;
+        line.notes.iter().skip(line.cursor()).find(|n| n.direction.index() == lane && !n.has_been_hit && !n.has_missed).map(|n| n.strum_time())
+    }
+
+    /// A stray press now is one Ghost Tapping forgives (none of the player's
+    /// notes are on screen).
+    pub(crate) fn preview_stray(&self) -> bool {
+        self.session.player.may_ghost_tap(self.song_pos)
+    }
+
+    /// Where the stats line is.
+    pub(crate) fn preview_stats_y(&self) -> f32 {
+        self.scripts.state.hud[crate::scripting::HUD_BAR_BG].rect.get()[1] + 30.0
+    }
+
+    /// The middle of the player and the opponent (world space).
+    pub(crate) fn preview_focus(&self) -> Option<[f64; 2]> {
+        let w = self.world.as_ref()?;
+        let [a, b] = [0, 1].map(|i| w.chars[i].as_ref().map(|c| c.focus));
+        let (a, b) = (a?, b?);
+        Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0 + 40.0])
+    }
+
+    fn tune(p: &mut PlayPrefs, new: &PlayPrefs) {
+        p.strumline_bg = new.strumline_bg;
+        p.splash_alpha = new.splash_alpha;
+        p.note_splashes = new.note_splashes;
+        p.colored_health_bar = new.colored_health_bar;
+        p.stats = new.stats;
+        p.zoom_camera = new.zoom_camera;
+        p.time_bar_length = new.time_bar_length;
+        p.angled_notes = new.angled_notes;
+        p.hide_opponent = new.hide_opponent;
+        p.ghost_tapping = new.ghost_tapping;
+        p.strum_offsets = new.strum_offsets;
+    }
+
+    /// Go from the options `asked` for to `new`: those that only change how
+    /// things are drawn take effect as they are. False: the song needs setting
+    /// up again.
+    pub(crate) fn preview_tune(&mut self, asked: &PlayPrefs, new: &PlayPrefs) -> bool {
+        let old = self.prefs.clone();
+        Self::tune(&mut self.prefs, new);
+        let mut same = asked.clone();
+        Self::tune(&mut same, new);
+        self.session.config.ghost_tapping = new.ghost_tapping;
+        if let Some(w) = &mut self.world {
+            w.zoom_camera = new.zoom_camera;
+        }
+        if old.note_splashes && !new.note_splashes {
+            self.splashes = [vec![], vec![]];
+            self.covers = [[None; MAX_KEY_COUNT]; 2];
+        }
+        same == *new
+    }
+
+    /// Where a receptor is drawn (x, y, w, h); Drum Mode: the drum's target.
+    pub(crate) fn preview_receptor(&self, side: usize, lane: usize) -> [f32; 4] {
+        if self.prefs.drum {
+            let cy = if self.prefs.downscroll { VIEW_H - DRUM_Y } else { DRUM_Y };
+            return [DRUM_TARGET_X - DRUM_H / 2.0, cy - DRUM_H / 2.0, DRUM_H, DRUM_H];
+        }
+        let st = &self.scripts.state.strum[side];
+        let [x, y, w, h] = st.receptors[lane];
+        let [ox, oy] = self.prefs.strum_offsets.lane(side, lane);
+        // (Its frame is bigger than the arrow.)
+        let s = STRUMLINE_SIZE;
+        [x + ox + (w - s) / 2.0, y + oy + (h - s) / 2.0, s, s]
+    }
 }

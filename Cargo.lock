@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-assets"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bzip2",
  "cab",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "log",
  "semver",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "funkin-script"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "log",
  "mixtape",
@@ -1676,7 +1676,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hx2tape"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "funkin-script",
  "mixtape",
@@ -2133,7 +2133,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lua2tape"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "hx2tape",
  "mixtape",
@@ -2251,11 +2251,11 @@ dependencies = [
 
 [[package]]
 name = "mixtape"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "mixtape-api"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "rm-engine"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -3851,7 +3851,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
+ "symphonia-bundle-mp3",
  "symphonia-codec-aac",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-mp3"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4872dd6bb56bf5eac799e3e957aa1981086c3e613b27e0ac23b176054f7c57ed"
+dependencies = [
+ "lazy_static",
+ "log",
  "symphonia-core",
  "symphonia-metadata",
 ]

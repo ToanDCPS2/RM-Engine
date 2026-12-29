@@ -16,6 +16,8 @@ pub enum DebugAction {
     ChartEditor,
     CharacterEditor,
     StageEditor,
+    Stage3dEditor,
+    Char3dEditor,
     ModchartEditor,
     DialogueEditor,
 }
@@ -35,7 +37,7 @@ impl DebugMenu {
     pub fn new(gfx: &mut Gfx, assets: &Assets) -> Self {
         Self {
             // (name, available)
-            items: vec![("CHART EDITOR", true), ("CHARACTER EDITOR", true), ("STAGE EDITOR", true), ("MODCHART EDITOR", true), ("DIALOGUE EDITOR", true)],
+            items: vec![("CHART EDITOR", true), ("CHARACTER EDITOR", true), ("STAGE EDITOR", true), ("3D STAGE EDITOR", true), ("3D CHARACTER EDITOR", true), ("MODCHART EDITOR", true), ("DIALOGUE EDITOR", true)],
             selected: 0,
             bg: assets.texture(gfx, "menuDesat").ok(),
             scroll: assets.sound("scrollMenu"),
@@ -68,6 +70,8 @@ impl DebugMenu {
                     ("CHART EDITOR", true) => DebugAction::ChartEditor,
                     ("CHARACTER EDITOR", true) => DebugAction::CharacterEditor,
                     ("STAGE EDITOR", true) => DebugAction::StageEditor,
+                    ("3D STAGE EDITOR", true) => DebugAction::Stage3dEditor,
+                    ("3D CHARACTER EDITOR", true) => DebugAction::Char3dEditor,
                     ("MODCHART EDITOR", true) => DebugAction::ModchartEditor,
                     ("DIALOGUE EDITOR", true) => DebugAction::DialogueEditor,
                     _ => DebugAction::None,

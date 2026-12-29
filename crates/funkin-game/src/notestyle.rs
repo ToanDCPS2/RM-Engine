@@ -166,6 +166,11 @@ fn arrow_size(style: &Style, frames: &[crate::gfx::atlas::Frame], size: (f32, f3
     frames.iter().find(|f| f.name.starts_with(prefix)).map_or(size, |f| (f.w * scale, f.h * scale))
 }
 
+/// Whether note style `id` is pixel art.
+pub fn is_pixel_style(a: &Assets, id: &str) -> bool {
+    Style::load(a, id, 0).is_some_and(|s| s.is_pixel("holdNote") || s.is_pixel("note"))
+}
+
 /// Note style `id`'s receptors without loading its pictures: offsets,
 /// hitbox, arrow size and note / receptor scale.
 pub fn receptor_box(a: &Assets, id: &str) -> Option<([f32; 2], (f32, f32), (f32, f32), [f32; 2])> {

@@ -1,0 +1,6 @@
+Boyfriend
+Made in RM Engine's 3D character editor. It uses work by:
+
+bf fnf by samuel.lopes (lvia.taveira on Sketchfab)
+  CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: made bigger, and given bones and animations for RM Engine.
+  https://sketchfab.com/3d-models/bf-fnf-b5d86a31de2f492ea6e0572843152bc2

@@ -18,6 +18,7 @@
 pub(crate) mod chart;
 pub(crate) mod character;
 pub(crate) mod hscript;
+pub mod loose;
 mod lua;
 pub(crate) mod menus;
 mod settings;
@@ -90,6 +91,8 @@ pub struct Outcome {
     pub scripts: usize,
     /// What it was converted from ("Psych Engine", "V-Slice").
     pub from: &'static str,
+    /// The mod's own mistakes found (the report lists them).
+    pub mod_bugs: usize,
     /// Lines of `conversion-report.txt` worth showing.
     pub notes: Vec<String>,
 }
@@ -326,6 +329,8 @@ pub(crate) struct Ctx<'a> {
     /// Characters whose sprite is one of Psych's own base-game sheets that the
     /// V-Slice game no longer has: the base game's own character stands in.
     pub stand_ins: HashMap<String, &'static str>,
+    /// The Freeplay album for songs that don't come with one.
+    pub album: &'static str,
     /// Files made for the RM mod directly (converted scripts), at their RM place.
     pub rm_writes: Vec<(String, Vec<u8>)>,
 }
@@ -479,8 +484,15 @@ pub(crate) fn base_alias(id: &str) -> Option<&'static str> {
 
 /// Convert the Psych mod at `src` into a new mod folder next to it.
 pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outcome, String> {
+    convert_with_album(src, base, "psych-mod", progress)
+}
+
+fn convert_with_album(src: &Path, base: &Path, album: &'static str, progress: &Progress) -> Result<Outcome, String> {
     let parent = src.parent().ok_or("the mod has no parent folder")?;
     let folder = src.file_name().map(|f| f.to_string_lossy().into_owned()).ok_or("bad mod folder")?;
+    if let Some(assets) = (!is_psych_mod(src)).then(|| loose::find(src)).flatten() {
+        return convert_loose(&assets, parent, &folder, base, progress);
+    }
     let pack = read_json(&src.join("pack.json"));
     let title = pack.as_ref().and_then(|p| p.get("name")).map(text).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| folder.clone());
     let mut dst_name = format!("{folder} (RM Engine)");
@@ -507,6 +519,7 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
         lua_camera: false,
         copied_events: Default::default(),
         stand_ins: HashMap::new(),
+        album,
         rm_writes: vec![],
     };
     let result = run(&mut ctx, pack.as_ref(), progress).and_then(|mut outcome| {
@@ -534,6 +547,33 @@ pub fn convert_mod(src: &Path, base: &Path, progress: &Progress) -> Result<Outco
     });
     let _ = fs::remove_dir_all(&tmp);
     result
+}
+
+/// Convert a mod made of files to copy over the game's own.
+fn convert_loose(assets: &Path, parent: &Path, folder: &str, base: &Path, progress: &Progress) -> Result<Outcome, String> {
+    let work = parent.join(format!(".{folder}.assets"));
+    let _ = fs::remove_dir_all(&work);
+    let done = (|| {
+        progress.set("Taking out what the mod uses");
+        let laid = work.join(folder);
+        let notes = loose::lay_out(assets, folder, &laid)?;
+        let mut o = convert_with_album(&laid, base, "fnf-mod", progress)?;
+        let report = o.dir.join("conversion-report.txt");
+        let text = fs::read_to_string(&report).unwrap_or_default().replacen("the Psych Engine mod", "the copy-over mod", 1);
+        write_text(&report, &format!("{text}\nMade new, next to the game's own:\n{}", notes.iter().map(|n| format!("  - {n}\n")).collect::<String>()))?;
+        o.notes.extend(notes);
+        let mut dst = parent.join(format!("{folder} (RM Engine)"));
+        let mut n = 2;
+        while dst.exists() {
+            dst = parent.join(format!("{folder} (RM Engine {n})"));
+            n += 1;
+        }
+        fs::rename(&o.dir, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        o.dir = dst;
+        Ok(o)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    done
 }
 
 fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outcome, String> {
@@ -575,6 +615,13 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         progress.tick();
     }
 
+    // P-Slice's albums, which are V-Slice's own files.
+    let albums = "ui/freeplay/albums";
+    for (id, path) in json_files(&src.join("registry").join(albums)) {
+        copy_file(&path, &ctx.out.join("data").join(albums).join(format!("{id}.json")))?;
+        ctx.note("Songs", format!("the Freeplay album {id}, from the mod"));
+    }
+
     // Weeks first: they give song names and difficulties.
     progress.set("Reading weeks");
     let mut week_data = vec![];
@@ -612,10 +659,6 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
                         real_case(name, &character_names);
                     }
                     real_case(&mut c.stage, &stage_names);
-                }
-                let (r, who) = (&s.reference, |c: &chart::PsychChart| (c.player1.clone(), c.player2.clone(), c.gf.clone(), c.stage.clone()));
-                if let Some((d, _)) = s.charts.iter().find(|(_, c)| who(c) != who(r)) {
-                    ctx.note("Songs", format!("{id}: \"{d}\" has other characters or another stage than the rest; the song keeps one set for all difficulties"));
                 }
                 songs.push(s);
             }
@@ -661,7 +704,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     for s in &songs {
         let r = &s.reference;
         // Characters a Change Character event brings in, by the slot they take.
-        for (_, name, v1, v2) in r.events.iter().chain(s.events.iter().flat_map(|e| e.events.iter())) {
+        for (_, name, v1, v2) in s.charts.iter().flat_map(|(_, c)| c.events.iter()).chain(s.events.iter().flat_map(|e| e.events.iter())) {
             if name == "Change Character" && !v2.trim().is_empty() {
                 let role = [Role::Player, Role::Opponent, Role::Girlfriend][chart::change_character_slot(v1)];
                 *roles.entry(v2.trim().to_owned()).or_default().entry(role).or_default() += 1;
@@ -670,6 +713,14 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         for (c, role) in [(&r.player1, Role::Player), (&r.player2, Role::Opponent), (&r.gf, Role::Girlfriend), (&r.game_over[0], Role::Player)] {
             if let Some(c) = c {
                 *roles.entry(c.clone()).or_default().entry(role).or_default() += 1;
+            }
+        }
+        // Characters only some difficulties have.
+        for (_, d) in &s.charts {
+            for (c, was, role) in [(&d.player1, &r.player1, Role::Player), (&d.player2, &r.player2, Role::Opponent), (&d.gf, &r.gf, Role::Girlfriend)] {
+                if let Some(c) = c.as_ref().filter(|_| c != was) {
+                    *roles.entry(c.clone()).or_default().entry(role).or_default() += 1;
+                }
             }
         }
     }
@@ -736,17 +787,20 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
     progress.set("Converting songs");
     let mut converted_songs = vec![];
     for s in &songs {
-        let mut char_id = |c: &Option<String>, role: Role| resolve_character(ctx, c.as_deref(), role);
-        let player = char_id(&s.reference.player1, Role::Player);
-        let opponent = char_id(&s.reference.player2, Role::Opponent);
-        let gf = char_id(&s.reference.gf, Role::Girlfriend);
-        let (stage_id, pixel) = match s.reference.stage.as_deref() {
-            Some(st) if stage_ids.contains_key(st) => (st.to_owned(), pixel_stages.contains(st)),
-            other => {
-                let (id, px) = stage::base_stage(other.unwrap_or("stage"));
-                (id.to_owned(), px)
-            }
+        let mut set = |c: &chart::PsychChart| {
+            let mut char_id = |c: &Option<String>, role: Role| resolve_character(ctx, c.as_deref(), role);
+            let who = [char_id(&c.player1, Role::Player), char_id(&c.gf, Role::Girlfriend), char_id(&c.player2, Role::Opponent)];
+            let (stage, pixel) = match c.stage.as_deref() {
+                Some(st) if stage_ids.contains_key(st) => (st.to_owned(), pixel_stages.contains(st)),
+                other => {
+                    let (id, px) = stage::base_stage(other.unwrap_or("stage"));
+                    (id.to_owned(), px)
+                }
+            };
+            (who, stage, pixel)
         };
+        let ([player, gf, opponent], stage_id, pixel) = set(&s.reference);
+        let sets = s.charts.iter().map(|(d, c)| (d.clone(), set(c))).map(|(d, (who, stage, px))| (d, who, stage, px)).collect();
         // The chart's name when it's the same song better written: a week may
         // only have the folder's (`safety-lullaby`), and scripts go by the chart's.
         let own = s.reference.name.trim();
@@ -755,7 +809,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
             if song_path(own) == song_path(w) && plain(w) && !plain(own) { own } else { w }
         });
         let diffs = song_diffs.get(&s.id).cloned();
-        match chart::write_song(ctx, s, display, diffs, [&player, &gf, &opponent], &stage_id, pixel) {
+        match chart::write_song(ctx, s, display, diffs, [&player, &gf, &opponent], &stage_id, pixel, sets) {
             Ok(()) => converted_songs.push(s.id.clone()),
             Err(e) => ctx.note("Skipped", format!("song {}: {e}", s.id)),
         }
@@ -829,6 +883,7 @@ fn run(ctx: &mut Ctx, pack: Option<&Value>, progress: &Progress) -> Result<Outco
         characters: ctx.characters.len(),
         stages: stage_ids.len(),
         weeks: levels,
+        mod_bugs: ctx.report.get(MOD_BUGS).map_or(0, |l| l.len()),
         scripts,
         from: "Psych Engine",
         notes: ctx.report.iter().flat_map(|(k, v)| v.iter().map(move |l| format!("{k}: {l}"))).collect(),
@@ -865,6 +920,9 @@ pub(crate) fn resolve_character(ctx: &mut Ctx, id: Option<&str>, role: Role) -> 
     fallback.to_owned()
 }
 
+/// The report's list of the mod's own mistakes, which aren't worked around.
+pub(crate) const MOD_BUGS: &str = "Original mod issues (these need an update from the mod's developer)";
+
 fn write_report(ctx: &Ctx, o: &Outcome) -> Result<(), String> {
     let mut s = format!(
         "Converted from the Psych Engine mod \"{}\" by RM Engine.\n\n{} songs, {} characters, {} stages, {} story weeks, {} Lua scripts.\n\n\
@@ -874,7 +932,9 @@ fn write_report(ctx: &Ctx, o: &Outcome) -> Result<(), String> {
          are left as comments in the scripts.\n",
         ctx.title, o.songs, o.characters, o.stages, o.weeks, o.scripts
     );
-    for (section, lines) in &ctx.report {
+    // The mod's own mistakes first.
+    let own = ctx.report.get_key_value(MOD_BUGS);
+    for (section, lines) in own.into_iter().chain(ctx.report.iter().filter(|r| *r.0 != MOD_BUGS)) {
         s.push_str(&format!("\n{section}:\n"));
         for l in lines {
             s.push_str(&format!("  - {l}\n"));

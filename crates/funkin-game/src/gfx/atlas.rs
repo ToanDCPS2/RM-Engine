@@ -124,7 +124,12 @@ impl Atlas {
 
     /// Frames for `addByIndices(prefix, indices)`: the frame whose number after
     /// `prefix` equals each index.
+    /// With no prefix, the sheet's frames by their place in it (`animation.add`).
     pub fn indices(&self, prefix: &str, indices: &[i32]) -> Anim {
+        if prefix.is_empty() {
+            let frames = indices.iter().filter_map(|&i| usize::try_from(i).ok().filter(|&i| i < self.frames.len())).collect();
+            return Anim { frames };
+        }
         let numbered: Vec<(i32, usize)> = (0..self.frames.len())
             .filter_map(|i| {
                 let rest = self.frames[i].name.strip_prefix(prefix)?;

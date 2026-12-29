@@ -8,9 +8,9 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -21,6 +21,34 @@ pub struct Pcm {
     pub rate: u32,
 }
 
+/// The Vorbis pages of an Ogg file that starts with something else (a video
+/// saved as a sound), or `None` when it's plain sound.
+fn vorbis_only(b: &[u8]) -> Option<Vec<u8>> {
+    // (start, header, end, serial number)
+    let page = |at: usize| {
+        let h = b.get(at..at + 27).filter(|h| h.starts_with(b"OggS"))?;
+        let sizes = b.get(at + 27..at + 27 + h[26] as usize)?;
+        let body = at + 27 + sizes.len();
+        let end = body + sizes.iter().map(|&s| s as usize).sum::<usize>();
+        (end <= b.len()).then(|| (body, end, [h[14], h[15], h[16], h[17]]))
+    };
+    let vorbis = |body: usize| b[body..].starts_with(b"\x01vorbis");
+    if page(0).is_none_or(|p| vorbis(p.0)) {
+        return None;
+    }
+    let (mut at, mut serial, mut out) = (0, None, Vec::new());
+    while let Some((body, end, id)) = page(at) {
+        if serial.is_none() && vorbis(body) {
+            serial = Some(id);
+        }
+        if serial == Some(id) {
+            out.extend_from_slice(&b[at..end]);
+        }
+        at = end;
+    }
+    serial.map(|_| out)
+}
+
 impl Pcm {
     pub fn frames(&self) -> usize {
         self.samples.len() / 2
@@ -29,14 +57,52 @@ impl Pcm {
         self.frames() as f64 / self.rate as f64 * 1000.0
     }
 
-    /// Decode an OGG Vorbis file.
+    /// Decode an OGG Vorbis or MP3 file.
     pub fn load_ogg(path: &Path) -> Result<Self, String> {
         let bytes = funkin_core::vfs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_ogg_bytes(bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Decode OGG Vorbis bytes (a chart file's audio).
+    /// Decode MP3 bytes, without the silence the format puts round a track.
+    fn from_mp3_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        use symphonia::core::{audio::SampleBuffer, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+        let err = |e: symphonia::core::errors::Error| format!("MP3: {e}");
+        let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+        let options = FormatOptions { enable_gapless: true, ..Default::default() };
+        let mut format = symphonia::default::get_probe().format(Hint::new().with_extension("mp3"), stream, &options, &MetadataOptions::default()).map_err(err)?.format;
+        let track = format.default_track().ok_or("MP3: no sound in it")?;
+        let (id, rate) = (track.id, track.codec_params.sample_rate.unwrap_or(44100));
+        let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &Default::default()).map_err(err)?;
+        let mut samples = Vec::new();
+        // (The end of the file shows as an error too.)
+        while let Ok(packet) = format.next_packet() {
+            if packet.track_id() != id {
+                continue;
+            }
+            // A damaged frame is a moment of silence, so the rest stays in time.
+            let Ok(buf) = dec.decode(&packet) else {
+                samples.resize(samples.len() + packet.dur as usize * 2, 0.0);
+                continue;
+            };
+            let spec = *buf.spec();
+            let mut sb = SampleBuffer::<f32>::new(buf.capacity() as u64, spec);
+            sb.copy_interleaved_ref(buf);
+            for frame in sb.samples().chunks(spec.channels.count().max(1)) {
+                samples.extend([frame[0], frame[frame.len().min(2) - 1]]);
+            }
+        }
+        if samples.is_empty() {
+            return Err("MP3: no sound in it".into());
+        }
+        Ok(Self { samples, rate })
+    }
+
+    /// Decode OGG Vorbis (or MP3) bytes (a chart file's audio).
     pub fn from_ogg_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.starts_with(b"ID3") || matches!(bytes[..], [0xff, b, ..] if b & 0xe6 == 0xe2) {
+            return Self::from_mp3_bytes(bytes);
+        }
+        let bytes = vorbis_only(&bytes).unwrap_or(bytes);
         let mut reader = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let rate = reader.ident_hdr.audio_sample_rate;
         let channels = reader.ident_hdr.audio_channels as usize;
@@ -145,7 +211,8 @@ fn epoch() -> Instant {
 }
 
 pub struct Audio {
-    _stream: cpal::Stream,
+    /// None: [`Audio::detached`], whose clock is set by hand.
+    output: Option<Sender<Output>>,
     tx: Sender<Command>,
     clock: Arc<Clock>,
     rate: u32,
@@ -153,10 +220,20 @@ pub struct Audio {
     plays: AtomicU64,
 }
 
+/// What the thread that owns the sound output waits for.
+enum Output {
+    /// This output (counted from 0) is gone; `None` is whichever one plays now.
+    Lost(Option<u32>),
+    End,
+}
+
 struct Mixer {
     rx: Receiver<Command>,
     clock: Arc<Clock>,
+    /// The frames the song is counted in: the first output's, whatever plays it now.
     rate: u32,
+    /// The current output's.
+    out_rate: u32,
     channels: usize,
     tracks: Vec<Arc<Track>>,
     frame: i64,
@@ -222,6 +299,7 @@ impl Mixer {
 
         let ch = self.channels.max(1);
         let rate = self.rate as f64;
+        let out_rate = self.out_rate as f64;
         let master = f32::from_bits(self.clock.master.load(Ordering::Relaxed));
         let paused = self.paused;
         let pitch = f32::from_bits(self.clock.pitch.load(Ordering::Relaxed)).max(0.0) as f64;
@@ -253,7 +331,7 @@ impl Mixer {
                 let (sl, sr) = sample(pcm, *pos);
                 l += sl * *vol;
                 r += sr * *vol;
-                *pos += pcm.rate as f64 / rate;
+                *pos += pcm.rate as f64 / out_rate;
             }
             if let Some((t, pos)) = &mut self.overlay {
                 if *pos as usize >= t.pcm.frames() {
@@ -263,10 +341,10 @@ impl Mixer {
                 let v = t.gain();
                 l += sl * v;
                 r += sr * v;
-                *pos += t.pcm.rate as f64 / rate;
+                *pos += t.pcm.rate as f64 / out_rate;
             }
             if !self.tracks.is_empty() && !paused {
-                self.frac += pitch;
+                self.frac += pitch * rate / out_rate;
                 let whole = self.frac.floor();
                 self.frame += whole as i64;
                 self.frac -= whole;
@@ -301,17 +379,57 @@ fn sample(pcm: &Pcm, pos: f64) -> (f32, f32) {
     (s[0] + (s[2] - s[0]) * t, s[1] + (s[3] - s[1]) * t)
 }
 
-impl Audio {
-    pub fn new() -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or("no audio output device")?;
-        let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let rate = supported.sample_rate();
-        let channels = supported.channels() as usize;
-        let config: cpal::StreamConfig = supported.into();
+/// Play the mixer on the system's default output; `n` tells its errors from
+/// those of the outputs before it.
+fn open_output(mixer: &Arc<Mutex<Mixer>>, lost: &Sender<Output>, n: u32) -> Result<cpal::Stream, String> {
+    let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    {
+        let mut m = mixer.lock().unwrap_or_else(|e| e.into_inner());
+        m.out_rate = supported.sample_rate();
+        m.channels = supported.channels() as usize;
+        if m.rate == 0 {
+            m.rate = m.out_rate;
+        }
+    }
+    let (mixer, lost) = (mixer.clone(), lost.clone());
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            supported.into(),
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                mixer.lock().unwrap_or_else(|e| e.into_inner()).fill(data, info)
+            },
+            move |e| {
+                if matches!(e.kind(), cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable) {
+                    let _ = lost.send(Output::Lost(Some(n)));
+                } else {
+                    log::error!("audio stream error: {e}");
+                }
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
 
+impl Drop for Audio {
+    fn drop(&mut self) {
+        if let Some(o) = &self.output {
+            let _ = o.send(Output::End);
+        }
+    }
+}
+
+impl Audio {
+    /// Open the sound output again, as when the system changes it (dev step `losesound`).
+    pub fn reopen(&self) {
+        if let Some(o) = &self.output {
+            let _ = o.send(Output::Lost(None));
+        }
+    }
+
+    pub fn new() -> Result<Self, String> {
         let (tx, rx) = channel();
         let clock = Arc::new(Clock {
             frame: AtomicI64::new(0),
@@ -325,11 +443,12 @@ impl Audio {
             generation: AtomicU64::new(0),
         });
         let _ = epoch();
-        let mut mixer = Mixer {
+        let mixer = Arc::new(Mutex::new(Mixer {
             rx,
             clock: clock.clone(),
-            rate,
-            channels,
+            rate: 0,
+            out_rate: 0,
+            channels: 0,
             tracks: Vec::new(),
             frame: 0,
             frac: 0.0,
@@ -338,23 +457,69 @@ impl Audio {
             paused: false,
             overlay: None,
             generation: 0,
-        };
-        let stream = device
-            .build_output_stream::<f32, _, _>(
-                config,
-                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| mixer.fill(data, info),
-                |e| log::error!("audio stream error: {e}"),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
+        }));
+        let (output, lost) = channel();
+        let mut stream = Some(open_output(&mixer, &output, 0)?);
+        let rate = mixer.lock().unwrap().rate;
+        let again = output.clone();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while let Ok(Output::Lost(which)) = lost.recv() {
+                if which.is_some_and(|w| w != n) {
+                    continue;
+                }
+                stream = None;
+                n += 1;
+                // Headphones pulled out, another device chosen: go on with
+                // the current default, waiting for one if there is none.
+                while stream.is_none() {
+                    match open_output(&mixer, &again, n) {
+                        Ok(s) => stream = Some(s),
+                        Err(e) => {
+                            log::debug!("no sound output yet: {e}");
+                            if let Ok(Output::End) | Err(RecvTimeoutError::Disconnected) = lost.recv_timeout(Duration::from_millis(500)) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                log::info!("sound output changed; playing on the new one");
+            }
+        });
         Ok(Self {
-            _stream: stream,
+            output: Some(output),
             tx,
             clock,
             rate,
             plays: AtomicU64::new(0),
         })
+    }
+
+    /// Silent, with a clock moved by [`Audio::set_time`]: a song that runs by
+    /// itself beside the music playing (the options menu's live preview).
+    pub fn detached() -> Self {
+        Self {
+            output: None,
+            tx: channel().0,
+            clock: Arc::new(Clock {
+                frame: AtomicI64::new(0),
+                callback_ns: AtomicU64::new(0),
+                latency_ns: AtomicU64::new(0),
+                playing: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+                master: AtomicU32::new(0),
+                frozen: AtomicBool::new(false),
+                pitch: AtomicU32::new(1.0f32.to_bits()),
+                generation: AtomicU64::new(u64::MAX),
+            }),
+            rate: 1_000_000,
+            plays: AtomicU64::new(0),
+        }
+    }
+
+    /// Put a detached clock at `ms`.
+    pub fn set_time(&self, ms: f64) {
+        self.clock.frame.store((ms * 1000.0) as i64, Ordering::Relaxed);
     }
 
     /// Start a song so that song time `start_ms` (negative = pre-roll silence) is
@@ -460,6 +625,9 @@ impl Audio {
         let frame = self.clock.frame.load(Ordering::Relaxed);
         let latency_ms = self.clock.latency_ns.load(Ordering::Relaxed) as f64 / 1e6;
         let base_ms = frame as f64 / self.rate as f64 * 1000.0;
+        if self.output.is_none() {
+            return base_ms;
+        }
         let at_ns = at.saturating_duration_since(epoch()).as_nanos() as f64;
         // Never extrapolate further than ~100ms past the last callback (e.g. a stalled device).
         let since_ms = if self.clock.paused.load(Ordering::Acquire) {
@@ -469,5 +637,37 @@ impl Audio {
         };
         let pitch = f32::from_bits(self.clock.pitch.load(Ordering::Relaxed)) as f64;
         base_ms + (since_ms - latency_ms) * pitch
+    }
+}
+
+#[cfg(test)]
+mod ogg_tests {
+    use super::*;
+
+    fn page(serial: u8, body: &[u8]) -> Vec<u8> {
+        let mut p = b"OggS".to_vec();
+        p.extend([0; 10]);
+        p.extend([serial, 0, 0, 0]);
+        p.extend([0; 8]);
+        p.extend([1, body.len() as u8]);
+        p.extend(body);
+        p
+    }
+
+    /// A video saved as `.ogg`: only its sound is kept.
+    #[test]
+    fn a_videos_sound() {
+        let (v, a, v2, a2) = (page(1, b"\x80theora"), page(2, b"\x01vorbis"), page(1, b"frame"), page(2, b"sound"));
+        assert_eq!(vorbis_only(&[v, a.clone(), v2, a2.clone()].concat()), Some([a.clone(), a2].concat()));
+        assert_eq!(vorbis_only(&a), None);
+        assert_eq!(vorbis_only(b"nothing"), None);
+    }
+
+    /// Decode `$RM_OGG` (a look at a real file).
+    #[test]
+    #[ignore]
+    fn decode_one() {
+        let p = Pcm::load_ogg(Path::new(&std::env::var("RM_OGG").unwrap())).unwrap();
+        println!("{} samples, loudest {}", p.samples.len(), p.samples.iter().fold(0.0f32, |m, s| m.max((*s).into())));
     }
 }

@@ -620,6 +620,19 @@ pub fn count_entries(path: &Path) -> Option<usize> {
     }
 }
 
+/// Files downloaded one by one, `(path, where it is now)`: put in `dest`
+/// under the same rules as an archive's.
+pub fn collect(files: &[(String, PathBuf)], dest: &Path, limits: Limits, abort: &AtomicBool, done: &AtomicU64) -> Result<Extracted, ArchiveError> {
+    fs::create_dir_all(dest).map_err(|e| ArchiveError::Io(format!("{}: {e}", dest.display())))?;
+    let mut sink = Sink { dest, limits, abort, done, seen: HashSet::new(), out: Extracted::default(), count: 0 };
+    for (name, at) in files {
+        let mut f = fs::File::open(at).map_err(|e| ArchiveError::Io(format!("{name}: {e}")))?;
+        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        sink.file(name, size, &mut f)?;
+    }
+    Ok(sink.out)
+}
+
 /// Extract `archive` into `dest` (created). `name` is the file's own name,
 /// used when it isn't an archive at all. `done` counts entries handled.
 pub fn extract(archive: &Path, name: &str, dest: &Path, limits: Limits, abort: &AtomicBool, done: &AtomicU64) -> Result<Extracted, ArchiveError> {

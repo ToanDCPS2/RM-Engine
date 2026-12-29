@@ -1,330 +1,807 @@
 //! The options menu's live preview: a small song on the Main Stage (Boyfriend,
-//! Girlfriend and Daddy Dearest, both strumlines playing a looping chart by
-//! themselves), drawn with the player's settings as they are now, so changing
-//! an option changes the picture straight away.
+//! Girlfriend and Daddy Dearest) running in a corner of the menu with the
+//! player's settings as they are now, so changing an option changes the
+//! picture straight away.
 //!
-//! It is drawn into any rectangle through a transform: the stage through the
-//! game camera, the HUD laid out on the 1280 × 720 screen as in a song.
+//! It is the song code itself ([`PlayScene`]) with a silent clock of its own,
+//! so what it shows is what a song does. Options about the window, screenshots
+//! or cutscenes play a short scene around it ([`Demo`]).
+
+use std::cell::RefCell;
+use std::time::Instant;
 
 use funkin_core::play::NoteDirection;
+use funkin_core::scoring::Tallies;
+use funkin_core::song::SongRegistry;
 
 use crate::assets::Assets;
-use crate::gfx::{Affine, Color, Gfx, MaskOp, VIEW_H, VIEW_W};
-use crate::health_icon::HealthIcon;
-use crate::play::NoteSkin;
-use crate::settings::Settings;
-use crate::world::{CharType, World};
+use crate::audio::{Audio, Pcm};
+use crate::gfx::ttf::TtfFont;
+use crate::gfx::{Affine, Gfx, MaskOp, TexId, VIEW_H, VIEW_W, WHITE};
+use crate::overlay::{DebugOverlay, PREVIEW_FADE_IN, PREVIEW_FADE_OUT, PREVIEW_HOLD, PREVIEW_INITIAL_DELAY, TRAY_SCALE};
+use crate::play::{NoteSkin, PlayPrefs, PlayScene, Playtest};
+use crate::settings::{Lighting3d, Settings};
+use crate::stage3d::format::Stage3d;
+use crate::stage3d::scene::{Eye, Scene};
 
-use super::strum_pos::StrumPos;
 use super::Fonts;
 
 const BPM: f64 = 100.0;
-const SPB: f64 = 60.0 / BPM;
-const STEP: f64 = SPB / 4.0;
-/// The chart loops every this many beats.
-const LOOP: f64 = 32.0;
-/// Scroll speed, px per ms (V-Slice: 0.45 × scroll speed 1.8).
-const PX_PER_MS: f64 = 0.45 * 1.8;
+const BEAT_MS: f64 = 60_000.0 / BPM;
+/// The song's length, and where the preview starts in it (so the time bar has
+/// something to show).
+const LENGTH_MS: f64 = 180_000.0;
+const START_MS: f64 = 64.0 * BEAT_MS;
 
-/// A note of the looping chart.
-struct Note {
-    beat: f64,
-    lane: usize,
-    player: bool,
-    /// Hold length in beats (0: a tap).
-    hold: f64,
-}
+/// One singer's four beats: beat, lane, hold (beats). Beats, halves, thirds
+/// and quarters, so Quant Notes shows its colours; a chord for Drum Mode.
+const PHRASE: [(f64, i32, f64); 10] = [
+    (0.0, 0, 0.0),
+    (0.5, 2, 0.0),
+    (1.0, 1, 0.0),
+    (4.0 / 3.0, 3, 0.0),
+    (5.0 / 3.0, 0, 0.0),
+    (2.0, 1, 0.0),
+    (2.0, 2, 0.0),
+    (2.25, 0, 0.0),
+    (2.5, 3, 0.0),
+    (3.0, 1, 0.75),
+];
 
-fn chart() -> Vec<Note> {
-    let mut v = Vec::new();
-    let pattern = [0, 2, 1, 3, 1, 0, 3, 2];
-    let mut b = 0.0;
-    while b < LOOP {
-        let k = (b * 2.0) as usize;
-        if k % 3 != 2 {
-            let player = (b / 4.0).floor() as i64 % 2 == 1;
-            let hold = if b % 4.0 == 3.0 { 1.0 } else { 0.0 };
-            v.push(Note { beat: b, lane: pattern[k % 8], player, hold });
-        }
-        b += 0.5;
-    }
-    v
-}
-
-/// What the preview points out, besides the song itself.
-#[derive(Clone, Copy, PartialEq, Default)]
-pub struct Highlight {
-    /// Strumlines whose receptors pulse (0 player, 1 opponent) and the lane
-    /// (`None`: all four).
-    pub sides: [bool; 2],
-    pub lane: Option<usize>,
-    /// Flash the screen on every bar (as bright as Flashing Lights allows).
-    pub flash: bool,
-    /// Show a subtitle line.
-    pub subtitle: bool,
+/// What the preview plays besides the song.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Demo {
+    #[default]
+    Song,
+    /// The player hits notes all the time (splashes, note colours).
+    Hits,
+    /// A close-up of the stats line under the health bar.
+    Stats,
+    /// A close-up of the judgement counter.
+    Judgements,
+    /// These receptors ([player, opponent]) are marked (a lane; none: all four).
+    Lanes([bool; 2], Option<usize>),
+    /// A close-up of the picture's own pixels.
+    Lens,
+    /// [`Demo::Lens`] on a slanted edge (the note highway's).
+    Edge,
+    /// A small 3D room, and [`Demo::Lens`] on it.
+    Room,
+    Lens3d,
+    Subtitle,
+    /// A flash on every bar.
+    Flash,
+    /// Presses with no note to hit.
+    GhostTap,
+    /// The R key.
+    Reset,
+    Naughty,
+    Video,
+    Fullscreen,
+    Unfocus,
+    Launcher,
+    Screenshot,
+    Volume,
+    /// The measured frame rate.
+    Fps,
+    Debug,
+    /// The global offset, on a time line.
+    Offset,
 }
 
 pub struct LivePreview {
-    world: Option<World>,
-    icons: [Option<HealthIcon>; 2],
-    chart: Vec<Note>,
-    /// Song time (s) and the last step run.
-    time: f64,
-    step: i64,
-    /// When each lane was last hit, per side (s).
-    hit: [[f64; 4]; 2],
-    /// The texture scope its art was loaded under (released with the menu).
-    pub scope: usize,
+    scene: Option<PlayScene>,
+    /// Setting the song up failed: not tried again until an option changes.
+    failed: bool,
+    /// Silent; its clock is the preview's song time.
+    audio: Audio,
+    /// The options the song was set up with.
+    asked: PlayPrefs,
+    /// The note skin it plays with, when it isn't the game's current one.
+    skin: Option<NoteSkin>,
+    /// Song time (ms).
+    song: f64,
+    demo: Demo,
+    /// Seconds since the demo began.
+    t: f32,
+    /// A stray press being held, and until when (song ms).
+    stray: Option<(usize, f64)>,
+    last_stray: i64,
+    /// How the song being played was made.
+    turns: Turns,
+    /// Frames and seconds counted, and the frame rate last worked out.
+    fps: (u32, f32, f32),
+    tray: Option<(TexId, Vec<TexId>)>,
+    /// The 3D options' room, once one is looked at.
+    room: RefCell<Option<Scene>>,
+    /// The texture scope of what it loads besides the song.
+    scope: usize,
+}
+
+fn sample_tallies() -> Tallies {
+    Tallies { sick: 96, good: 4, combo: 100, max_combo: 100, total_notes_hit: 100, ..Default::default() }
+}
+const SAMPLE_SCORE: f64 = 12400.0;
+const SAMPLE_HEALTH: f64 = 1.2;
+
+/// Who sings when.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Turns {
+    /// A bar each.
+    Each,
+    /// Both, every bar.
+    Both,
+    /// The player only every fourth bar (long waits, for Ghost Tapping).
+    Waits,
+}
+
+impl Turns {
+    fn of(demo: Demo) -> Self {
+        match demo {
+            Demo::Hits => Self::Both,
+            Demo::GhostTap => Self::Waits,
+            _ => Self::Each,
+        }
+    }
+
+    /// (player, opponent) in bar `bar`.
+    fn who(self, bar: i32) -> (bool, bool) {
+        match self {
+            Self::Each => (bar % 2 == 1, bar % 2 == 0),
+            Self::Both => (true, true),
+            Self::Waits => (bar % 4 == 3, bar % 4 != 3),
+        }
+    }
+}
+
+/// The preview's song.
+fn song(turns: Turns) -> Option<funkin_core::song::Song> {
+    let meta = serde_json::json!({
+        "version": "2.2.0", "songName": "Bopeebo", "artist": "Kawai Sprite",
+        "timeChanges": [{ "t": 0, "bpm": BPM }],
+        "playData": {
+            "difficulties": ["normal"], "songVariations": [],
+            "characters": { "player": "bf", "girlfriend": "gf", "opponent": "dad" },
+            "stage": "mainStage", "noteStyle": "funkin"
+        }
+    });
+    let mut notes = Vec::new();
+    let bars = (LENGTH_MS / BEAT_MS / 4.0) as i32 - 1;
+    for bar in 0..bars {
+        let (player, opponent) = turns.who(bar);
+        for (b, lane, hold) in PHRASE {
+            // Every other turn mirrored.
+            let lane = if bar % 4 >= 2 { 3 - lane } else { lane };
+            for (sings, first) in [(player, 0), (opponent, 4)] {
+                if sings {
+                    notes.push(serde_json::json!({ "t": (bar as f64 * 4.0 + b) * BEAT_MS, "d": lane + first, "l": hold * BEAT_MS }));
+                }
+            }
+        }
+    }
+    let chart = serde_json::json!({ "version": "2.0.0", "scrollSpeed": { "default": 1.8 }, "events": [], "notes": { "normal": notes } });
+    let metadata: funkin_core::song::SongMetadata = serde_json::from_value(meta).map_err(|e| log::warn!("options preview: {e}")).ok()?;
+    let chart: funkin_core::song::SongChartData = serde_json::from_value(chart).map_err(|e| log::warn!("options preview: {e}")).ok()?;
+    let v = funkin_core::song::SongVariation { metadata, chart };
+    Some(funkin_core::song::Song { id: "optionspreview".into(), variations: [("default".to_owned(), v)].into_iter().collect() })
 }
 
 impl LivePreview {
     pub fn new(gfx: &mut Gfx, assets: &Assets) -> Self {
         let scope = gfx.new_scope();
-        let (world, icons) = gfx.with_scope(scope, |gfx| {
-            let world = World::load(gfx, assets, "mainStage", "bf", "dad", "gf").map_err(|e| log::warn!("options preview: {e}")).ok();
-            let icons = [HealthIcon::load(gfx, assets, "bf", true), HealthIcon::load(gfx, assets, "dad", false)];
-            (world, icons)
+        let tray = gfx.with_scope(scope, |gfx| {
+            let b = assets.texture(gfx, "default:soundtray/volumebox").ok()?;
+            Some((b, (1..=10).filter_map(|i| assets.texture(gfx, &format!("default:soundtray/bars_{i}")).ok()).collect()))
         });
-        let mut p = Self { world, icons, chart: chart(), time: 0.0, step: -1, hit: [[-10.0; 4]; 2], scope };
-        if let Some(w) = &mut p.world {
-            let focus = |w: &World, i: usize| w.chars[i].as_ref().map(|c| c.focus);
-            if let (Some(a), Some(b)) = (focus(w, 0), focus(w, 1)) {
-                let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0 + 40.0];
-                w.camera.follow_point = mid;
-                w.camera.scroll = [mid[0] - VIEW_W as f64 / 2.0, mid[1] - VIEW_H as f64 / 2.0];
-            }
+        Self {
+            scene: None,
+            failed: false,
+            audio: Audio::detached(),
+            asked: PlayPrefs::default(),
+            skin: None,
+            song: START_MS,
+            demo: Demo::Song,
+            t: 0.0,
+            stray: None,
+            last_stray: 0,
+            turns: Turns::Each,
+            fps: (0, 0.0, 0.0),
+            tray,
+            room: RefCell::new(None),
+            scope,
         }
-        p
     }
 
-    fn beat(&self) -> f64 {
-        self.time / SPB
+    /// Free the art it loaded (the menu is closing).
+    pub fn release(&mut self, gfx: &mut Gfx) {
+        self.drop_scene(gfx);
+        self.room.replace(None);
+        gfx.release_textures(self.scope);
     }
 
-    pub fn update(&mut self, dt: f32, settings: &Settings) {
-        let prev = self.beat();
-        self.time += dt as f64;
-        let now = self.beat();
-        let Some(w) = &mut self.world else { return };
-        w.zoom_camera = settings.zoom_camera;
-        let step = (self.time / STEP).floor() as i64;
-        while self.step < step {
-            self.step += 1;
-            w.on_step(self.step);
+    fn drop_scene(&mut self, gfx: &mut Gfx) {
+        if let Some(mut s) = self.scene.take() {
+            s.unload_scripts(gfx, &self.audio);
+            gfx.release_textures(s.tex_mark);
         }
-        // Notes reaching their receptors: the receptor lights and the singer sings.
-        let (p, n) = (prev.rem_euclid(LOOP), now.rem_euclid(LOOP));
-        for note in &self.chart {
-            let crossed = if n >= p { note.beat > p && note.beat <= n } else { note.beat > p || note.beat <= n };
-            if !crossed {
-                continue;
-            }
-            self.hit[usize::from(!note.player)][note.lane] = self.time;
-            let kind = if note.player { CharType::Bf } else { CharType::Dad };
-            if let (Some(c), Some(dir)) = (w.char_mut(kind), NoteDirection::from_index(note.lane)) {
-                c.sing(dir, false);
-            }
-        }
-        let holding = [self.holding(true, n), self.holding(false, n), false];
-        let w = self.world.as_mut().expect("checked above");
-        w.update(dt as f64, STEP * 1000.0, holding, false);
     }
 
-    /// A hold of that side is being played at beat `b` (of the loop).
-    fn holding(&self, player: bool, b: f64) -> bool {
-        self.chart.iter().any(|n| n.player == player && n.hold > 0.0 && b >= n.beat && b < n.beat + n.hold)
+    /// Set the song up with `prefs`, going on from where it was.
+    fn build(&mut self, gfx: &mut Gfx, assets: &Assets, registry: &SongRegistry, skin: &NoteSkin, prefs: PlayPrefs) {
+        let began = Instant::now();
+        self.asked = prefs.clone();
+        self.stray = None;
+        let kept = self.scene.as_ref().map(|s| s.preview_state());
+        // The old run's art is taken over, not read again.
+        let old = self.scene.take().map_or(0, |mut s| {
+            s.unload_scripts(gfx, &self.audio);
+            s.tex_mark
+        });
+        gfx.adopt_from(old);
+        self.audio.set_time(self.song);
+        self.turns = Turns::of(self.demo);
+        let Some(song) = song(self.turns) else {
+            self.failed = true;
+            return;
+        };
+        // A silent track, at a rate low enough to weigh nothing.
+        let rate = 100;
+        let inst = Pcm { samples: vec![0.0; (LENGTH_MS / 1000.0) as usize * rate as usize * 2], rate };
+        crate::play::set_playtest(Some(Playtest { song, inst: Some(inst), player_voices: vec![], opponent_voices: vec![], preview: true, minimal: false, song_scripts: false, volumes: None }));
+        let request = funkin_core::state::PlayRequest {
+            song_id: "optionspreview".into(),
+            difficulty: "normal".into(),
+            variation: "default".into(),
+            playlist: vec![],
+            is_story: false,
+            level_id: None,
+            instrumental: None,
+        };
+        let prefs = PlayPrefs { skip_ms: self.song, restart: true, ..prefs };
+        // (The song opens a texture scope; the menu's comes back after.)
+        let audio = &self.audio;
+        let made = gfx.with_scope(0, |gfx| PlayScene::new(gfx, assets, registry, audio, request, 0.0, false, prefs, false));
+        crate::play::set_playtest(None);
+        match made {
+            Ok(mut s) => {
+                let (tallies, score, health) = kept.unwrap_or((sample_tallies(), SAMPLE_SCORE, SAMPLE_HEALTH));
+                let focus = s.preview_focus();
+                s.preview_begin(focus, "Beep bop skee dah!", tallies, score, health);
+                if s.note_style == skin.id {
+                    self.skin = None;
+                } else if self.skin.as_ref().is_none_or(|k| k.id != s.note_style) {
+                    let style = s.note_style.clone();
+                    self.skin = gfx.with_scope(self.scope, |gfx| NoteSkin::load(gfx, assets, &style)).map_err(|e| log::warn!("options preview: {e}")).ok();
+                }
+                self.scene = Some(s);
+                self.failed = false;
+            }
+            Err(e) => {
+                log::warn!("options preview: {e}");
+                self.failed = true;
+            }
+        }
+        gfx.release_textures(old);
+        log::debug!("options preview: set up in {:?}", began.elapsed());
+    }
+
+    /// Run a frame of the song and of `demo`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame(&mut self, dt: f32, gfx: &mut Gfx, assets: &Assets, registry: &SongRegistry, skin: &NoteSkin, settings: &Settings, demo: Demo) {
+        self.fps.0 += 1;
+        self.fps.1 += dt;
+        if self.fps.1 >= 0.5 {
+            self.fps = (0, 0.0, self.fps.0 as f32 / self.fps.1);
+        }
+        if demo != self.demo {
+            // Misses from stray presses don't stay for the next option.
+            if self.demo == Demo::GhostTap {
+                if let Some(s) = &mut self.scene {
+                    s.preview_stats(sample_tallies(), SAMPLE_SCORE, SAMPLE_HEALTH);
+                }
+            }
+            self.demo = demo;
+            self.t = 0.0;
+        }
+        self.t += dt;
+        if let Some(r) = self.room.get_mut() {
+            r.update(dt, (BEAT_MS / 4.0) as f32);
+        }
+        let mut prefs = PlayPrefs::of(settings);
+        prefs.subtitles &= demo == Demo::Subtitle;
+        if demo == Demo::Edge {
+            prefs.note_highway = true;
+            prefs.drum = false;
+        }
+        if !self.held(settings) {
+            self.song += dt.min(0.05) as f64 * 1000.0;
+        }
+        let over = self.song >= LENGTH_MS - 5000.0;
+        if over {
+            self.song = START_MS;
+        }
+        let tuned = match &mut self.scene {
+            Some(s) => s.preview_tune(&self.asked, &prefs),
+            None => self.failed && self.asked == prefs,
+        };
+        // The miss just shown isn't the new setting's doing: start afresh.
+        if demo == Demo::GhostTap && self.asked.ghost_tapping != prefs.ghost_tapping {
+            if let Some(s) = &mut self.scene {
+                s.preview_stats(sample_tallies(), SAMPLE_SCORE, SAMPLE_HEALTH);
+            }
+            self.build(gfx, assets, registry, skin, prefs);
+        } else if over || !tuned || (self.turns != Turns::of(demo) && !self.failed) {
+            self.build(gfx, assets, registry, skin, prefs);
+        } else {
+            self.asked = prefs;
+        }
+        let Some(s) = &mut self.scene else { return };
+        self.audio.set_time(self.song);
+        let now = Instant::now();
+        for (lane, down) in s.performer_keys(0) {
+            let dir = NoteDirection::from_index(lane).expect("four lanes");
+            if down {
+                // Right on the note, however long this frame took.
+                self.audio.set_time(s.preview_due(lane).unwrap_or(self.song));
+                s.key_down(&self.audio, dir, now);
+                self.audio.set_time(self.song);
+            } else if self.stray.is_none_or(|(l, _)| l != lane) {
+                s.key_up(dir);
+            }
+        }
+        // Ghost Tapping: a press on each beat of the opponent's turn.
+        if let Some((lane, _)) = self.stray.filter(|(_, until)| self.song >= *until) {
+            s.key_up(NoteDirection::from_index(lane).expect("four lanes"));
+            self.stray = None;
+        }
+        let beat = (self.song / BEAT_MS).floor() as i64;
+        if demo == Demo::GhostTap && beat != self.last_stray && s.preview_stray() {
+            self.last_stray = beat;
+            let lane = beat.rem_euclid(4) as usize;
+            s.key_down(&self.audio, NoteDirection::from_index(lane).expect("four lanes"), now);
+            self.stray = Some((lane, self.song + 220.0));
+        }
+        s.update(gfx, &self.audio, self.skin.as_ref().unwrap_or(skin));
+        // It never dies, and never fills the bar: both sides' colours show.
+        let (tallies, score, health) = s.preview_state();
+        let kept = health.clamp(0.3, SAMPLE_HEALTH + 0.1);
+        if health != kept {
+            s.preview_stats(tallies, score, kept);
+        }
+    }
+
+    /// Where in its loop of `len` seconds the demo is.
+    fn at(&self, len: f32) -> f32 {
+        self.t % len
+    }
+
+    /// The song stands still.
+    fn held(&self, settings: &Settings) -> bool {
+        match self.demo {
+            // (So the picture taken is the one on screen.)
+            Demo::Screenshot => true,
+            Demo::Unfocus => settings.auto_pause && self.at(6.0) >= 2.5 && self.at(6.0) < 5.2,
+            _ => false,
+        }
+    }
+
+    /// The song's screen, into `at` of the rectangle being drawn.
+    fn draw_song(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, at: [f32; 4]) {
+        // A window in the picture: nothing of the song outside it.
+        let part = at[2] < VIEW_W;
+        if part {
+            clip_begin(gfx, at);
+        }
+        let base = gfx.base;
+        let to = fit(at);
+        gfx.base = Some(base.map_or(to, |b| b.then(&to)));
+        match &self.scene {
+            Some(s) => {
+                s.draw(gfx, self.skin.as_ref().unwrap_or(skin), &fonts.bold, fonts.vcr.as_ref());
+                s.draw_subtitles(gfx, fonts.vcr.as_ref());
+            }
+            None => gfx.begin([0.16, 0.12, 0.2, 1.0]),
+        }
+        gfx.set_transform(Affine::IDENTITY);
+        gfx.base = base;
+        if part {
+            clip_end(gfx, at);
+        }
     }
 
     /// Draw the preview into `rect` (x, y, w, h; 16:9), clipped to it.
-    /// `view` maps the 1280 × 720 screen into place (e.g. a zoomed-in copy).
+    /// Returns a line saying what is going on, for under it.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, rect: [f32; 4], view: Affine, hl: Highlight) {
+    pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, rect: [f32; 4], debug: &DebugOverlay) -> String {
+        const FULL: [f32; 4] = [0.0, 0.0, VIEW_W, VIEW_H];
         clip_begin(gfx, rect);
-        gfx.set_transform(view);
-        match &self.world {
-            Some(w) => w.draw(gfx),
-            None => gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.16, 0.12, 0.2, 1.0]),
+        gfx.base = Some(fit(rect));
+        let vcr = fonts.vcr.as_ref();
+        let mut note = String::new();
+        match self.demo {
+            Demo::Fullscreen | Demo::Unfocus | Demo::Launcher => note = self.draw_window_demo(gfx, fonts, skin, settings),
+            Demo::Video if settings.video_cutscenes && self.at(7.0) < 3.5 => {
+                draw_video(gfx, vcr, self.at(7.0) / 3.5);
+                note = "The song's cutscene plays first.".into();
+            }
+            Demo::Room | Demo::Lens3d => self.draw_room(gfx, rect),
+            _ => self.draw_song(gfx, fonts, skin, FULL),
         }
-        self.draw_hud(gfx, fonts, skin, settings, hl);
-        if hl.flash && (self.beat() % 4.0) < 0.35 {
-            let a = if settings.flashing_lights { 0.85 } else { 0.18 };
-            gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [1.0, 1.0, 1.0, a * (1.0 - (self.beat() % 4.0) as f32 / 0.35)]);
+        match self.demo {
+            Demo::Stats => {
+                let y = self.scene.as_ref().map_or(678.0, |s| s.preview_stats_y());
+                self.draw_closeup(gfx, fonts, skin, [240.0, y - 10.0, 800.0, 44.0], [0.0, 325.0, VIEW_W, 70.4]);
+            }
+            Demo::Judgements => self.draw_closeup(gfx, fonts, skin, [0.0, 304.0, 130.0, 112.0], [420.0, 170.0, 440.0, 379.0]),
+            Demo::Lanes(sides, lane) => self.draw_marks(gfx, settings, sides, lane),
+            Demo::Subtitle if !settings.subtitles => note = "No subtitles.".into(),
+            Demo::Flash => {
+                let k = (self.song / BEAT_MS).rem_euclid(4.0) as f32 / 0.35;
+                // (Off, the menus and the songs that look at it don't flash.)
+                if k < 1.0 && settings.flashing_lights {
+                    gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [1.0, 1.0, 1.0, 0.85 * (1.0 - k)]);
+                }
+                note = if settings.flashing_lights { "Flashes are shown." } else { "No flashes in menus, or in songs that check this." }.into();
+            }
+            Demo::GhostTap => {
+                let on = settings.ghost_tapping;
+                if self.stray.is_some() {
+                    let c = if on { [0.6, 1.0, 0.6, 1.0] } else { [1.0, 0.4, 0.4, 1.0] };
+                    label(gfx, vcr, if on { "Pressed: no harm" } else { "Pressed: a miss!" }, VIEW_H / 2.0 - 30.0, 46.0, c);
+                }
+                note = if on { "A press with no note to hit does nothing." } else { "A press with no note to hit counts as a miss." }.into();
+            }
+            Demo::Reset => {
+                let t = self.at(5.0);
+                let off = settings.no_reset;
+                if !off && t >= 2.4 {
+                    gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 1.0]);
+                    label(gfx, vcr, "GAME OVER", VIEW_H / 2.0 - 40.0, 80.0, [1.0, 0.3, 0.3, 1.0]);
+                }
+                if (1.6..2.4).contains(&t) {
+                    draw_key(gfx, vcr, "R", VIEW_W / 2.0, VIEW_H / 2.0, true);
+                }
+                note = if off { "Pressing R in a song does nothing." } else { "Pressing R in a song is an instant game over." }.into();
+            }
+            Demo::Naughty => {
+                let t = if settings.naughtyness { "\"What the hell was that?!\"" } else { "\"What the **** was that?!\"" };
+                label(gfx, vcr, t, VIEW_H / 2.0 - 30.0, 46.0, WHITE);
+                note = if settings.naughtyness { "Swearing and rough scenes are left in." } else { "Swearing and rough scenes are toned down." }.into();
+            }
+            Demo::Video if !settings.video_cutscenes => note = "Straight to the song, no cutscene.".into(),
+            Demo::Video if note.is_empty() => note = "Then the song starts.".into(),
+            Demo::Screenshot => note = self.draw_screenshot(gfx, fonts, skin, settings),
+            Demo::Volume => {
+                if let Some((b, bars)) = &self.tray {
+                    let k = 2.2;
+                    let (w, _) = gfx.texture_size(*b);
+                    let x = (VIEW_W - w * TRAY_SCALE * k) / 2.0;
+                    gfx.sprite(*b, x, 20.0, TRAY_SCALE * k, WHITE);
+                    let level = if settings.muted { 0 } else { settings.volume.clamp(0, 10) as usize };
+                    let (bx, by) = (x + 9.0 * k, 20.0 + 5.0 * k);
+                    if let Some(&back) = bars.last() {
+                        gfx.sprite(back, bx, by, TRAY_SCALE * k, [1.0, 1.0, 1.0, 0.4]);
+                    }
+                    for &bar in bars.iter().take(level) {
+                        gfx.sprite(bar, bx, by, TRAY_SCALE * k, WHITE);
+                    }
+                }
+                note = if settings.muted { "Muted.".into() } else { format!("Volume {}%", settings.volume.clamp(0, 10) * 10) };
+            }
+            Demo::Fps => {
+                let t = format!("{:.0} FPS", self.fps.2);
+                label(gfx, vcr, &t, VIEW_H / 2.0 - 40.0, 64.0, [1.0, 0.9, 0.5, 1.0]);
+                note = "The frame rate you are getting now.".into();
+            }
+            Demo::Debug => {
+                // Twice its size, to be read in the small picture.
+                gfx.set_transform(Affine::scale(2.0, 2.0));
+                debug.draw(gfx, settings.debug_display, settings.debug_display_bg as f32 / 100.0);
+                gfx.set_transform(Affine::IDENTITY);
+                if settings.debug_display == crate::settings::DebugDisplay::Off {
+                    note = "Nothing extra on screen.".into();
+                }
+            }
+            Demo::Room => {
+                note = match settings.lighting_3d {
+                    Lighting3d::Maps => "Only the sun casts shadows; the lamp shines through things.",
+                    Lighting3d::Screen => "Shadows from what's on screen.",
+                    Lighting3d::Rays => "True shadows, and colour bouncing off the walls.",
+                }
+                .into()
+            }
+            Demo::Offset => note = self.draw_offset(gfx, vcr, settings),
+            _ => {}
         }
-        gfx.set_transform(Affine::IDENTITY);
+        gfx.base = None;
         clip_end(gfx, rect);
+        // The smoothing options: the finished picture's own pixels, magnified.
+        if matches!(self.demo, Demo::Lens | Demo::Edge | Demo::Lens3d) {
+            let z = 156.0;
+            let zoom = 6.0;
+            let to = [rect[0] + rect[2] - z - 12.0, rect[1] + 12.0, z, z];
+            // Boyfriend's face, or the board's slanted edge.
+            let [cx, cy] = if self.demo == Demo::Lens3d {
+                [rect[0] + rect[2] * 0.76, rect[1] + rect[3] * 0.37]
+            } else if self.demo == Demo::Edge { [rect[0] + rect[2] * 0.56, rect[1] + rect[3] * 0.73] } else { [rect[0] + rect[2] * 0.665, rect[1] + rect[3] * 0.56] };
+            let from = [cx - z / zoom / 2.0, cy - z / zoom / 2.0, z / zoom, z / zoom];
+            for (r, w) in [(to, 3.0), (from, 1.5)] {
+                gfx.rect(r[0] - w, r[1] - w, r[2] + 2.0 * w, w, WHITE);
+                gfx.rect(r[0] - w, r[1] + r[3], r[2] + 2.0 * w, w, WHITE);
+                gfx.rect(r[0] - w, r[1], w, r[3], WHITE);
+                gfx.rect(r[0] + r[2], r[1], w, r[3], WHITE);
+            }
+            gfx.lens = Some((from, to));
+            note = if self.demo == Demo::Edge { "Smooths slanted edges (the Note Highway's). x6 zoom." } else { "Zoomed in x6." }.into();
+        }
+        note
     }
 
-    /// Where a receptor sits on the screen with the player's offsets.
-    fn receptor(settings: &Settings, side: usize, lane: usize) -> [f32; 2] {
-        let [x, y] = StrumPos::base_pos(side, lane, settings);
-        let [dx, dy] = settings.strum_offset.lane(side, lane);
-        [x + dx, y + dy]
+    /// The 3D options' room, at the size it's seen at.
+    fn draw_room(&self, gfx: &mut Gfx, rect: [f32; 4]) {
+        let mut room = self.room.borrow_mut();
+        if room.is_none() {
+            match Stage3d::parse(include_str!("../stage3d/preview_room.json")) {
+                Ok(doc) => *room = Some(Scene::new(gfx, Default::default(), doc, self.scope)),
+                Err(e) => log::warn!("options preview: {e}"),
+            }
+        }
+        let Some(r) = room.as_mut() else { return };
+        let k = gfx.canvas_scale();
+        let eye = Eye { pos: [2.2, 2.5, 6.0], look: [-0.25, 1.05, -0.6], fov: 0.68 };
+        let (w, h) = ((rect[2] * k).round().max(1.0), (rect[3] * k).round().max(1.0));
+        let t = r.render(gfx, None, &eye, w as u32, h as u32, false, false);
+        gfx.image(t, [0.0, 0.0, w, h], 0.0, 0.0, VIEW_W, VIEW_H, WHITE);
     }
 
-    fn draw_hud(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, hl: Highlight) {
-        let down = settings.downscroll || settings.note_highway;
-        let sign = if down { -1.0 } else { 1.0 };
-        let beat = self.beat();
-        let b = beat.rem_euclid(LOOP);
-        let pulse = 0.85 + 0.15 * ((self.time * 6.0).sin() as f32);
-        let any = hl.sides.iter().any(|&s| s);
-        let size = skin.strum_size;
+    /// Part of the song's screen (`from`), bigger, in a frame at `to`.
+    fn draw_closeup(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, from: [f32; 4], to: [f32; 4]) {
+        gfx.rect(to[0] - 6.0, to[1] - 6.0, to[2] + 12.0, to[3] + 12.0, WHITE);
+        clip_begin(gfx, to);
+        let k = to[2] / from[2];
+        self.draw_song(gfx, fonts, skin, [to[0] - from[0] * k, to[1] - from[1] * k, VIEW_W * k, VIEW_H * k]);
+        clip_end(gfx, to);
+    }
+
+    /// Frames around the receptors a control or position option is about.
+    fn draw_marks(&self, gfx: &mut Gfx, settings: &Settings, sides: [bool; 2], lane: Option<usize>) {
+        let Some(s) = &self.scene else { return };
+        let a = 0.7 + 0.3 * (self.t * 6.0).sin();
         for side in 0..2 {
-            if side == 1 && settings.hide_opponent_notes {
+            if !sides[side] || (side == 1 && settings.hide_opponent_notes) {
                 continue;
             }
-            let pos: Vec<[f32; 2]> = (0..4).map(|l| Self::receptor(settings, side, l)).collect();
-            let (left, right) = (pos[0][0] - size.0 / 2.0, pos[3][0] + size.0 / 2.0);
-            // Strumline background and the note highway's lanes.
-            if side == 0 && settings.strumline_background > 0 {
-                gfx.rect(left - 10.0, 0.0, right - left + 20.0, VIEW_H, [0.0, 0.0, 0.0, settings.strumline_background as f32 / 100.0]);
+            for l in 0..4 {
+                if lane.is_some_and(|x| x != l) {
+                    continue;
+                }
+                let [x, y, w, h] = s.preview_receptor(side, l);
+                let (p, t) = (4.0, 7.0);
+                let c = [1.0, 0.9, 0.3, a];
+                gfx.rect(x - p, y - p, w + 2.0 * p, t, c);
+                gfx.rect(x - p, y + h + p - t, w + 2.0 * p, t, c);
+                gfx.rect(x - p, y - p + t, t, h + 2.0 * (p - t), c);
+                gfx.rect(x + w + p - t, y - p + t, t, h + 2.0 * (p - t), c);
             }
-            if settings.note_highway {
-                for p in &pos {
-                    gfx.rect(p[0] - size.0 * 0.42, 0.0, size.0 * 0.84, VIEW_H, [0.0, 0.0, 0.0, 0.45]);
+        }
+    }
+
+    /// The game's window on a desktop.
+    fn draw_window_demo(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings) -> String {
+        let vcr = fonts.vcr.as_ref();
+        for i in 0..24 {
+            let k = i as f32 / 23.0;
+            gfx.rect(0.0, i as f32 * 30.0, VIEW_W, 30.0, [0.1 + 0.12 * k, 0.38 + 0.25 * k, 0.72 + 0.05 * k, 1.0]);
+        }
+        let bar = |gfx: &mut Gfx| {
+            gfx.rect(0.0, VIEW_H - 44.0, VIEW_W, 44.0, [0.06, 0.09, 0.14, 0.95]);
+            gfx.rect(14.0, VIEW_H - 34.0, 24.0, 24.0, [0.45, 0.8, 1.0, 1.0]);
+        };
+        let game = [210.0, 80.0, 860.0, 483.75];
+        match self.demo {
+            Demo::Fullscreen => {
+                let t = self.at(6.0);
+                bar(gfx);
+                if t < 1.2 {
+                    return "Starting the game...".into();
+                }
+                if settings.auto_fullscreen {
+                    self.draw_song(gfx, fonts, skin, [0.0, 0.0, VIEW_W, VIEW_H]);
+                    "It starts filling the whole screen.".into()
+                } else {
+                    window(gfx, vcr, game, "RM Engine", true);
+                    self.draw_song(gfx, fonts, skin, game);
+                    "It starts in a window.".into()
                 }
             }
-            let opp_a = if settings.middlescroll && side == 1 { 0.35 } else { 1.0 };
-            for (lane, p) in pos.iter().enumerate() {
-                let t = (self.time - self.hit[side][lane]) as f32;
-                let (state, tt) = if (0.0..0.17).contains(&t) { (2, t) } else { (0, 0.0) };
-                let lit = hl.sides[side] && hl.lane.map_or(true, |l| l == lane);
-                // The highlighted receptors glow; the rest dim while something is highlighted.
-                let a = if lit { pulse } else if any { 0.4 } else { 1.0 } * opp_a;
-                skin.draw_receptor(gfx, lane, state, tt, p[0], p[1], a);
-            }
-            // Notes and holds.
-            for n in self.chart.iter().filter(|n| n.player == (side == 0)) {
-                let mut d = n.beat - b;
-                if d < -LOOP / 2.0 {
-                    d += LOOP;
+            Demo::Launcher => {
+                let t = self.at(7.0);
+                bar(gfx);
+                if t < 1.0 {
+                    return "Starting the game...".into();
                 }
-                if d > LOOP / 2.0 {
-                    d -= LOOP;
-                }
-                let p = pos[n.lane];
-                let px = |beats: f64| (beats * SPB * 1000.0 * PX_PER_MS) as f32;
-                if n.hold > 0.0 && d + n.hold > 0.0 && d < 8.0 {
-                    let start = d.max(0.0);
-                    let near = p[1] + sign * px(start);
-                    let len = px(d + n.hold - start);
-                    self.draw_hold(gfx, skin, n.lane, p[0], near, len, sign, 0.8 * opp_a);
-                }
-                if d > 0.0 && d < 8.0 {
-                    skin.draw_note(gfx, n.lane, p[0], p[1] + sign * px(d), opp_a);
-                }
-            }
-            // Splashes on the player's hits.
-            if side == 0 && settings.note_splashes {
-                if let Some(sp) = &skin.splash {
-                    let prev = gfx_blend(gfx, sp.blend);
-                    for (lane, p) in pos.iter().enumerate() {
-                        let t = (self.time - self.hit[0][lane]) as f32;
-                        let Some(anim) = sp.anims[lane].first() else { continue };
-                        if t < 0.0 {
-                            continue;
-                        }
-                        if let Some(f) = anim.frame_at(t, sp.framerate, false).filter(|_| t < 0.6) {
-                            let a = sp.alpha * settings.note_splash_opacity as f32 / 100.0;
-                            sp.atlas.draw_centered(gfx, f, p[0] + sp.offsets[0], p[1] + sp.offsets[1], sp.scale, [1.0, 1.0, 1.0, a]);
-                        }
+                if settings.show_launcher && t < 4.0 {
+                    let r = [340.0, 120.0, 600.0, 400.0];
+                    window(gfx, vcr, r, "RM Engine Launcher", true);
+                    gfx.rect(r[0], r[1], r[2], r[3], [0.86, 0.93, 0.98, 1.0]);
+                    for i in 0..4 {
+                        gfx.rect(r[0] + 24.0, r[1] + 24.0 + i as f32 * 64.0, r[2] - 48.0, 52.0, [1.0, 1.0, 1.0, 1.0]);
+                        gfx.rect(r[0] + 34.0, r[1] + 34.0 + i as f32 * 64.0, 32.0, 32.0, [0.35, 0.65, 0.9, 1.0]);
+                        gfx.rect(r[0] + 80.0, r[1] + 44.0 + i as f32 * 64.0, 220.0 - 30.0 * (i % 3) as f32, 12.0, [0.55, 0.62, 0.7, 1.0]);
                     }
-                    gfx_blend(gfx, prev);
+                    let press = t > 3.6;
+                    gfx.rect(r[0] + 200.0, r[1] + 312.0, 200.0, 60.0, if press { [0.2, 0.5, 0.25, 1.0] } else { [0.35, 0.75, 0.4, 1.0] });
+                    if let Some(f) = vcr {
+                        let w = f.width(gfx, "PLAY", 34.0);
+                        f.draw(gfx, "PLAY", r[0] + 300.0 - w / 2.0, r[1] + 324.0, 34.0, WHITE);
+                    }
+                    return "The launcher opens first (mods and updates).".into();
+                }
+                window(gfx, vcr, game, "RM Engine", true);
+                self.draw_song(gfx, fonts, skin, game);
+                if settings.show_launcher { "Then the game." } else { "Straight into the game." }.into()
+            }
+            _ => {
+                let t = self.at(6.0);
+                let away = (2.5..5.2).contains(&t);
+                bar(gfx);
+                window(gfx, vcr, game, "RM Engine", !away);
+                self.draw_song(gfx, fonts, skin, game);
+                if away {
+                    let r = [560.0, 250.0, 600.0, 360.0];
+                    window(gfx, vcr, r, "Another program", true);
+                    gfx.rect(r[0], r[1], r[2], r[3], [0.97, 0.97, 0.98, 1.0]);
+                    for i in 0..7 {
+                        gfx.rect(r[0] + 26.0, r[1] + 30.0 + i as f32 * 44.0, 520.0 - 70.0 * (i % 3) as f32, 14.0, [0.7, 0.73, 0.78, 1.0]);
+                    }
+                }
+                match (away, settings.auto_pause) {
+                    (false, _) => "Playing.",
+                    (true, true) => "Another window is in front: the game waits.",
+                    (true, false) => "Another window is in front: the game goes on.",
+                }
+                .into()
+            }
+        }
+    }
+
+    /// A screenshot being taken: the pointer, the flash and the small picture.
+    fn draw_screenshot(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings) -> String {
+        let t = self.at(6.0) - 1.2;
+        let pointer = [760.0, 330.0];
+        let hidden = settings.screenshot_hide_mouse && (0.0..0.5).contains(&t);
+        if !hidden {
+            draw_pointer(gfx, pointer, 3.0);
+        }
+        if settings.flashing_lights && (0.0..0.15).contains(&t) {
+            gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [1.0, 1.0, 1.0, 1.0 - t / 0.15]);
+        }
+        // The picture shows up at once, or after the file is written.
+        let late = if settings.screenshot_preview_on_save { 0.9 } else { 0.0 };
+        let e = t - late - PREVIEW_INITIAL_DELAY;
+        let end = PREVIEW_FADE_IN + PREVIEW_HOLD + PREVIEW_FADE_OUT;
+        if settings.screenshot_fancy_preview && (0.0..end).contains(&e) {
+            let (a, dy) = if e < PREVIEW_FADE_IN {
+                let k = funkin_core::camera::ease("quartOut", (e / PREVIEW_FADE_IN) as f64) as f32;
+                (k, -10.0 * (1.0 - k))
+            } else if e < PREVIEW_FADE_IN + PREVIEW_HOLD {
+                (1.0, 0.0)
+            } else {
+                let k = funkin_core::camera::ease("quartInOut", ((e - PREVIEW_FADE_IN - PREVIEW_HOLD) / PREVIEW_FADE_OUT) as f64) as f32;
+                (1.0 - k, 10.0 * k)
+            };
+            // Bigger than the real one (a fifth of the screen), to be seen here.
+            let (w, h) = (VIEW_W * 0.36, VIEW_H * 0.36);
+            let (x, y) = (12.0, 12.0 + dy);
+            gfx.rect(x, y, w + 16.0, h + 16.0, [1.0, 1.0, 1.0, a]);
+            if a > 0.5 {
+                self.draw_song(gfx, fonts, skin, [x + 8.0, y + 8.0, w, h]);
+                if !settings.screenshot_hide_mouse {
+                    draw_pointer(gfx, [x + 8.0 + pointer[0] * 0.36, y + 8.0 + pointer[1] * 0.36], 3.0 * 0.36 * 1.6);
                 }
             }
         }
-        self.draw_bar(gfx, fonts, skin, settings, down);
-        if hl.subtitle && settings.subtitles {
-            if let Some(f) = &fonts.vcr {
-                let t = "Beep bop skee dah!";
-                let w = f.width(gfx, t, 28.0);
-                gfx.rect((VIEW_W - w) / 2.0 - 14.0, 540.0, w + 28.0, 44.0, [0.0, 0.0, 0.0, 0.6]);
-                f.draw(gfx, t, (VIEW_W - w) / 2.0, 548.0, 28.0, [1.0, 1.0, 1.0, 1.0]);
+        if t < 0.0 {
+            "Taking a screenshot...".into()
+        } else if t < late && settings.screenshot_fancy_preview {
+            "Saving the file...".into()
+        } else {
+            match (settings.screenshot_fancy_preview, settings.screenshot_hide_mouse) {
+                (false, true) => "Saved. No picture is shown; the pointer isn't in it.",
+                (false, false) => "Saved. No picture is shown; the pointer is in it.",
+                (true, true) => "Saved. The pointer isn't in the picture.",
+                (true, false) => "Saved. The pointer is in the picture.",
             }
+            .into()
         }
     }
 
-    /// A hold trail from `near` (at the note) `len` px on, as the note skin draws it.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_hold(&self, gfx: &mut Gfx, skin: &NoteSkin, lane: usize, cx: f32, near: f32, len: f32, sign: f32, alpha: f32) {
-        if len <= 0.0 {
-            return;
-        }
-        let (tw, th) = gfx.texture_size(skin.hold);
-        let [b0, b1, c0, c1] = skin.hold_u[lane];
-        let [v0, v1, e0, e1] = skin.hold_v[lane];
-        let w = tw * (b1 - b0) * skin.hold_scale;
-        let end_h = (th * (e1 - e0) * skin.hold_scale).min(len);
-        let body = len - end_h;
-        let col: Color = [1.0, 1.0, 1.0, alpha];
-        let quad = |gfx: &mut Gfx, u: [f32; 2], v: [f32; 2], y0: f32, y1: f32| {
-            let (top, bot) = if sign > 0.0 { (y0, y1) } else { (y1, y0) };
-            let (va, vb) = if sign > 0.0 { (v[0], v[1]) } else { (v[1], v[0]) };
-            gfx.quad_uv(skin.hold, [[u[0], va], [u[1], va], [u[1], vb], [u[0], vb]], [[cx - w / 2.0, top], [cx + w / 2.0, top], [cx + w / 2.0, bot], [cx - w / 2.0, bot]], col);
-        };
-        if body > 0.0 {
-            quad(gfx, [b0, b1], [v0, v1], near, near + sign * body);
-        }
-        quad(gfx, [c0, c1], [e0, e1], near + sign * body, near + sign * len);
-    }
-
-    /// The time bar, health bar, icons, stats line and judgement counter, as
-    /// the HUD options set them.
-    fn draw_bar(&self, gfx: &mut Gfx, fonts: &Fonts, skin: &NoteSkin, settings: &Settings, down: bool) {
-        let _ = skin;
-        let (bw, bh) = (593.0, 11.0);
-        let bx = (VIEW_W - bw) / 2.0;
-        let by = if down { VIEW_H * 0.1 } else { VIEW_H * 0.9 };
-        gfx.rect(bx - 4.0, by - 4.0, bw + 8.0, bh + 8.0, [0.0, 0.0, 0.0, 1.0]);
-        let health = 0.5 + 0.1 * ((self.time * 0.7).sin() as f32);
-        let split = bx + bw * (1.0 - health);
-        let color = |i: usize, d: [f32; 3]| if settings.colored_health_bar { self.icons[i].as_ref().map_or(d, |c| c.color) } else { d };
-        let (o, p) = (color(1, [1.0, 0.0, 0.0]), color(0, [0.4, 1.0, 0.2]));
-        gfx.rect(bx, by, split - bx, bh, [o[0], o[1], o[2], 1.0]);
-        gfx.rect(split, by, bx + bw - split, bh, [p[0], p[1], p[2], 1.0]);
-        let bop = 1.0 + 0.2 * (1.0 - (self.beat().fract() as f32 * 4.0).min(1.0));
-        if let Some(i) = &self.icons[1] {
-            let (w, h) = i.size();
-            i.draw_scaled(gfx, split - w * bop + 26.0, by + bh / 2.0 - h * bop / 2.0, bop, None);
-        }
-        if let Some(i) = &self.icons[0] {
-            let (_, h) = i.size();
-            i.draw_scaled(gfx, split - 26.0, by + bh / 2.0 - h * bop / 2.0, bop, None);
-        }
-        let Some(f) = &fonts.vcr else { return };
-        let text = |gfx: &mut Gfx, t: &str, x: f32, y: f32, size: f32, align: f32| {
-            let w = f.width(gfx, t, size);
-            f.draw(gfx, t, x - w * align, y, size, [0.0, 0.0, 0.0, 1.0]);
-            f.draw(gfx, t, x - w * align - 1.5, y - 1.5, size, [1.0, 1.0, 1.0, 1.0]);
-        };
-        // The time bar.
-        if settings.time_bar != 0 {
-            let tw = (VIEW_W * settings.time_bar_length as f32 / 100.0).floor();
-            let tx = ((VIEW_W - tw) / 2.0).floor();
-            let ty = if down { VIEW_H - 44.0 } else { 19.0 } + 10.0;
-            gfx.rect(tx, ty, tw, 19.0, [0.0, 0.0, 0.0, 1.0]);
-            gfx.rect(tx + 3.0, ty + 3.0, ((tw - 6.0) * ((self.time / 72.0).fract() as f32)).round(), 13.0, [1.0, 1.0, 1.0, 1.0]);
-            let left = 72 - (self.time as i64).rem_euclid(72);
-            let label = if settings.time_bar == 1 { format!("{}:{:02}", left / 60, left % 60) } else { "Bopeebo".to_owned() };
-            text(gfx, &label, VIEW_W / 2.0, ty - 10.0, 32.0, 0.5);
-        }
-        // The stats line.
-        let line = stats_line(&StatShow::of(settings), &SAMPLE);
-        if !line.is_empty() {
-            text(gfx, &line, VIEW_W / 2.0, by + 30.0, 20.0, 0.5);
-        }
-        if settings.judgement_counter {
-            let lines = judgement_lines(&SAMPLE);
-            let top = (VIEW_H - 20.0 * lines.len() as f32) / 2.0;
-            for (i, l) in lines.iter().enumerate() {
-                text(gfx, l, 8.0, top + i as f32 * 20.0, 16.0, 0.0);
+    /// The beat heard and the note's moment, on a time line.
+    fn draw_offset(&self, gfx: &mut Gfx, vcr: Option<&TtfFont>, settings: &Settings) -> String {
+        let ms = settings.global_offset as f32;
+        let (cx, y) = (VIEW_W / 2.0, VIEW_H / 2.0);
+        gfx.rect(140.0, y - 110.0, VIEW_W - 280.0, 220.0, [0.0, 0.0, 0.0, 0.72]);
+        gfx.rect(180.0, y - 3.0, VIEW_W - 360.0, 6.0, [1.0, 1.0, 1.0, 0.6]);
+        // The song's position runs `offset` ahead of what is heard.
+        let x = cx - (ms * 1.2).clamp(-440.0, 440.0);
+        gfx.rect(cx - 5.0, y - 50.0, 10.0, 100.0, [0.45, 0.8, 1.0, 1.0]);
+        gfx.rect(x - 5.0, y - 36.0, 10.0, 72.0, [1.0, 0.85, 0.3, 1.0]);
+        if let Some(f) = vcr {
+            for (s, x, y, c) in [("BEAT YOU HEAR", cx, y - 92.0, [0.45, 0.8, 1.0, 1.0]), ("NOTE", x, y + 62.0, [1.0, 0.85, 0.3, 1.0])] {
+                let w = f.width(gfx, s, 32.0);
+                f.draw(gfx, s, x - w / 2.0, y, 32.0, c);
             }
+        }
+        match settings.global_offset {
+            0 => "Notes line up with the music as it is.".into(),
+            n if n > 0 => format!("Notes come {n} ms before the beat you hear."),
+            n => format!("Notes come {} ms after the beat you hear.", -n),
         }
     }
 }
 
-/// Made-up stats for the preview.
-const SAMPLE: Stats = Stats { score: 12400, sick: 96, good: 4, bad: 0, shit: 0, missed: 0, combo: 100, nps: 6, botplay: false };
+/// Outlined text in the middle of the screen.
+fn label(gfx: &mut Gfx, f: Option<&TtfFont>, t: &str, y: f32, size: f32, c: [f32; 4]) {
+    let Some(f) = f else { return };
+    let w = f.width(gfx, t, size);
+    gfx.rect((VIEW_W - w) / 2.0 - 20.0, y - 8.0, w + 40.0, size + 20.0, [0.0, 0.0, 0.0, 0.65]);
+    f.draw(gfx, t, (VIEW_W - w) / 2.0, y, size, c);
+}
+
+/// A key cap around (cx, cy).
+fn draw_key(gfx: &mut Gfx, f: Option<&TtfFont>, t: &str, cx: f32, cy: f32, down: bool) {
+    let s = 120.0;
+    let d = if down { 8.0 } else { 0.0 };
+    gfx.rect(cx - s / 2.0, cy - s / 2.0 + 14.0, s, s, [0.3, 0.33, 0.4, 1.0]);
+    gfx.rect(cx - s / 2.0, cy - s / 2.0 + d, s, s, [0.92, 0.94, 0.97, 1.0]);
+    if let Some(f) = f {
+        let w = f.width(gfx, t, 70.0);
+        f.draw(gfx, t, cx - w / 2.0, cy - 40.0 + d, 70.0, [0.12, 0.14, 0.2, 1.0]);
+    }
+}
+
+/// A mouse pointer with its tip at `p`.
+fn draw_pointer(gfx: &mut Gfx, p: [f32; 2], k: f32) {
+    let white = gfx.white();
+    for (grow, c) in [(1.6, [0.0, 0.0, 0.0, 1.0]), (0.0, WHITE)] {
+        let g = grow * k;
+        let q = |x: f32, y: f32| [p[0] + x * k, p[1] + y * k];
+        let (a, b, d, e) = (q(0.0, 0.0), q(12.0, 12.0), q(5.0, 12.5), q(0.0, 17.0));
+        let out = |v: [f32; 2], x: f32, y: f32| [v[0] + x * g, v[1] + y * g];
+        gfx.quad(white, [0.0, 0.0, 1.0, 1.0], [out(a, -0.7, -1.6), out(b, 1.6, 0.7), out(d, 0.0, 0.8), out(e, -0.7, 1.8)], c);
+    }
+}
+
+/// A window's frame and title bar around `r`.
+fn window(gfx: &mut Gfx, f: Option<&TtfFont>, r: [f32; 4], title: &str, active: bool) {
+    gfx.rect(r[0] + 8.0, r[1] - 28.0, r[2] + 6.0, r[3] + 46.0, [0.0, 0.0, 0.0, 0.3]);
+    gfx.rect(r[0] - 4.0, r[1] - 40.0, r[2] + 8.0, r[3] + 44.0, if active { [0.75, 0.88, 0.97, 1.0] } else { [0.6, 0.65, 0.7, 1.0] });
+    if let Some(f) = f {
+        f.draw(gfx, title, r[0] + 8.0, r[1] - 33.0, 24.0, if active { [0.1, 0.15, 0.25, 1.0] } else { [0.35, 0.38, 0.42, 1.0] });
+    }
+    gfx.rect(r[0] + r[2] - 40.0, r[1] - 34.0, 38.0, 26.0, if active { [0.85, 0.3, 0.3, 1.0] } else { [0.5, 0.5, 0.52, 1.0] });
+}
+
+/// A made-up cutscene, `k` of the way through.
+fn draw_video(gfx: &mut Gfx, f: Option<&TtfFont>, k: f32) {
+    gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 1.0]);
+    // A slow pan over a night sky, letterboxed.
+    gfx.rect(0.0, 90.0, VIEW_W, 540.0, [0.12, 0.1, 0.3, 1.0]);
+    for i in 0..14 {
+        let x = (i as f32 * 173.0 - k * 120.0).rem_euclid(VIEW_W);
+        gfx.rect(x, 120.0 + (i * 71 % 250) as f32, 5.0, 5.0, WHITE);
+    }
+    gfx.rect(0.0, 480.0, VIEW_W, 150.0, [0.05, 0.05, 0.14, 1.0]);
+    for i in 0..9 {
+        let h = 90.0 + (i * 53 % 140) as f32;
+        gfx.rect(i as f32 * 170.0 - k * 200.0, 480.0 - h, 120.0, h, [0.05, 0.05, 0.14, 1.0]);
+    }
+    if let Some(f) = f {
+        let w = f.width(gfx, "CUTSCENE", 64.0);
+        f.draw(gfx, "CUTSCENE", (VIEW_W - w) / 2.0, 300.0, 64.0, [1.0, 1.0, 1.0, 0.9]);
+    }
+    gfx.rect(0.0, VIEW_H - 14.0, VIEW_W * k, 14.0, [0.9, 0.25, 0.25, 1.0]);
+}
 
 /// What the stats line and judgement counter show.
 pub struct Stats {
@@ -378,7 +855,7 @@ impl Stats {
 }
 
 /// Which stats the HUD options put under the health bar.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StatShow {
     pub score: bool,
     pub misses: bool,
@@ -452,12 +929,6 @@ fn thousands(n: i64) -> String {
     } else {
         out
     }
-}
-
-fn gfx_blend(gfx: &mut Gfx, b: crate::gfx::Blend) -> crate::gfx::Blend {
-    let prev = gfx.blend();
-    gfx.set_blend(b);
-    prev
 }
 
 /// Clip what's drawn next to `r` (screen coordinates).

@@ -2,6 +2,166 @@
 
 Every release of RM Engine, newest first.
 
+## 0.7.1
+
+3D stages and characters, installs straight from shared folders, an easier way back to the launcher, and a long list of
+fixes that came from playing Psych Engine mods from start to finish. This is still an experimental pre-release.
+
+### Before you update to 0.7.1
+
+- **Convert your Psych mods again.** Most of the fixes below are made while a mod is converted, so a copy converted by
+  0.7.0 keeps its old problems. Convert the original again in the launcher or the mods menu. Your saves carry over as long as
+  the mod's folder keeps its name.
+- **Setup doesn't run again** if you're coming from 0.7.0: keep your `game/` folder. Your settings and scores carry over too.
+- **The launcher's Update button only replaces the program.** The example mod's new 3D stage and characters come with the
+  full download.
+
+### Launcher and mod browser
+
+- **New: Refresh button** above the mod list, and **F5**. Put a mod's folder in `mods/` while the launcher is open, press
+  Refresh, and it appears. A message says how many mods were found or are gone.
+- **New: Escape on the main menu goes to the launcher** (so does Backspace). It opens there even with "Skip the launcher next time" on, and
+  stays in fullscreen if the game was. The game starts afresh from there, so mods you switch on load everywhere. It used to go back to the title screen.
+- **New: F11 works in the launcher**, or whichever key you've set for fullscreen.
+- **New: mods shared as a folder of loose files can be installed.** The launcher looks inside a Google Drive or MediaFire
+  folder, and the folders in it. If there's a mod there, it's listed as one item and every file is downloaded, with progress and
+  Cancel. Programs are skipped, and the "not checked by GameBanana" warning still comes first.
+- **Loose files get a folder of their own.** A mod with no folder around it goes into one named after the mod, whichever
+  site it came from.
+- **One GameBanana page can have several mods installed**, such as a part 1 and a part 2. Install, Update and Uninstall act
+  on the file you've picked.
+- **Install picks the newest file.** It used to take whichever was listed first, which could be an old version. Much smaller files are
+  passed over, since those are usually patches, and a folder known to hold a mod comes before a zip that could be anything.
+- **A note in the browser** says that mods are only tested against their latest version.
+- **Nine more recommended mods**, played and checked: *Hypno's Lullaby v2 full Port*, *V.S. Updike V2*, *Weegeepie*, *VS Garcello Psych Engine Port*,
+  *Vs. bbpanzu Tord Psych Port*, *V.S. Whitty - Definitive Edition*, *FNF: Madness Vandalization*, *VS Zardy - Psych Engine Port* and
+  *The Holiday Mod* (both parts).
+
+### 3D stages and characters
+
+All of this is new, and it's separate from 2D stages: a song only uses it when it plays on a 3D stage.
+
+- **3D stages.** Models, built-in shapes, sun, point and spot lights, sky, fog and glow, in `stages3d/<id>/stage3d.json`. Models can be
+  glTF (`.glb` or `.gltf`, what Blender exports) or `.obj`.
+- **Every 2D character works on them**, as a flat cutout standing in the room at the angle you give it. The stage's lights
+  tint them, they cast shadows, and they can stand behind things.
+- **3D characters.** A model with bones, in `characters3d/<id>/character3d.json`, with an animation for each of the game's poses.
+  They can be made in Blender or posed in the editor.
+- **Three kinds of lighting**, picked in the options: shadow maps (only the sun casts shadows), screen space (lamps cast them too, and
+  corners darken) and ray traced (true shadows and bounced light). Ray tracing needs a fast graphics card, but not one with
+  ray tracing hardware.
+- **Named cameras.** A chart's camera event can cut or glide to any camera placed in the stage, and scripts can with `cam.focus`.
+- **What scripts draw stays flat**, in front of the 3D picture. Scripts can't move the stage's own objects or lights yet.
+
+### Editors
+
+- **New: 3D stage editor**, in the debug menu.
+  - Fly with WASD, Q and E (Shift goes faster). Move, turn and scale things with handles and snapping.
+  - Drop a model on the window to bring it in. It asks who made it, and keeps the credits in the stage.
+  - Things can float, spin, drift or hop on the beat, and lights can flash with it.
+  - World light presets from Bright down to **Lights only**, a brightness slider, and a "Casts shadows" switch on every light.
+  - Try the stage with a song and come straight back.
+- **New: 3D character editor**, in the debug menu.
+  - Bring in a model: it's sized and stood on the floor for you.
+  - Click a bone and drag its rings to pose it, on a timeline. Copy, paste and mirror poses, use a model's own
+    animations, and move its face with sliders if it has face shapes.
+- **Chart editor:**
+  - **Set for:** the cast, stage and note skin can be for every difficulty or only the open one.
+  - **Plays in:** pick the difficulties an event plays in.
+  - **Whose turn:** for a camera event aimed at the girlfriend's spot, which side is singing.
+  - **Stage lights:** an event that darkens the stage and gives the characters a colour.
+  - **Stars:** the difficulty rating Freeplay shows, next to the album.
+  - Psych's **Hey!** is in the note kinds, and a 3D stage's cameras are in the camera event's list.
+- **Testing a stage** now says "Return to Stage Editor" in the pause menu.
+
+### Options
+
+- **The live preview runs a real song.** Each option now shows what the game really does with it, by playing a small scene with the same code.
+- **New: 3D Graphics section.** Match 2D Anti-Aliasing, 3D MSAA, 3D Supersampling, 3D FXAA, 3D Lighting (Shadow Maps, Screen Space or
+  Ray Traced; Screen Space at first) and Ray Tracing Quality.
+- **Quant Notes light up the strumline too.** Each arrow, splash and hold glow takes the colour of the note it hit. Your
+  own note colours are off while it's on, and come back when you turn it off. Drum Mode and pixel songs keep their own colours.
+- **Colored Health Bar decides for mods as well.** Off, the bar is red and green in every song. On, it uses the
+  characters' colours or the ones the mod picks.
+- **Fixed: Override Skin did nothing.** The chosen skin wasn't found, so your note skin and colours never showed in songs.
+- **Flashing Lights** says what it really does: with it off, menus don't flash, and neither do songs that check the setting.
+
+- **There's an easter egg** hidden in the options.
+
+### Gameplay and sound
+
+- **MP3 songs play**, next to OGG, and so do sounds that are really a video saved as `.ogg`.
+- **Fixed: sound stopping for good** when Windows switched to another output, such as headphones being plugged in. The song could freeze. It
+  now carries on with the new output.
+- **One kind of hold trail everywhere.** Songs from every engine use RM Engine's own trails, which end where the hold does.
+- **The hold glow** no longer plays on holds too short for their trail to be seen.
+- **Songs that skip the countdown** wait for their cutscene before they start.
+- **Safer mod saves.** Each mod's save keeps a backup, is written between songs and not only on closing, and brings lists back as they were.
+
+### Psych Engine mods
+
+- **New: copy-over mods.** Mods from before mod folders, made to be copied over the game's own files, convert into new songs and
+  characters next to the originals. Only what their songs use is kept, and each character gets a sheet and an icon of its own.
+- **Older Psych mods:** features Psych had built in up to 0.5 now convert too, which *The Holiday Mod* (0.5.1) needed.
+- **Difficulties can differ.** One with its own characters, stage, note skin or events keeps them.
+- **Freeplay:** converted mods get a "PSYCH MOD" or "FNF MOD" album when they bring none, and stars from how many notes you hit (one for every 75, from 1 to 15). A
+  P-Slice mod's own albums and ratings are kept.
+- **A mod's own options menu** drawn by a script becomes a page under Options > MODS. The two stay in step, and options like Downscroll
+  there only change that mod's songs.
+- **Original mod issues.** When a mistake is the mod's own and shows in Psych too, it's left alone, and `conversion-report.txt` starts
+  with a list of what its developer has to fix.
+- **A mod's songs use that mod's files first.** Two mods with files of the same name no longer mix.
+- **Notes:**
+  - Notes with a picture of their own, given by a script, show it, and can be mirrored.
+  - Scripts can make notes, give them to the other side, add lanes, recolour or speed up single notes, and judge notes themselves.
+  - Notes moved along with their lane are no longer moved twice, and notes that fly out of the arrows do.
+  - "Hey!" notes play the pose. Note splashes are no longer doubled in some songs.
+- **Characters:**
+  - Second idles that keep a character moving between beats play.
+  - A girlfriend as the opponent stands where Psych puts them, and the usual one is hidden behind them.
+  - The player stands in front of the opponent on built-in stages where both share a layer.
+  - Scripts can size a character by width and height, and measure them again.
+- **Camera:**
+  - Sections sung by the girlfriend's spot remember whose side they're on, so scripts and the camera agree.
+  - It turns to each singer at the same moment as Psych's, and moves more smoothly.
+  - Numbers with stray letters in a chart ("670s") are read as Psych reads them.
+- **Icons:** scripts can change them, show another face and make their own. Icons of odd sizes aren't cut up, and they bounce around the same spot as Psych's.
+- **Timing:** scripts know the song's length while they load, and hear the song start before the first beat.
+- **Sprites:** an event that remakes one of the stage's sprites starts it afresh in the right place, scaled sprites keep their animations lined up, and
+  colours with leading zeros convert properly.
+- **Game over:** videos started by dying play over it, Enter skips them, and flashes, centring and custom exits work.
+- **BOTPLAY** shows in Psych songs, in front of the arrows.
+- **Scripts:** they can read and change each other's variables, timers with several jobs no longer mix them up, Psych variables a
+  script changes are remembered, and a story intro isn't shown again after a retry.
+
+### The Mixtape API
+
+- **42 more names**, 657 in all. The largest groups:
+  - **Notes:** `strum.new_note`, `strum.add`, `strum.remove`, `strum.coming`, `add_lane`, and `skin`, `speed`, `hue`, `saturation`, `brightness`,
+    `can_hit`, `no_splash` and `flies_out` on a note. `lane`, `kind`, `player`, `hit` and `rating` can be set.
+  - **Characters:** `parallax`, `pose_time`, `frame_count`, `health_color`, `update_size` and `icon`.
+  - **Camera:** `cam.turn` (whose turn it is) and `clear_fade`.
+  - **Sprites:** `sprite.icon`, `clip`, `place` and exact animation offsets.
+  - **The rest:** `scripts.get_in` and `scripts.set_in`, `song.can_reset`, `screen.camera`, a sound's `length`, `game_over.center_player`, the
+    `hold_miss` event, and icon names and faces on the HUD.
+- **Mod settings can do more.** In `settings.json`, `save` keeps a choice in the mod's own save, `option` switches one of the game's options in that
+  mod's songs, and `turns_off` unchecks other choices.
+- [The reference](crates/mixtape-api/reference/README.md) covers them all.
+
+### The example mod
+
+- **Bopeebo now plays on a 3D stage** with a 3D Boyfriend and Daddy Dearest. Open them in the 3D editors to see how they're made. The factory's models are by
+  AlefranDev (CC0), and the characters are fan-made models under CC BY 4.0, credited in the mod.
+
+### Known issues in 0.7.1
+
+- **Ray traced lighting** is slow on High, and the first song that uses it takes a few seconds longer to load. A 3D character
+  casts a shadow from the sun but not from other lights there.
+- **3D characters** lower the frame rate noticeably.
+- **Hypno's Lullaby:** its Hell mode has only been tried in one song.
+- **Mods split over several files:** installing both parts through the launcher hasn't been tested, nor have MediaFire folders.
+- Most mod checks were made with botplay and against the mod's own scripts, not always side by side with Psych Engine.
+
 ## 0.7.0
 
 The biggest release so far, and an experimental one. The idea behind it: **the

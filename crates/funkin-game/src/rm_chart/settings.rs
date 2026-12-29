@@ -230,7 +230,7 @@ impl RmChartEditor {
                 // The mod's events (`events/<kind>/`), the song's own kinds and
                 // its custom events, built-in kinds left out.
                 let list = list.unwrap_or_else(|| {
-                    const BUILT_IN: [&str; 6] = ["cam.focus", "cam.zoom", "cam.bop", "actor.play", "actor.change", "scroll.speed"];
+                    const BUILT_IN: [&str; 7] = ["cam.focus", "cam.zoom", "cam.bop", "actor.play", "actor.change", "scroll.speed", "stage.lights"];
                     let mut v: Vec<String> = vec![];
                     if let Ok(rd) = funkin_core::vfs::read_dir(&registry.root().join("events")) {
                         v.extend(rd.into_iter().filter(|e| e.is_dir).map(|e| e.name));
@@ -373,8 +373,18 @@ impl RmChartEditor {
         if let Some(v) = st.draft.variations.get_mut(&var) {
             let r = self.row2(gfx, x, y, w, "Album");
             let album = v.freeplay.get("album").and_then(Value::as_str).unwrap_or("").to_owned();
-            if let Some(t) = self.g.field(gfx, "gen.album", r, &album, "volume1", true) {
+            // The stars are the difficulty's that's open.
+            let ar = [r[0], r[1], r[2] - 190.0, r[3]];
+            if let Some(t) = self.g.field(gfx, "gen.album", ar, &album, "volume1", true) {
                 v.freeplay.insert("album".into(), json!(t));
+            }
+            if let Some(d) = v.difficulties.get_mut(&self.diff) {
+                let sx = ar[0] + ar[2] + 12.0;
+                self.g.text_mid(gfx, sx, y + 14.0, FONT, "Stars (0-15)", DIM, false);
+                let mut stars = f64::from(d.rating.unwrap_or(0));
+                if self.g.number(gfx, "gen.stars", [sx + 98.0, y, 80.0, 28.0], &mut stars, 1.0, 0, 0.0, 15.0) {
+                    d.rating = Some(stars as i32);
+                }
             }
             y += 36.0;
             let r = self.row2(gfx, x, y, w, "Freeplay list");

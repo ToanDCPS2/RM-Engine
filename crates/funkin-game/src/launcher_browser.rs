@@ -114,6 +114,8 @@ const LOWER_Y: f32 = POP[1] + 382.0;
 const FILE_ROW: f32 = 30.0;
 const FILE_ROWS: usize = 4;
 const WARN: Color = [0.95, 0.66, 0.30, 1.0];
+/// Under the mod list and a mod's files.
+const LATEST_ONLY: &str = "All mods are only tested against their latest available version.";
 const GOOD: Color = [0.45, 0.85, 0.55, 1.0];
 const BAD: Color = [0.95, 0.45, 0.40, 1.0];
 
@@ -553,9 +555,9 @@ impl Detail {
             self.file = p.files.iter().position(|f| Some(f.id) == want).unwrap_or(self.file).min(p.files.len().saturating_sub(1));
         }
         // The picked one can't be installed: start on one that can.
-        let good = |f: &gb::GbFile| f.offsite.as_ref().is_none_or(|l| !l.folder && f.problem.is_empty() && gb::offsite::is_archive(&f.name));
+        let good = |f: &gb::GbFile| f.offsite.is_none() || f.offsite_installable();
         if ended && !self.warn && self.run.is_none() && !p.files.get(self.file).is_some_and(good) {
-            if let Some(i) = p.files.iter().position(good) {
+            if let Some(i) = p.files.iter().position(|f| f.loose.is_some()).or_else(|| p.files.iter().position(good)) {
                 self.file = i;
             }
         }
@@ -677,10 +679,10 @@ impl Detail {
             if !f.problem.is_empty() {
                 return (format!("Can't download this from {host}: {}.", f.problem.trim_end_matches('.')), WARN, false);
             }
-            if l.folder {
+            if l.folder && f.loose.is_none() {
                 return (format!("This {host} folder has nothing to install."), WARN, false);
             }
-            if !gb::offsite::is_archive(&f.name) {
+            if !f.offsite_installable() {
                 return ("This isn't a mod's zip, rar or 7z, so there's nothing to install.".into(), WARN, false);
             }
             return (format!("Hosted on {host}, not GameBanana: not moderated by GameBanana staff or checked for viruses or malware."), WARN, true);
@@ -735,7 +737,8 @@ impl Detail {
             }
         }
         // The upload turned out to be only a note saying where the mod is.
-        if waiting && !self.warn && self.run.is_none() {
+        // (With links still being looked at, that waits for them all.)
+        if waiting && self.offsite.is_none() && !self.warn && self.run.is_none() {
             self.leave_note();
         }
     }
@@ -744,7 +747,9 @@ impl Detail {
     /// far as is known.
     fn installable_offsite(&self) -> Option<usize> {
         let p = self.profile.as_ref()?;
-        p.files.iter().position(|f| f.offsite.as_ref().is_some_and(|l| !l.folder) && f.problem.is_empty() && !self.asking.contains(&f.id) && gb::offsite::is_archive(&f.name))
+        let ok = |f: &gb::GbFile| f.offsite_installable() && !self.asking.contains(&f.id);
+        // (A folder already seen to hold a mod before a zip that could be anything.)
+        p.files.iter().position(|f| f.loose.is_some() && ok(f)).or_else(|| p.files.iter().position(ok))
     }
 
     /// The picked upload is only a note: pick the file it's about.
@@ -772,7 +777,7 @@ pub(super) struct Browser {
     link_msg: Option<String>,
     detail: Option<Detail>,
     thumbs: Thumbs,
-    installed: HashMap<u64, Installed>,
+    installed: HashMap<u64, Vec<Installed>>,
     assets_root: PathBuf,
     time: f32,
     /// The mods folder changed: the launcher rescans it.
@@ -1219,11 +1224,17 @@ impl Browser {
         }
     }
 
+    /// The mod installed from the open page: from the chosen file, else the newest.
+    fn installed_from(&self, d: &Detail) -> Option<&Installed> {
+        let all = self.installed.get(&d.summary.id)?;
+        d.file().and_then(|f| all.iter().find(|i| i.file == f.id)).or(all.first())
+    }
+
     /// Uninstall the open mod: the first click asks, the second removes its folder.
     fn uninstall(&mut self) {
         let Some(d) = &self.detail else { return };
         let id = d.summary.id;
-        let Some(inst) = self.installed.get(&id).cloned() else { return };
+        let Some(inst) = self.installed_from(d).cloned() else { return };
         if self.uninstall_armed != Some(id) {
             self.uninstall_armed = Some(id);
             return;
@@ -1510,7 +1521,7 @@ impl Browser {
         // A mod installed before its card was kept: keep it once its page loads.
         let card = self.detail.as_ref().and_then(|d| {
             let p = d.profile.as_ref()?;
-            let i = self.installed.get(&p.id).filter(|i| i.summary.is_none())?;
+            let i = self.installed.get(&p.id)?.iter().find(|i| i.summary.is_none())?;
             Some((i.folder.clone(), card_of(p)))
         });
         if let Some((folder, card)) = card {
@@ -1697,7 +1708,8 @@ impl Browser {
                 ui.text(gfx, false, &m, PANEL_X + 16.0, y, 14.0, BAD);
             }
             None => {
-                ui.text(gfx, false, "Mods from GameBanana.com (RM Engine isn't affiliated with it). Click a mod for its details and Install.", PANEL_X + 16.0, y, 14.0, FAINT);
+                ui.text(gfx, false, "Mods from GameBanana.com (RM Engine isn't affiliated with it).", PANEL_X + 16.0, y, 14.0, FAINT);
+                ui.text(gfx, false, LATEST_ONLY, PANEL_X + 536.0, y, 14.0, WARN);
             }
         }
         // The link box.
@@ -1894,8 +1906,9 @@ impl Browser {
             if let Some(first) = license.lines().find(|l| !l.trim().is_empty()) {
                 line(ui, gfx, &format!("Licence: {first}"), DIM);
             }
-            if let Some(i) = self.installed.get(&p.id) {
-                line(ui, gfx, &format!("Installed as \"{}\"", i.folder), GOOD);
+            if let Some(all) = self.installed.get(&p.id) {
+                let names: Vec<_> = all.iter().map(|i| format!("\"{}\"", i.folder)).collect();
+                line(ui, gfx, &format!("Installed as {}", names.join(" and ")), GOOD);
             }
             if p.hidden {
                 line(ui, gfx, "Marked as mature or sensitive on GameBanana.", WARN);
@@ -1951,8 +1964,10 @@ impl Browser {
             return;
         }
         let (_, _, ok) = d.verdict();
-        let label = match (self.installed.get(&d.summary.id), d.file()) {
+        let label = match (self.installed_from(d), d.file()) {
             (Some(i), Some(f)) if i.file == f.id => "Reinstall",
+            // The page still has the other file: this one goes next to it.
+            (Some(i), Some(_)) if p.is_some_and(|p| p.files.iter().any(|x| x.id == i.file)) => "Install this file",
             (Some(i), Some(f)) if i.file_added > 0 && f.added > i.file_added => "Update",
             (Some(_), _) => "Install again",
             _ => "Install",
@@ -2030,7 +2045,7 @@ impl Browser {
             if picked {
                 outline(gfx, r, 1.0, RUST);
             }
-            let size = if f.size == 0 { "size unknown".to_owned() } else { gb::size_text(f.size) };
+            let size = if f.loose.is_some() { "loose files".to_owned() } else if f.size == 0 { "size unknown".to_owned() } else { gb::size_text(f.size) };
             let right = if let Some(l) = &f.offsite {
                 let host = l.host.label();
                 if d.asking.contains(&f.id) { format!("{host}  ·  checking…") } else if !f.problem.is_empty() { format!("{host}  ·  not available") } else { format!("{size}  ·  {host}") }
@@ -2048,6 +2063,7 @@ impl Browser {
                 ui.text(gfx, false, l, x, y + k as f32 * 20.0, 15.0, color);
             }
         }
+        ui.text(gfx, false, LATEST_ONLY, GALLERY[0] + 2.0, POP[1] + POP[3] - 88.0, 14.0, WARN);
     }
 
     /// Before downloading from MediaFire or Google Drive.
@@ -2094,7 +2110,13 @@ impl Browser {
             0 => {
                 let (b, t) = (r.st.bytes.load(Ordering::Relaxed), r.st.bytes_total.load(Ordering::Relaxed));
                 let waited = self.time - r.started;
-                if b == 0 && waited >= 1.0 {
+                let (n, files) = (r.st.entries.load(Ordering::Relaxed), r.st.entries_total.load(Ordering::Relaxed));
+                if t == 0 && files > 0 {
+                    // A shared folder, file by file.
+                    format!("{n} of {files} files  ·  {}", gb::size_text(b))
+                } else if t == 0 && n > 0 {
+                    format!("Looking through the folder…  {n} files")
+                } else if b == 0 && waited >= 1.0 {
                     // GameBanana's file servers sometimes take a while to
                     // answer (a cache still fetching the file, say).
                     format!("Waiting for GameBanana's file server…  {}", clock(waited))
@@ -2243,10 +2265,11 @@ fn summary_from_json(m: &serde_json::Value) -> Option<ModSummary> {
 
 /// The Installed tab's cards: each install record's saved card, or (for mods
 /// installed before cards were saved) its name and version.
-fn installed_list(inst: &HashMap<u64, Installed>) -> Vec<ModSummary> {
+fn installed_list(inst: &HashMap<u64, Vec<Installed>>) -> Vec<ModSummary> {
     let mut out: Vec<(u64, ModSummary)> = inst
         .iter()
-        .map(|(&id, i)| {
+        .filter_map(|(&id, all)| Some((id, all.first()?)))
+        .map(|(id, i)| {
             let s = i.summary.as_ref().and_then(summary_from_json).filter(|s| s.id == id).unwrap_or_else(|| ModSummary {
                 id,
                 name: if i.name.is_empty() { i.folder.clone() } else { i.name.clone() },

@@ -69,7 +69,7 @@ Making your own
 ---------------
 A mod is a folder here with a mod.json in it:
 
-       { "title": "My Mod", "version": "1.0.0", "rm_engine": "0.7.0" }
+       { "title": "My Mod", "version": "1.0.0", "rm_engine": "0.7.1" }
 
 Songs go in songs/<id>/, characters in characters/<id>/, stages in
 stages/<id>/, story weeks in weeks/, and everything else in shared/. The game

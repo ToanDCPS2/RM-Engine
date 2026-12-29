@@ -10,6 +10,7 @@ Cameras: the world view (cam.world), the HUD view (cam.hud) and the one over bot
 | `cam.shake(power = 0.01, time = 0.3)` | Shake the world camera (power is a share of the screen). |
 | `cam.flash(options = #{ color: "white", time: 1.0 })` | Flash the world camera. force: false does nothing while an earlier flash is still going. |
 | `cam.fade(options = #{ color: "black", time: 1.0, out: true })` | Fade the world camera to a colour (out: false fades back in). |
+| `cam.clear_fade()` | Take the world camera's fade away at once. |
 | `cam.focus(target, options = #{ beats: "follow", ease: "linear" })` | Aim the world camera at a slot ("player", "opponent", "spectator"), an actor or a position. beats: 0 snaps, "follow" follows smoothly, a number tweens over that many beats. hold: true keeps a converted Psych song's sections from taking the camera back until the chart's next camera event. |
 | `cam.snap()` | Jump straight to the point the camera follows. |
 | `cam.zoom_to(zoom, options = #{ beats: 0, ease: "linear" })` | Change the zoom the world camera rests at. |
@@ -21,6 +22,7 @@ Cameras: the world view (cam.world), the HUD view (cam.hud) and the one over bot
 | `camera.shake(power = 0.01, time = 0.3)` | Shake this camera. |
 | `camera.flash(options)` | Flash this camera. |
 | `camera.fade(options)` | Fade this camera. |
+| `camera.clear_fade()` | Take this camera's fade away at once. |
 | `cam.speed: float` | How fast the camera catches up with its target (1 is the normal speed). |
 | `cam.lock(locked)` | Stop chart camera events and the per-section camera from moving the camera (false lets them again). |
 | `cam.bop(opts)` | The beat bop: every n beats, how much each camera zooms in. every: 0 turns it off. |
@@ -28,6 +30,7 @@ Cameras: the world view (cam.world), the HUD view (cam.hud) and the one over bot
 | `cam.front: camera (read only)` | The camera drawn over all the others. |
 | `cam.add(opts?)` | A new camera layer, drawn above (or below) another camera; it has its own zoom, shake, flash, alpha and shaders. |
 | `cam.target: string (read only)` | What the camera last focused on: "player", "opponent", "spectator", or a camera node's name. |
+| `cam.turn: string (read only)` | Whose turn it is: "player" or "opponent". The same as the target, except on the spectator, where the chart's camera event says whose side they sing for (`turn`). |
 | `cam.bopping: bool` | Whether the camera zooms on the beat. |
 | `cam.locked: bool` | True while chart camera events leave the camera alone (cam.lock). |
 | `cam.follow_x: float` | The point the camera moves toward: x. |

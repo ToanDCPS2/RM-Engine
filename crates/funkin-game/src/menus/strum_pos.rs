@@ -5,7 +5,6 @@
 
 use winit::keyboard::KeyCode;
 
-use crate::gfx::{VIEW_H, VIEW_W};
 use crate::settings::{Settings, StrumOffsets};
 
 
@@ -18,11 +17,6 @@ const ROW_RESET: usize = 4;
 const ROW_RESET_ALL: usize = 5;
 /// How far an offset may go (px).
 const LIMIT: f32 = 600.0;
-
-// The play screen's lane layout (`play.rs`).
-const STRUMLINE_SIZE: f32 = 104.0;
-const NOTE_SPACING: f32 = STRUMLINE_SIZE + 8.0;
-const STRUMLINE_X_OFFSET: f32 = 48.0;
 
 /// What a key did.
 pub enum StrumKey {
@@ -191,31 +185,4 @@ impl StrumPos {
         }
     }
 
-    /// Where lane `lane` of strumline `side` sits with no offset: its
-    /// receptor's middle, as the play screen places it. With the time bar
-    /// on, the strumlines sit lower so it fits above them.
-    pub(crate) fn base_pos(side: usize, lane: usize, settings: &Settings) -> [f32; 2] {
-        let down = settings.downscroll || settings.note_highway;
-        let i = lane as f32;
-        let lane_c = |left: f32| left + i * NOTE_SPACING + STRUMLINE_SIZE / 2.0;
-        let x = if settings.middlescroll {
-            if side == 0 {
-                lane_c((VIEW_W - 4.0 * NOTE_SPACING) / 2.0)
-            } else if lane < 2 {
-                lane_c(STRUMLINE_X_OFFSET)
-            } else {
-                lane_c(VIEW_W - STRUMLINE_X_OFFSET - 4.0 * NOTE_SPACING)
-            }
-        } else {
-            lane_c(if side == 0 { VIEW_W / 2.0 + STRUMLINE_X_OFFSET } else { STRUMLINE_X_OFFSET })
-        };
-        let y = match (settings.time_bar != 0, down) {
-            // The receptors' top at 50 (or `height - 190`).
-            (true, true) => VIEW_H - 190.0 + 55.0,
-            (true, false) => 105.0,
-            (false, true) => VIEW_H - 76.0,
-            (false, false) => 76.0,
-        };
-        [x, y]
-    }
 }

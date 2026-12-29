@@ -10,10 +10,13 @@ The song's other scripts.
 | `scripts.running(path)` | Whether a script is running, by its path in the mod (or in shared/scripts/). |
 | `scripts.call_with(name, args)` | scripts.call with the arguments in a list. |
 | `scripts.call_others(name, args?)` | scripts.call_with, but not in the script that calls it. |
+| `scripts.get_in(path, name)` | A top-level variable of one running script, by its path in the mod (or in shared/scripts/). none if it isn't running or has no such variable. |
+| `scripts.set_in(path, name, value)` | Set a top-level variable of one running script. False if it isn't running or has no such variable. |
 | `scripts.call_in(path, name, args?)` | Call a function in one running script, by its path in the mod (or in shared/scripts/). Nothing happens if it isn't running. |
 
 ## Examples
 
 ```rust
 scripts.load("states/game_over");
+scripts.set_in("camera", "zoom", 1.2);
 ```

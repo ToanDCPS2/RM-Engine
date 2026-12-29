@@ -410,3 +410,8 @@ fn block_statement_ends_before_paren() {
     assert_eq!(run(src), "one\nagain");
     assert_eq!(run("fn main() { let v = if true { 2 } else { 3 } + 1; print(v); }"), "3");
 }
+
+#[test]
+fn random_takes_its_ends_either_way_round() {
+    assert_eq!(run("let mut ok = true; for i in 0..50 { let r = random(1, -10); if r > 1 || r < -10 { ok = false; } } print(ok, random(3, 3));"), "true 3");
+}

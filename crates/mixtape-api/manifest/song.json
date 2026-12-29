@@ -37,9 +37,10 @@
     {"name": "game_over_sound", "kind": "field", "type": "string", "status": "native", "doc": "The sound played when you die.", "from": {"psych": ["GameOverSubstate.deathSoundName"]}},
     {"name": "game_over_music", "kind": "field", "type": "string", "status": "native", "doc": "The game over screen's music.", "from": {"psych": ["GameOverSubstate.loopSoundName"]}},
     {"name": "game_over_end_sound", "kind": "field", "type": "string", "status": "native", "doc": "The sound played when you retry.", "from": {"psych": ["GameOverSubstate.endSoundName"]}},
-    {"name": "game_over_camera", "kind": "field", "type": "[x, y]", "status": "native", "doc": "Where the game over camera looks, measured from the player's feet. Left alone, the character decides."},
+    {"name": "game_over_camera", "kind": "field", "type": "[x, y]", "status": "native", "doc": "Where the game over camera looks, measured from the player's feet. Left alone, the character decides. Set it after game_over_character: changing the character resets it."},
     {"name": "game_over_camera_speed", "kind": "field", "type": "float", "status": "native", "doc": "How much of the way the game over camera goes in a 60th of a second (0.02 if left alone)."},
     {"name": "game_over_extras", "kind": "field", "type": "bool", "status": "native", "doc": "Set to false to leave out what the character's own script adds to the game over (Nene's knife for Pico)."},
+    {"name": "can_reset", "kind": "field", "type": "bool", "status": "native", "doc": "Whether the reset key ends the run. Turn it off while the player types.", "from": {"psych": ["canReset"]}},
     {"name": "can_pause", "kind": "field", "type": "bool", "status": "native", "doc": "Whether the player can pause.", "from": {"psych": ["canPause"]}},
     {"name": "skip_countdown", "kind": "field", "type": "bool", "status": "native", "doc": "Start the song with no countdown.", "from": {"psych": ["skipCountdown"]}},
     {"name": "new_cutscene", "kind": "fn", "args": [{"name": "opts", "type": "#{ skip? }", "optional": true}], "type": "cutscene", "status": "native", "doc": "A timed scene: set its length, on_start, on_end and on_skip, and give it things to do with at(). It starts on the next frame. Holding accept for a second skips it (skip: false stops that).", "from": {"psych": ["new CutsceneHandler(canSkip)"]}},
@@ -52,7 +53,7 @@
     {"name": "stop", "kind": "fn", "on": "cutscene", "args": [], "status": "native", "doc": "End the scene without running on_end.", "from": {"psych": ["cutscene.destroy()"]}},
     {"name": "on_start", "kind": "field", "type": "fn()", "status": "native", "doc": "Run once instead of the countdown; call song.start() when the song should begin.", "from": {"psych": ["game.startCallback"]}},
     {"name": "on_end", "kind": "field", "type": "fn()", "status": "native", "doc": "Run once when the song is over, before it leaves; call song.finish() to go on.", "from": {"psych": ["game.endCallback"]}},
-    {"name": "voices", "kind": "field", "type": "voice", "read_only": true, "status": "native", "doc": "All the vocals at once: `volume`, `muted`, `play()`, `pause()`.", "from": {"psych": ["game.vocals"]}},
+    {"name": "voices", "kind": "field", "type": "voice", "read_only": true, "status": "native", "doc": "All the vocals at once: `volume`, `muted`, `time` and `length` (seconds, read only), `play()`, `pause()`.", "from": {"psych": ["game.vocals"]}},
     {"name": "section_notes", "kind": "fn", "args": [{"name": "section", "type": "int"}], "type": "int", "status": "native", "doc": "How many notes the chart has in a section (4 beats), from 0.", "from": {"psych": ["PlayState.SONG.notes[i].sectionNotes.length"]}},
     {"name": "playlist", "kind": "field", "type": "list", "status": "native", "doc": "A list of song ids a mod keeps between songs, for its own weeks. Empty until a script sets it; gone after leaving to the menus.", "from": {"psych": ["PlayState.storyPlaylist"]}},
     {"name": "miss_mutes", "kind": "field", "type": "bool", "status": "native", "doc": "A miss turns the player's vocals down until the next hit (true); false keeps them playing."},
@@ -62,6 +63,6 @@
     {"name": "testing", "kind": "field", "type": "bool", "read_only": true, "status": "native", "doc": "Played from the chart editor.", "from": {"vslice": ["isMinimalMode / isChartingMode"]}},
     {"name": "pause_music_suffix", "kind": "field", "type": "string", "status": "native", "doc": "Added to the pause music's file name.", "from": {"vslice": ["PauseSubState.musicSuffix"]}},
     {"name": "new_clock", "kind": "fn", "args": [], "type": "clock", "status": "native", "doc": "A clock of its own for a cutscene: set `bpm`, call `run_to(seconds)`; `beat`, `time`, `on_beat`.", "from": {"vslice": ["new Conductor()"]}},
-    {"name": "notes_of", "kind": "fn", "args": [{"name": "difficulty", "type": "string"}, {"name": "opts", "type": "#{ variation? }", "optional": true}], "type": "[..]", "status": "native", "doc": "Another difficulty's notes in time order (`time`, `lane`, `player`, `length`, `kind`); none if there isn't one.", "from": {"vslice": ["getDifficulty().notes"]}}
+    {"name": "notes_of", "kind": "fn", "args": [{"name": "difficulty", "type": "string"}, {"name": "opts", "type": "#{ variation? }", "optional": true}], "type": "[..]", "status": "native", "doc": "Another difficulty's notes in time order (`time`, `lane`, `player`, `spectator`, `length`, `kind`, and `column`: the chart's own, 0 to 7, or to 11 with three strumlines); none if there isn't one.", "from": {"vslice": ["getDifficulty().notes"]}}
   ]
 }

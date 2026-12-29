@@ -64,6 +64,12 @@ pub(super) fn id_of(h: HostRef) -> Option<u64> {
     }
 }
 
+/// A spawned character's corner from the spot it stands on.
+pub(super) fn spawn_shift(a: &crate::actor::Actor) -> [f32; 2] {
+    let ([w, h], g, k) = (a.size(), a.global_offsets, crate::psych::SLOT_SHIFT[1]);
+    [k[0] as f32 - w / 2.0 + g[0], k[1] as f32 - h + g[1]]
+}
+
 /// A `lane` argument: 0 to 3, or its name.
 pub(super) fn lane_of(v: &Value) -> usize {
     match v {
@@ -366,6 +372,11 @@ impl Ctx<'_> {
         // On the stage only to be seen, it doesn't dance by itself.
         let every = self.actor(sid).map_or(0.0, |a| std::mem::take(&mut a.dance_every));
         self.state.actor_mods.entry(sid).or_default().dance_every = every;
+        let sing = funkin_core::stage::load_character(&self.assets.root, id).map_or(8.0, |d| d.sing_time);
+        if let Some(w) = self.world.as_deref_mut() {
+            w.set_sing_steps(sid, sing);
+            w.spawn_holds.insert(sid as usize, 0.0);
+        }
         for file in super::api_bind::character_files(self.assets.root(), id) {
             let Ok(src) = funkin_core::vfs::read_to_string(&file) else { continue };
             let src = format!("let __self = find(\"#sprite {sid}\"); let mut shared = #{{}}; {src}");
@@ -516,6 +527,10 @@ impl Ctx<'_> {
             "anchor" => {
                 let [x, y] = self.actor(id).map_or([0.0; 2], |a| a.global_offsets);
                 pair(x as f64, y as f64)
+            }
+            "spot_x" | "spot_y" if !is_char => {
+                let i = usize::from(field == "spot_y");
+                f(self.actor(id).map_or(0.0, |a| if i == 0 { a.x } else { a.y } - spawn_shift(a)[i]))
             }
             "holding" => Value::Bool(self.actor(id).is_some_and(|a| a.locked)),
             "danced" => Value::Bool(self.actor(id).is_some_and(|a| a.has_danced)),
@@ -741,6 +756,7 @@ impl Ctx<'_> {
                 }
                 Value::Null
             }
+            "update_size" if is_char && self.world.as_deref().is_some_and(|w| w.psych) && self.fit_box((id & 0xffff_ffff) as usize) => Value::Null,
             "kill" | "revive" | "update_size" => {
                 let m = if method == "update_size" { "updateHitbox" } else { method };
                 self.sprite_call(interp, id, m, &[]);
@@ -952,6 +968,7 @@ impl Ctx<'_> {
             ("hud", "rating_offset") => pair(self.state.popup_offsets[0] as f64, self.state.popup_offsets[1] as f64),
             ("hud", "subtitles") => self.rm_wrap(Value::Host(HostRef { kind: K_SUBS, id: 0 })),
             ("input", "locked") => Value::Bool(self.state.keys_locked),
+            ("screen", "time") => Value::Float(super::open_secs()),
             ("screen", "dt") => Value::Float(super::flx_elapsed()),
             _ => return Ok(None),
         }))
@@ -993,7 +1010,16 @@ impl Ctx<'_> {
         }
         let (a0, o) = (arg(a, 0), arg(a, 1));
         Ok(Some(match (ns, method) {
-            ("actor", "spawn") => return self.spawn(interp, &a0.to_string()).map(Some),
+            ("actor", "spawn") => {
+                let v = self.spawn(interp, &a0.to_string())?;
+                // Drawn for the other side: it faces the other way.
+                if yes(&o, "player") {
+                    if let Some(a) = Self::sprite_id(&v).and_then(|id| self.actor(id)) {
+                        a.flip_x = !a.flip_x;
+                    }
+                }
+                return Ok(Some(v));
+            }
             ("note", "define") => {
                 let id = a0.to_string();
                 self.state.defined_kinds.insert(id, (opt(&o, "title").to_string(), yes(&o, "no_anim")));
@@ -1010,6 +1036,18 @@ impl Ctx<'_> {
             }
             ("game_over", "play_sound") => {
                 self.state.go.cmds.push(GoCmd::BlueBall);
+                Value::Null
+            }
+            ("game_over", "center_player") => {
+                let at = self.world.as_deref().map(|w| w.camera.scroll);
+                let player = Value::Host(HostRef { kind: K_RM_ACTOR, id: 0 });
+                if let Some(at) = at {
+                    // (By its hitbox: a character's own x and y are elsewhere.)
+                    for (edge, size, at) in [("left", "width", at[0] + 640.0), ("top", "height", at[1] + 360.0)] {
+                        let size = interp.get(self, &player, size)?.f();
+                        interp.set(self, &player, edge, Value::Float(at - size / 2.0))?;
+                    }
+                }
                 Value::Null
             }
             ("game_over", "reset_zoom") => {
@@ -1039,7 +1077,12 @@ impl Ctx<'_> {
                         .iter()
                         .map(|v| {
                             let d = n(v, "data").i();
-                            Value::object(vec![("time", Value::Float(n(v, "time").f() / 1000.0)), ("lane", Value::Int(d.rem_euclid(4))), ("player", Value::Bool(d.rem_euclid(8) < 4)), ("length", Value::Float(n(v, "length").f() / 1000.0)), ("kind", n(v, "kind"))])
+                            // (A chart with three strumlines keeps its own.)
+                            let column = match n(v, "params") {
+                                Value::Array(l) => l.borrow().iter().find(|p| n(p, "name").to_string() == "column").map(|p| n(p, "value").i()),
+                                _ => None,
+                            };
+                            Value::object(vec![("time", Value::Float(n(v, "time").f() / 1000.0)), ("lane", Value::Int(d.rem_euclid(4))), ("player", Value::Bool(d.rem_euclid(8) < 4)), ("column", Value::Int(column.unwrap_or(d.rem_euclid(8) as i64))), ("spectator", Value::Bool(n(v, "kind").to_string() == "GF Sing")), ("length", Value::Float(n(v, "length").f() / 1000.0)), ("kind", n(v, "kind"))])
                         })
                         .collect(),
                 )

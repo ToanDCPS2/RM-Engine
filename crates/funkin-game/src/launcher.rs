@@ -116,6 +116,7 @@ enum Hit {
     PrefMore(usize),
     AllOn,
     AllOff,
+    Refresh,
     OpenMods,
     OpenData,
     Skip,
@@ -270,6 +271,8 @@ pub struct Launcher {
     notice: Option<(String, f32)>,
     /// Mods being converted into RM Engine mods, one after another.
     convert: Option<Convert>,
+    /// Look in the mods folder again on the next frame.
+    refresh: bool,
     #[cfg(feature = "importer")]
     update: Update,
 }
@@ -339,6 +342,7 @@ impl Launcher {
             #[cfg(feature = "importer")]
             update: Update::check(),
             convert: None,
+            refresh: false,
         }
     }
 
@@ -467,13 +471,14 @@ impl Launcher {
         [SET_X + SET_W - 82.0, self.set_row_y(i) + (SET_ROW - 26.0) / 2.0, 58.0, 26.0]
     }
 
-    fn header_buttons() -> [(Hit, [f32; 4], &'static str); 4] {
+    fn header_buttons() -> [(Hit, [f32; 4], &'static str); 5] {
         let y = TOP + 12.0;
         [
-            (Hit::ConvertAll, [MODS_X + MODS_W - 448.0, y, 110.0, 30.0], "Convert all"),
-            (Hit::AllOn, [MODS_X + MODS_W - 330.0, y, 82.0, 30.0], "All on"),
-            (Hit::AllOff, [MODS_X + MODS_W - 240.0, y, 82.0, 30.0], "All off"),
-            (Hit::OpenMods, [MODS_X + MODS_W - 150.0, y, 136.0, 30.0], "Open folder"),
+            (Hit::ConvertAll, [MODS_X + MODS_W - 470.0, y, 102.0, 30.0], "Convert all"),
+            (Hit::AllOn, [MODS_X + MODS_W - 362.0, y, 66.0, 30.0], "All on"),
+            (Hit::AllOff, [MODS_X + MODS_W - 290.0, y, 68.0, 30.0], "All off"),
+            (Hit::Refresh, [MODS_X + MODS_W - 216.0, y, 84.0, 30.0], "Refresh"),
+            (Hit::OpenMods, [MODS_X + MODS_W - 126.0, y, 112.0, 30.0], "Open folder"),
         ]
     }
 
@@ -746,6 +751,7 @@ impl Launcher {
             Hit::PrefMore(i) => self.change(i, 1),
             Hit::AllOn => self.set_all(true),
             Hit::AllOff => self.set_all(false),
+            Hit::Refresh => self.refresh = true,
             Hit::OpenMods => crate::file_dialog::open_folder(&mods::mods_dir()),
             Hit::OpenData => crate::file_dialog::open_folder(&crate::settings::data_dir()),
             #[cfg(feature = "importer")]
@@ -832,6 +838,10 @@ impl Launcher {
         match code {
             KeyCode::Enter | KeyCode::NumpadEnter if self.convert.is_some() => LauncherAction::None,
             KeyCode::Enter | KeyCode::NumpadEnter => LauncherAction::Play,
+            KeyCode::F5 => {
+                self.refresh = true;
+                LauncherAction::None
+            }
             KeyCode::Escape => LauncherAction::Quit,
             _ => LauncherAction::None,
         }
@@ -923,6 +933,14 @@ impl Launcher {
                     self.browser.changed = false;
                     self.rescan(g);
                 }
+            }
+        }
+        if self.refresh {
+            if let Some(g) = gfx.as_deref_mut() {
+                self.refresh = false;
+                let had: Vec<String> = self.mods.iter().map(|m| m.folder.clone()).collect();
+                self.rescan(g);
+                self.notice = Some((mod_changes(&had, &self.mods.iter().map(|m| m.folder.clone()).collect::<Vec<_>>()), self.time));
             }
         }
         let finished = self.convert.as_ref().and_then(|c| c.running.as_ref()).is_some_and(|(_, _, h)| h.is_finished());
@@ -1261,7 +1279,7 @@ impl Launcher {
         let list = Self::mod_list_rect();
         if self.mods.is_empty() {
             self.text(gfx, false, "No mods yet. Put mod folders in the mods folder", MODS_X + 20.0, TOP + HEAD + 20.0, 18.0, DIM);
-            self.text(gfx, false, "(\"Open folder\" above), then start the launcher again.", MODS_X + 20.0, TOP + HEAD + 46.0, 18.0, DIM);
+            self.text(gfx, false, "(\"Open folder\" above), then press Refresh.", MODS_X + 20.0, TOP + HEAD + 46.0, 18.0, DIM);
         }
         Self::clip(gfx, list, |gfx| {
             let n = self.loadable();
@@ -1421,9 +1439,35 @@ impl Launcher {
     }
 }
 
+/// What "Refresh" found: the mod folders before and after.
+fn mod_changes(had: &[String], now: &[String]) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let new = now.iter().filter(|f| !had.contains(f)).count();
+    let gone = had.iter().filter(|f| !now.contains(f)).count();
+    match (new, gone) {
+        (0, 0) => "No new mods in the mods folder".into(),
+        (n, 0) => format!("Found {n} new mod{}", s(n)),
+        (0, g) => format!("{g} mod{} no longer in the mods folder", s(g)),
+        (n, g) => format!("Found {n} new mod{}; {g} no longer in the mods folder", s(n)),
+    }
+}
+
 fn outline(gfx: &mut Gfx, r: [f32; 4], t: f32, c: Color) {
     gfx.rect(r[0], r[1], r[2], t, c);
     gfx.rect(r[0], r[1] + r[3] - t, r[2], t, c);
     gfx.rect(r[0], r[1] + t, t, r[3] - 2.0 * t, c);
     gfx.rect(r[0] + r[2] - t, r[1] + t, t, r[3] - 2.0 * t, c);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refresh_says_what_changed() {
+        let f = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = |a: &[&str], b: &[&str]| super::mod_changes(&f(a), &f(b));
+        assert_eq!(c(&["a"], &["a"]), "No new mods in the mods folder");
+        assert_eq!(c(&["a"], &["b", "a"]), "Found 1 new mod");
+        assert_eq!(c(&["a", "b"], &[]), "2 mods no longer in the mods folder");
+        assert_eq!(c(&["a"], &["b", "c"]), "Found 2 new mods; 1 no longer in the mods folder");
+    }
 }

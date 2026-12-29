@@ -26,6 +26,7 @@ Script events: write `on name(e) { }` to run before the engine acts (e.cancel() 
 | `on song_end(e)` | The song is over. |
 | `events.trigger(name, params?)` | Run a chart event now, as if the chart had it here. |
 | `on hold_tick(e)` | Each step a hold note is held (e.note). |
+| `on hold_miss(e)` | Each step of a player's hold that was missed or let go, as it passes (e.note). |
 | `on ghost_tap(e)` | A key was pressed with no note to hit, with ghost tapping on. |
 | `on key_press(e)` | A note key was pressed. |
 | `on key_release(e)` | A note key was let go. |
